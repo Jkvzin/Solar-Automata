@@ -17,7 +17,14 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+# Ensure identical module identity across different sys.path import roots
+if __name__ == "node2_worker.cv_engine" and "cv_engine" not in sys.modules:
+    sys.modules["cv_engine"] = sys.modules[__name__]
+elif __name__ == "cv_engine" and "node2_worker.cv_engine" not in sys.modules:
+    sys.modules["node2_worker.cv_engine"] = sys.modules[__name__]
 
 import cv2
 import numpy as np
@@ -25,6 +32,11 @@ from pydantic import BaseModel, Field
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
 from ultralytics import YOLO
+
+try:
+    from node2_worker.active_learning import active_learning_collector
+except ImportError:
+    from active_learning import active_learning_collector
 
 logger = logging.getLogger("cv_engine")
 
@@ -2094,6 +2106,20 @@ def evaluate_module(
     module_id = generate_module_id(filename, fallback_idx)
     resolved_node_id = node_id or os.getenv("NODE_ID", "worker-1")
     model_hash = get_model_sha256()
+
+    # 3.2 Coleta assíncrona (não-bloqueante) de Active Learning na zona cinzenta [0.50, 0.75]
+    if yolo_model is not None and segmented_cells and raw_defect_probs:
+        try:
+            active_learning_collector.collect_module_uncertain_cells(
+                segmented_cells=segmented_cells,
+                raw_defect_probs=raw_defect_probs,
+                cells=cells,
+                module_id=module_id,
+                filename=filename,
+                model_sha256=model_hash,
+            )
+        except Exception as al_exc:
+            logger.debug("ActiveLearning hook skipped safely: %s", al_exc)
 
     # Reconstructed / visual raster with bounding boxes highlighting defective cells
     annotated_panel = draw_defect_annotations(rectified, cells, draw_banner=False)

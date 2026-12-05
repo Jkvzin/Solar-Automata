@@ -32,6 +32,11 @@ import redis.asyncio as aioredis
 
 from cv_engine import evaluate_module, get_model_sha256, ModuleResult
 
+try:
+    from node2_worker.active_learning import active_learning_collector
+except ImportError:
+    from active_learning import active_learning_collector
+
 logger = logging.getLogger("node2_worker.task_consumer")
 
 # Shared in-memory fallback storage for unit testing or single-process execution
@@ -83,8 +88,14 @@ class WorkerTaskConsumer:
         self.tasks_processed: int = 0
         self.tasks_failed: int = 0
         self.cache_hits: int = 0
+        self.active_learning_collector = active_learning_collector
 
         self._init_aws_clients()
+        if self._s3_client is not None and aws_ingestion_enabled:
+            self.active_learning_collector.set_s3_client(
+                self._s3_client,
+                bucket_name=self.bucket_name,
+            )
 
     def _init_aws_clients(self) -> None:
         if self.aws_ingestion_enabled:
@@ -466,5 +477,6 @@ class WorkerTaskConsumer:
             "aws_ingestion_enabled": self.aws_ingestion_enabled,
             "tasks_processed": self.tasks_processed,
             "tasks_failed": self.tasks_failed,
-            "cache_hits": self.cache_hits
+            "cache_hits": self.cache_hits,
+            "active_learning": self.active_learning_collector.get_stats(),
         }

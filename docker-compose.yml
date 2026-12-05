@@ -35,6 +35,10 @@ services:
       - REDIS_URL=redis://state.luminapv.local:6379/0
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
       - YOLO_DEFECT_THRESHOLD=${YOLO_DEFECT_THRESHOLD:-0.68}
+      - ACTIVE_LEARNING_ENABLED=${ACTIVE_LEARNING_ENABLED:-true}
+      - ACTIVE_LEARNING_MIN_CONF=${ACTIVE_LEARNING_MIN_CONF:-0.50}
+      - ACTIVE_LEARNING_MAX_CONF=${ACTIVE_LEARNING_MAX_CONF:-0.75}
+      - ACTIVE_LEARNING_DIR=/app/active_learning
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-2}
       - AWS_S3_BUCKET=${AWS_S3_BUCKET:-dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026}
@@ -44,7 +48,10 @@ services:
       - ./node2_worker/main.py:/app/main.py
       - ./node2_worker/cv_engine.py:/app/cv_engine.py
       - ./node2_worker/sqs_task_consumer.py:/app/sqs_task_consumer.py
+      - ./node2_worker/active_learning.py:/app/active_learning.py
+      - ./node2_worker/training:/app/training
       - ./node2_worker/models:/app/models
+      - ./active_learning:/app/active_learning
     depends_on:
       luminapv-registry:
         condition: service_healthy
@@ -77,6 +84,10 @@ services:
       - REDIS_URL=redis://state.luminapv.local:6379/0
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
       - YOLO_DEFECT_THRESHOLD=${YOLO_DEFECT_THRESHOLD:-0.68}
+      - ACTIVE_LEARNING_ENABLED=${ACTIVE_LEARNING_ENABLED:-true}
+      - ACTIVE_LEARNING_MIN_CONF=${ACTIVE_LEARNING_MIN_CONF:-0.50}
+      - ACTIVE_LEARNING_MAX_CONF=${ACTIVE_LEARNING_MAX_CONF:-0.75}
+      - ACTIVE_LEARNING_DIR=/app/active_learning
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-2}
       - AWS_S3_BUCKET=${AWS_S3_BUCKET:-dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026}
@@ -86,7 +97,10 @@ services:
       - ./node2_worker/main.py:/app/main.py
       - ./node2_worker/cv_engine.py:/app/cv_engine.py
       - ./node2_worker/sqs_task_consumer.py:/app/sqs_task_consumer.py
+      - ./node2_worker/active_learning.py:/app/active_learning.py
+      - ./node2_worker/training:/app/training
       - ./node2_worker/models:/app/models
+      - ./active_learning:/app/active_learning
     depends_on:
       luminapv-registry:
         condition: service_healthy
