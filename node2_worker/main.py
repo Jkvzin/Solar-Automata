@@ -22,7 +22,13 @@ from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 import redis.asyncio as aioredis
 
-from cv_engine import evaluate_module, generate_module_id, get_model_sha256, ModuleResult
+from cv_engine import (
+    evaluate_module,
+    generate_module_id,
+    get_model_sha256,
+    get_yolo_defect_threshold,
+    ModuleResult,
+)
 
 try:
     from node2_worker.sqs_task_consumer import (
@@ -157,6 +163,7 @@ class WorkerServiceRegistry:
             "leader_id": leader_id,
             "status": "ONLINE",
             "model_sha256": get_model_sha256(),
+            "yolo_defect_threshold": get_yolo_defect_threshold(),
             "last_seen": now_iso,
             "ttl_seconds": HEARTBEAT_TTL_SECONDS,
             "heartbeat_count": self.heartbeat_count,
@@ -708,6 +715,7 @@ async def health_check():
         "term": election_manager.term,
         "leader_id": election_manager.leader_id,
         "model_sha256": meta["model_sha256"],
+        "yolo_defect_threshold": meta["yolo_defect_threshold"],
         "model_consistent": stats["model_consistent"],
         "consistency_model": stats["consistency_model"],
         "replicated_modules_count": stats["total_replicated_modules"],
