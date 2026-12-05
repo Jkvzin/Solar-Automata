@@ -71,3 +71,8 @@ contexto*
 [Cc]ontexto*
 resultado_painel*.png
 
+# Active Learning local crops & YOLO training artifacts
+active_learning/
+runs/
+training_runs/
+

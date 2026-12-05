@@ -12,12 +12,15 @@ Covers:
 - Strict preservation of YOLOv8-cls (best.pt) model input contract
 """
 
+import json
 import logging
 import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Dict, Optional, Tuple
 import unittest
+from unittest.mock import MagicMock
 
 import cv2
 import numpy as np
@@ -129,6 +132,23 @@ class TestCVEngine(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fixtures_dir = Path(__file__).resolve().parent / "fixtures"
+        cls._al_temp_dir = tempfile.TemporaryDirectory()
+        cls._orig_al_dir = os.environ.get("ACTIVE_LEARNING_DIR")
+        os.environ["ACTIVE_LEARNING_DIR"] = cls._al_temp_dir.name
+
+        def _cleanup_al_dir():
+            try:
+                from active_learning import active_learning_collector
+                active_learning_collector.flush(timeout=2.0)
+            except Exception:
+                pass
+            if cls._orig_al_dir is None:
+                os.environ.pop("ACTIVE_LEARNING_DIR", None)
+            else:
+                os.environ["ACTIVE_LEARNING_DIR"] = cls._orig_al_dir
+            cls._al_temp_dir.cleanup()
+
+        cls.addClassCleanup(_cleanup_al_dir)
 
     def test_corrupted_image_handling(self):
         """Verify that invalid/corrupted bytes raise ValueError cleanly."""
@@ -839,6 +859,192 @@ class TestCVEngine(unittest.TestCase):
             pass_img = (self.fixtures_dir / "scan_module_6x10_pass.png").read_bytes()
             res = evaluate_module(pass_img, filename="scan_module_6x10_pass.png", use_yolo=True, model=model)
             self.assertEqual(res.status, "PASS")
+
+    def test_radiometric_augmentation_clahe_and_gaussian_noise(self):
+        """
+        Verify radiometric CLAHE, NIR Gaussian noise, and augment_el_cell_sample
+        handle grayscale and BGR crops (1:1 and Half-Cut) cleanly and feed into YOLOv8-cls.
+        """
+        from training.train_yolo_cls import (
+            apply_radiometric_clahe,
+            apply_sensor_gaussian_noise,
+            augment_el_cell_sample,
+        )
+
+        rng = np.random.default_rng(123)
+        gray_cell = create_synthetic_el_cell(90, 45, defect_type="micro-crack")
+        bgr_cell = cv2.cvtColor(gray_cell, cv2.COLOR_GRAY2BGR)
+
+        clahe_gray = apply_radiometric_clahe(gray_cell, clip_limit_range=(1.5, 4.0), rng=rng)
+        clahe_bgr = apply_radiometric_clahe(bgr_cell, clip_limit_range=(1.5, 4.0), rng=rng)
+        self.assertEqual(clahe_gray.shape, gray_cell.shape)
+        self.assertEqual(clahe_bgr.shape, bgr_cell.shape)
+        self.assertEqual(clahe_gray.dtype, np.uint8)
+        self.assertEqual(clahe_bgr.dtype, np.uint8)
+
+        noisy_gray = apply_sensor_gaussian_noise(gray_cell, sigma_range=(2.0, 10.0), rng=rng)
+        noisy_bgr = apply_sensor_gaussian_noise(bgr_cell, sigma_range=(2.0, 10.0), rng=rng)
+        diff_std = float(np.std(noisy_gray.astype(np.float32) - gray_cell.astype(np.float32)))
+        self.assertGreater(diff_std, 1.0)
+        self.assertLess(diff_std, 15.0)
+        self.assertEqual(noisy_bgr.shape, bgr_cell.shape)
+
+        aug_from_gray = augment_el_cell_sample(gray_cell, target_size=224, seed=7)
+        aug_from_bgr = augment_el_cell_sample(bgr_cell, target_size=224, seed=7)
+        self.assertEqual(aug_from_gray.shape, (224, 224, 3))
+        self.assertEqual(aug_from_bgr.shape, (224, 224, 3))
+        self.assertEqual(aug_from_gray.dtype, np.uint8)
+
+        # Compatibility with production YOLOv8-cls inference
+        is_def, dtype, conf = classify_cell_yolo(aug_from_gray, model=get_yolo_classifier())
+        self.assertIsInstance(is_def, bool)
+        self.assertIn(dtype, (DefectType.DEFEITUOSA, DefectType.NONE))
+        self.assertGreaterEqual(conf, 0.0)
+        self.assertLessEqual(conf, 1.0)
+
+    def test_training_dataset_preparation_and_metrics_report(self):
+        """
+        Verify prepare_yolo_classification_dataset ingests labeled directories + curated
+        Active Learning samples (ignoring 'pending' ones) and computes post-train metrics.
+        """
+        from training.train_yolo_cls import (
+            compute_classification_metrics,
+            prepare_yolo_classification_dataset,
+            suggest_optimal_threshold,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "raw_dataset"
+            (src_dir / "Sem defeito").mkdir(parents=True)
+            (src_dir / "Defeito").mkdir(parents=True)
+
+            for i in range(4):
+                cv2.imwrite(
+                    str(src_dir / "Sem defeito" / f"good_{i}.png"),
+                    create_synthetic_el_cell(100, 100, defect_type="none"),
+                )
+                cv2.imwrite(
+                    str(src_dir / "Defeito" / f"def_{i}.png"),
+                    create_synthetic_el_cell(100, 100, defect_type="dead"),
+                )
+
+            # Active Learning manifest with 1 curated sample and 1 pending sample
+            al_dir = root / "al"
+            (al_dir / "crops").mkdir(parents=True)
+            curated_crop = al_dir / "crops" / "curated_def.png"
+            pending_crop = al_dir / "crops" / "pending_ignored.png"
+            cv2.imwrite(str(curated_crop), create_synthetic_el_cell(80, 40, defect_type="micro-crack"))
+            cv2.imwrite(str(pending_crop), create_synthetic_el_cell(80, 40, defect_type="none"))
+
+            manifest_path = al_dir / "manifest.jsonl"
+            manifest_records = [
+                {
+                    "sample_id": "al-1",
+                    "crop_path": "crops/curated_def.png",
+                    "review_status": "reviewed",
+                    "reviewed_label": "defeituosa",
+                },
+                {
+                    "sample_id": "al-2",
+                    "crop_path": "crops/pending_ignored.png",
+                    "review_status": "pending",
+                    "reviewed_label": "boa",
+                },
+            ]
+            manifest_path.write_text("\n".join(json.dumps(r) for r in manifest_records) + "\n", encoding="utf-8")
+
+            out_ds = root / "prepared_ds"
+            summary = prepare_yolo_classification_dataset(
+                source_dirs=[src_dir],
+                output_dataset_dir=out_ds,
+                active_learning_manifest=manifest_path,
+                val_split=0.25,
+                augment_multiplier=1,
+                target_size=224,
+                seed=42,
+            )
+            self.assertEqual(summary["active_learning"]["curated_ingested"], 1)
+            self.assertEqual(summary["active_learning"]["pending_skipped"], 1)
+            self.assertEqual(summary["source_counts"]["boa"], 4)
+            self.assertEqual(summary["source_counts"]["defeituosa"], 5)
+            self.assertTrue((out_ds / "train" / "boa").is_dir())
+            self.assertTrue((out_ds / "val" / "defeituosa").is_dir())
+
+            # Metrics & threshold suggestion verification
+            y_true = [0, 0, 0, 1, 1, 1]
+            y_prob = [0.10, 0.42, 0.62, 0.71, 0.85, 0.94]
+            m68 = compute_classification_metrics(y_true, y_prob, threshold=0.68)
+            self.assertEqual(m68["confusion_matrix"], {"tp": 3, "tn": 3, "fp": 0, "fn": 0})
+            self.assertEqual(m68["f1_score"], 1.0)
+            sweep = suggest_optimal_threshold(y_true, y_prob)
+            self.assertGreaterEqual(sweep["suggested_threshold"], 0.64)
+            self.assertLessEqual(sweep["suggested_threshold"], 0.70)
+
+    def test_active_learning_gray_zone_isolation_and_io_resilience(self):
+        """
+        Verify ActiveLearningCollector isolates ONLY crops with 0.50 <= P(defeituosa) <= 0.75,
+        ignores < 0.50 and > 0.75, integrates cleanly with evaluate_module, and never
+        raises on disk/S3 I/O errors.
+        """
+        from active_learning import ActiveLearningCollector
+
+        with tempfile.TemporaryDirectory() as tmp:
+            collector = ActiveLearningCollector(
+                base_dir=tmp,
+                min_conf=0.50,
+                max_conf=0.75,
+                enabled=True,
+                aws_ingestion_enabled=False,
+            )
+            crop = create_synthetic_el_cell(64, 32, defect_type="micro-crack")
+
+            # Outside gray zone -> must be rejected
+            self.assertFalse(collector.enqueue_if_uncertain(crop, "MOD-1", "p.png", 0, 0, 0.49, "boa", "sha"))
+            self.assertFalse(collector.enqueue_if_uncertain(crop, "MOD-1", "p.png", 0, 1, 0.76, "defeituosa", "sha"))
+            self.assertFalse(collector.enqueue_if_uncertain(crop, "MOD-1", "p.png", 0, 2, 0.95, "defeituosa", "sha"))
+
+            # Inside gray zone (including boundaries 0.50 and 0.75) -> must be saved
+            self.assertTrue(collector.enqueue_if_uncertain(crop, "MOD-1", "p.png", 1, 0, 0.50, "boa", "sha1"))
+            self.assertTrue(collector.enqueue_if_uncertain(crop, "MOD-1", "p.png", 1, 1, 0.63, "boa", "sha1"))
+            self.assertTrue(collector.enqueue_if_uncertain(crop, "MOD-1", "p.png", 1, 2, 0.75, "defeituosa", "sha1"))
+            collector.flush(timeout=5.0)
+
+            queue_data = collector.get_queue(review_status="pending", limit=50, offset=0)
+            self.assertEqual(queue_data["total_samples"], 3)
+            self.assertEqual(queue_data["pending_count"], 3)
+            self.assertEqual(collector.samples_skipped, 3)
+
+            for rec in queue_data["items"]:
+                self.assertEqual(rec["review_status"], "pending")
+                self.assertGreaterEqual(rec["prob_defeituosa"], 0.50)
+                self.assertLessEqual(rec["prob_defeituosa"], 0.75)
+                saved_png = Path(tmp) / rec["crop_path"]
+                self.assertTrue(saved_png.is_file())
+                loaded = cv2.imread(str(saved_png), cv2.IMREAD_UNCHANGED)
+                self.assertEqual(loaded.shape[:2], (32, 64))
+
+            # I/O resilience: failing S3 client or unwritable disk path never breaks inference
+            bad_s3 = MagicMock()
+            bad_s3.put_object.side_effect = OSError("Simulated S3 timeout")
+            resilient_collector = ActiveLearningCollector(
+                base_dir=tmp,
+                min_conf=0.50,
+                max_conf=0.75,
+                enabled=True,
+                aws_ingestion_enabled=True,
+                bucket_name="test-bucket",
+                s3_client=bad_s3,
+            )
+            self.assertTrue(resilient_collector.enqueue_if_uncertain(crop, "MOD-ERR", "err.png", 0, 0, 0.62, "boa", "sha"))
+            resilient_collector.flush(timeout=5.0)
+            self.assertGreaterEqual(resilient_collector.io_errors, 1)
+
+            # Hook inside evaluate_module must also remain non-blocking even if collector fails
+            with unittest.mock.patch("cv_engine.active_learning_collector.collect_module_uncertain_cells", side_effect=RuntimeError("Disk full")):
+                panel_bytes = (self.fixtures_dir / "scan_module_6x10_pass.png").read_bytes()
+                res = evaluate_module(panel_bytes, filename="scan_module_6x10_pass.png", use_yolo=True)
+                self.assertEqual(res.status, "PASS")
 
 
 if __name__ == "__main__":

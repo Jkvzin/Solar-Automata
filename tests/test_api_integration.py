@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -37,6 +38,23 @@ class TestDistributedAPIIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fixtures_dir = ROOT_DIR / "tests" / "fixtures"
+        cls._al_temp_dir = tempfile.TemporaryDirectory()
+        cls._orig_al_dir = os.environ.get("ACTIVE_LEARNING_DIR")
+        os.environ["ACTIVE_LEARNING_DIR"] = cls._al_temp_dir.name
+
+        def _cleanup_al_dir():
+            try:
+                worker_module.active_learning_collector.flush(timeout=2.0)
+            except Exception:
+                pass
+            if cls._orig_al_dir is None:
+                os.environ.pop("ACTIVE_LEARNING_DIR", None)
+            else:
+                os.environ["ACTIVE_LEARNING_DIR"] = cls._orig_al_dir
+            cls._al_temp_dir.cleanup()
+
+        cls.addClassCleanup(_cleanup_al_dir)
+
         # Mock AWS S3 & SQS clients to prevent network calls/timeouts in test environments
         patcher_s3 = patch.object(gateway_module, "s3_client")
         patcher_sqs = patch.object(gateway_module, "sqs_client")
@@ -1438,6 +1456,59 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(poll_resp.status_code, 200)
         self.assertEqual(poll_resp.json()["status"], "COMPLETED")
         self.assertEqual(consumer.tasks_processed, 1)
+
+    # -------------------------------------------------------------------------
+    # Issue #29: Active Learning Queue Endpoint & S3 Persistence Tests
+    # -------------------------------------------------------------------------
+    def test_worker_active_learning_queue_endpoint_and_pagination(self):
+        """Worker GET /api/v1/ai/active-learning/queue returns paginated pending samples and supports S3 upload."""
+        import numpy as np
+        from node2_worker.active_learning import ActiveLearningCollector
+
+        with tempfile.TemporaryDirectory() as tmp_al:
+            mock_s3_al = unittest.mock.MagicMock()
+            test_collector = ActiveLearningCollector(
+                base_dir=tmp_al,
+                min_conf=0.50,
+                max_conf=0.75,
+                enabled=True,
+                aws_ingestion_enabled=True,
+                bucket_name="test-al-bucket",
+                s3_client=mock_s3_al,
+            )
+            crop = np.full((48, 96), 155, dtype=np.uint8)
+
+            # Enqueue 3 uncertain samples and 1 certain sample (ignored)
+            self.assertTrue(test_collector.enqueue_if_uncertain(crop, "MOD-AL-1", "m1.png", 0, 1, 0.54, "boa", "sha-a"))
+            self.assertTrue(test_collector.enqueue_if_uncertain(crop, "MOD-AL-2", "m2.png", 2, 5, 0.67, "boa", "sha-a"))
+            self.assertTrue(test_collector.enqueue_if_uncertain(crop, "MOD-AL-3", "m3.png", 3, 8, 0.74, "defeituosa", "sha-a"))
+            self.assertFalse(test_collector.enqueue_if_uncertain(crop, "MOD-AL-4", "m4.png", 4, 0, 0.91, "defeituosa", "sha-a"))
+            test_collector.flush(timeout=5.0)
+
+            # Verify S3 put_object called with active_learning/uncertain_crops/ prefix and AES256
+            self.assertEqual(mock_s3_al.put_object.call_count, 3)
+            for call_item in mock_s3_al.put_object.call_args_list:
+                self.assertEqual(call_item.kwargs["Bucket"], "test-al-bucket")
+                self.assertTrue(call_item.kwargs["Key"].startswith("active_learning/uncertain_crops/"))
+                self.assertEqual(call_item.kwargs["ServerSideEncryption"], "AES256")
+
+            with patch.object(worker_module, "active_learning_collector", test_collector):
+                resp_p1 = self.worker_client.get("/api/v1/ai/active-learning/queue?review_status=pending&limit=2&offset=0")
+                self.assertEqual(resp_p1.status_code, 200)
+                d1 = resp_p1.json()
+                self.assertTrue(d1["enabled"])
+                self.assertEqual(d1["total_samples"], 3)
+                self.assertEqual(d1["pending_count"], 3)
+                self.assertEqual(len(d1["items"]), 2)
+                self.assertEqual(d1["items"][0]["module_id"], "MOD-AL-3")
+
+                resp_p2 = self.worker_client.get("/api/v1/ai/active-learning/queue?review_status=pending&limit=2&offset=2")
+                self.assertEqual(resp_p2.status_code, 200)
+                d2 = resp_p2.json()
+                self.assertEqual(len(d2["items"]), 1)
+                self.assertEqual(d2["items"][0]["module_id"], "MOD-AL-1")
+                all_ids = {item["module_id"] for item in d1["items"]} | {item["module_id"] for item in d2["items"]}
+                self.assertEqual(all_ids, {"MOD-AL-1", "MOD-AL-2", "MOD-AL-3"})
 
 
 if __name__ == "__main__":
