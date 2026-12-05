@@ -7,7 +7,7 @@
 [![SciPy](https://img.shields.io/badge/SciPy-1.11+-8CAAE6.svg?logo=scipy)](https://scipy.org/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg?logo=docker)](https://www.docker.com/)
 [![Google Cloud Run](https://img.shields.io/badge/GCP-Cloud_Run-4285F4.svg?logo=googlecloud)](https://cloud.google.com/run)
-[![Tests Passing](https://img.shields.io/badge/tests-43%2F43%20passing-brightgreen.svg)]()
+[![Tests Passing](https://img.shields.io/badge/tests-66%2F66%20passing-brightgreen.svg)]()
 [![Status](https://img.shields.io/badge/status-production--ready-success.svg)]()
 
 **Solar-Automata** is a high-performance, distributed computer vision platform designed for automated optical quality assurance (QA) and electroluminescence (EL) diagnostic inspection of solar photovoltaic (PV) modules. 
@@ -28,7 +28,7 @@ Combining an asynchronous API gateway, high-precision computer vision worker nod
 - [Automated Testing & Verification](#6-automated-testing--verification)
 - [Industrial Frontend Console (LuminaPV)](#7-industrial-frontend-console-luminapv)
 - [Google Cloud Run Deployment](#8-google-cloud-run-deployment)
-- [Distributed Systems Architecture (Entrega 3)](#9-distributed-systems-architecture-entrega-3)
+- [Distributed Systems Architecture (Entregas 3, 4 & 5)](#9-distributed-systems-architecture-entregas-3-4--5)
 - [EL Hardware & Inspection Principles](#10-el-hardware--inspection-principles)
 - [License & Credits](#11-license--credits)
 
@@ -36,41 +36,72 @@ Combining an asynchronous API gateway, high-precision computer vision worker nod
 
 ## 1. System Architecture & Topology
 
-Solar-Automata is engineered around a decoupled, multi-node microservices architecture that separates user-facing traffic, bulk orchestration, and compute-intensive signal processing.
+Solar-Automata (**LuminaPV**) is engineered around an asynchronous, fault-tolerant distributed microservices architecture combining secure client access, reliable work-queue orchestration, Redis-backed coordination/replication, AWS S3/SQS integration, and a calibrated `YOLOv8-cls` + Active Learning inference pipeline.
+
+```mermaid
+flowchart TB
+    Browser["Browser / LuminaPV Console (OAuth 2.0 GitHub/Google + Observability)"]
+    TLS["TLS 1.2/1.3 Reverse Proxy (HTTPS + Security Headers)"]
+    Gateway["Node 1: node1_gateway (gateway.luminapv.local:8080 - RBAC + AES-GCM + Correlation-ID)"]
+    Redis["Redis State Store (state.luminapv.local:6379 - Discovery, Leases, Lua Locks, Processing/DLQ, RYW Cache)"]
+    AWS["AWS S3 (users/user_id/, SSE-AES256, active_learning/) & AWS SQS"]
+    Worker1["Node 2: worker-1.luminapv.local:8001 (LEADER - Competing Consumer + Reaper)"]
+    Worker2["Node 2: worker-2.luminapv.local:8002 (FOLLOWER - Competing Consumer)"]
+    CV["CV/AI Engine: CLAHE + Homografia -> Letterbox 224x224 -> Batch YOLOv8-cls (0.68) -> Espacial 6x24 -> Active Learning"]
+
+    Browser -->|"HTTPS + Bearer JWT"| TLS
+    TLS --> Gateway
+    Gateway -->|"Locks Lua, Queue, Batch State"| Redis
+    Gateway -->|"Raw Uploads, User Partitions & Tasks"| AWS
+    AWS -->|"SQS Long Polling"| Worker1
+    AWS -->|"SQS Long Polling"| Worker2
+    Redis -->|"BLMOVE processing / Heartbeat / RYW"| Worker1
+    Redis -->|"BLMOVE processing / Heartbeat / RYW"| Worker2
+    Worker1 --> CV
+    Worker2 --> CV
+    CV -->|"Uncertain Crops (0.50-0.75) + manifest.jsonl"| AWS
+```
 
 ```
-┌──────────────────────────────────────────────────────────────────────────┐
-│                   Browser / LuminaPV Diagnostic Console                  │
-│             (Vanilla CSS/JS, Dark Technical Industrial Aesthetic)        │
-└────────────────────────────────────┬─────────────────────────────────────┘
-                                     │
-           HTTP POST /api/v1/analyze/bulk (multipart/form-data; key="files")
-                                     ▼
-┌──────────────────────────────────────────────────────────────────────────┐
-│                     NODE 1: API Gateway & Orchestrator                   │
-│                                (FastAPI)                                 │
-│  - Host Port: 8080 (gateway.luminapv.local)                              │
-│  - Serves modular LuminaPV frontend at GET /                             │
-│  - Legacy single-file console fallback at GET /legacy                    │
-│  - Ingests bulk uploads (N full-size module images concurrently)         │
-│  - Dispatches parallel async HTTP requests via httpx.AsyncClient         │
-│  - Aggregates module telemetry into real-time batch metrics summary      │
-│  - Health probe & worker connectivity telemetry at GET /health           │
-└────────────────────────────────────┬─────────────────────────────────────┘
-                                     │
-         Internal Async REST: POST /api/v1/process-module (raw binary)
-                                     ▼
-┌──────────────────────────────────────────────────────────────────────────┐
-│                    NODE 2: Computer Vision Worker Nodes                  │
-│               (FastAPI + OpenCV + SciPy + YOLOv8-cls + Redis)            │
-│  - Replicas: worker-1.luminapv.local (8001), worker-2.luminapv.local     │
-│  - Ingests single module raw image stream (PNG, JPEG, TIFF, WebP)        │
-│  - Perspective Homography Normalization (rectification of tilted panels) │
-│  - Dynamic Grid Topology Inference (Sobel gradients & valley projection) │
-│  - Zero-disk in-memory cell slicing & Batch YOLOv8-cls inference         │
-│  - Primary-Backup result replication & Read-Your-Writes cache            │
-│  - Industrial Pass/Fail evaluation (FAIL if damage >= 5.0%, else PASS)   │
-└──────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│                 Browser / LuminaPV Diagnostic Console (frontend/)                │
+│     OAuth 2.0 (GitHub/Google) • Cluster Topology • Health & Logs Observability   │
+└────────────────────────────────────────┬─────────────────────────────────────────┘
+                                         │
+          HTTPS (TLS 1.2/1.3 + X-Correlation-ID + RBAC + Bearer JWT)
+                                         ▼
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│             NODE 1: API Gateway & Orchestrator (gateway.luminapv.local)          │
+│  - Host Port: 8080 (behind TLS Proxy 443) | CORS restrito & Security Headers     │
+│  - Auth: Local PBKDF2-SHA256 + OAuth 2.0 (PKCE/state) + Redis JTI Revocation     │
+│  - Security: RBAC + Anti-IDOR + AES-256-GCM at rest + SSE-S3 (AES256)            │
+│  - Ingestion: POST /api/v1/analyze/bulk -> HTTP 202 + poll_url (Work Queue)      │
+│  - User Partitioning: users/{user_id}/scans, reports, batches                    │
+│  - Observability: X-Correlation-ID, /api/v1/health/detailed & /api/v1/metrics    │
+└──────────────────┬───────────────────────────────────────────────┬───────────────┘
+                   │                                               │
+                   ▼                                               ▼
+┌─────────────────────────────────────────┐   ┌────────────────────────────────────┐
+│  REDIS STATE (state.luminapv.local)     │   │  AWS S3 & SQS (Ports & Adapters)   │
+│  - Discovery: luminapv:services:*       │   │  - S3 raw_uploads/ & users/{uid}/  │
+│  - Leader Lease: luminapv:leader NX     │   │  - S3 active_learning/uncertain_*  │
+│  - Locks Lua: lock:module:{sha256}      │   │  - SQS Work Queue & Audit Events   │
+│  - Reliable Queue: tasks -> processing  │   │    (VisibilityTimeout + DLQ)       │
+│    -> luminapv:queue:dlq                │   └──────────────────┬─────────────────┘
+│  - RYW Cache: luminapv:replica:module:* │                      │
+└──────────────────┬──────────────────────┘                      │
+                   └──────────────────────┬──────────────────────┘
+                                          │ Competing Consumers + Orphan Task Reaper
+                                          ▼
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│        NODE 2: Computer Vision Worker Replicas (service://luminapv-vision-worker)│
+│  - worker-1.luminapv.local (8001, LEADER) | worker-2.luminapv.local (8002)       │
+│  - CLAHE + 4-Line Hull Homography -> Adaptive Grid Segmentation (Full & Half-Cut)│
+│  - Isotropic letterbox_square_pad (224x224) -> Batch YOLOv8-cls (th=0.68)        │
+│  - Spatial Grid Consistency 6x24 (central busbar cols // 2)                      │
+│  - Async ActiveLearningCollector (0.50 <= P <= 0.75) + Radiometric Fine-Tuning   │
+│  - Primary-Backup replication & Read-Your-Writes cache (model_sha256 validated)  │
+└──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -138,14 +169,20 @@ Solar-Automata/
 │   └── Dockerfile                     # Production container spec
 │
 ├── node2_worker/                      # Computer Vision Worker (FastAPI + OpenCV + YOLOv8-cls)
-│   ├── main.py                        # REST endpoints, heartbeat registry, leader election & LRU cache
-│   ├── cv_engine.py                   # CLAHE, 4-line hull homography, dynamic slicing & batch YOLOv8-cls
+│   ├── main.py                        # REST endpoints, heartbeat registry, leader election & Active Learning API
+│   ├── cv_engine.py                   # CLAHE, homography, letterbox 224x224, threshold 0.68 & spatial 6x24
+│   ├── sqs_task_consumer.py           # Competing Consumer (AWS SQS + Redis Work Queue fallback)
+│   ├── active_learning.py             # Async gray-zone (0.50-0.75) PNG & manifest.jsonl collector
+│   ├── training/
+│   │   ├── __init__.py
+│   │   └── train_yolo_cls.py          # Fine-tuning CLI with radiometric CLAHE/Gaussian noise augmentation
 │   ├── models/best.pt                 # Trained YOLOv8-cls solar cell classification weights
 │   ├── requirements.txt               # Worker dependencies (opencv, scipy, ultralytics, redis)
 │   └── Dockerfile                     # Production container spec (Debian + GL/X11 libs)
 │
 ├── docs/                              # Technical & Architectural Reports
-│   └── entrega_3_relatorio.md         # Complete Delivery 3 Distributed Systems Report & Runbook
+│   ├── entrega_3_relatorio.md         # Delivery 3 Distributed Systems Report & Runbook
+│   └── entrega_5_relatorio_final.md   # Delivery 5 Final Architecture, AI Calibration & Consolidated Report
 │
 ├── fixtures/                          # Sample batch payloads for instant testing
 │   └── luminapv-batch-sample.json     # Pre-analyzed batch dataset
@@ -287,10 +324,26 @@ curl -X POST "http://localhost:8001/api/v1/process-module" \
   -F "file=@tests/fixtures/scan_module_6x10_pass.png"
 ```
 
-#### Service Discovery & Replication Telemetry
-- `GET /api/v1/registry/node`: Returns active node naming and heartbeat metadata.
+#### Service Discovery, Replication & Active Learning Telemetry
+- `GET /api/v1/registry/node`: Returns active node naming, threshold (`yolo_defect_threshold`), and heartbeat metadata.
 - `GET /api/v1/replicas/stats`: Returns replication strategy, consistency model, cache hits/misses, and SHA-256 model consistency across the cluster.
 - `GET /api/v1/replicas/{content_sha256}`: Fetches a replicated `ModuleResult` by image content SHA-256 hash.
+- `GET /api/v1/ai/active-learning/queue`: Returns paginated uncertain cell crops (`0.50 <= P(defeituosa) <= 0.75`) queued in `manifest.jsonl` for human curation.
+
+### ⚙️ Key Environment Variables (Security, AI & Infrastructure)
+
+| Variable | Component | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `YOLO_DEFECT_THRESHOLD` | `node2_worker` | `0.68` | Calibrated decision cutoff on `probs.data[def_idx]` for `defeituosa` |
+| `ACTIVE_LEARNING_ENABLED` | `node2_worker` | `true` | Enables async lossless crop isolation in the gray zone |
+| `ACTIVE_LEARNING_MIN_CONF` / `MAX_CONF` | `node2_worker` | `0.50` / `0.75` | Uncertainty confidence bounds for Active Learning capture |
+| `ACTIVE_LEARNING_DIR` | `node2_worker` | `active_learning` | Local directory for `uncertain_crops/` and `manifest.jsonl` |
+| `REDIS_URL` | Gateway & Worker | `redis://state.luminapv.local:6379/0` | Distributed state store (discovery, leases, locks, queues, cache) |
+| `AWS_INGESTION_ENABLED` | Gateway & Worker | `false` | Enables S3/SQS cloud storage and work-queue messaging |
+| `AUTH_STORAGE_BACKEND` | `node1_gateway` | `memory` | Operator auth persistence backend (`memory` or `s3`) |
+| `AUTH_ENFORCE_PROTECTED_ROUTES` | `node1_gateway` | `false` | Enforces mandatory JWT + RBAC checks on protected analysis routes |
+| `JWT_SECRET_KEY` / `DATA_ENCRYPTION_KEY` | `node1_gateway` | dev fallback | Signing & AES-256-GCM/Fernet encryption keys (required in production) |
+| `OAUTH_MOCK_ENABLED` / `ALLOWED_ORIGINS` | `node1_gateway` | `false` / `*` | OAuth 2.0 offline mock toggle and CORS origin allowlist |
 
 ---
 
@@ -337,9 +390,9 @@ Solar-Automata is fully containerized and production-ready for deployment on **G
 
 ---
 
-## 9. Distributed Systems Architecture (Entrega 3)
+## 9. Distributed Systems Architecture (Entregas 3, 4 & 5)
 
-> 📄 **Relatório Técnico Completo da Entrega 3:** Consulte **[docs/entrega_3_relatorio.md](docs/entrega_3_relatorio.md)** para o detalhamento arquitetural completo, mapeamento de PRs/Issues e runbook de verificação.
+> 📄 **Relatórios Técnicos Oficiais:** Consulte **[docs/entrega_5_relatorio_final.md](docs/entrega_5_relatorio_final.md)** (Relatório Final Consolidado das Entregas 4 e 5, com métricas reais da IA calibrada e suíte final) e **[docs/entrega_3_relatorio.md](docs/entrega_3_relatorio.md)** (pilares da Entrega 3).
 
 ### 9.1. Esquema de Nomeação e Descoberta de Serviços (Naming & Service Discovery)
 O cluster utiliza um esquema híbrido composto por **DNS estruturado na rede interna Docker** (`*.luminapv.local`) e **Catálogo Dinâmico com Auto-Registro via Heartbeat**:

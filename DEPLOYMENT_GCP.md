@@ -7,30 +7,32 @@ This document details the complete, step-by-step production deployment workflow 
 
 ## 1. Architectural Topology on Google Cloud
 
+> 📄 **Full Final Architecture & Technical Report:** See **[docs/entrega_5_relatorio_final.md](docs/entrega_5_relatorio_final.md)** for the consolidated Delivery 4/5 distributed architecture, security model (OAuth 2.0, TLS/RBAC, AES-256-GCM), reliable queue recovery, and calibrated AI metrics.
+
 ```
 [ Web Browser Client ]
           │
-          │ HTTPS (Public Port 443)
+          │ HTTPS (Public Port 443, TLS 1.2/1.3, OAuth 2.0 + Bearer JWT)
           ▼
-┌──────────────────────────────────────────────────────────────┐
-│ Cloud Run Service 1: `luminapv-gateway` (Node 1)             │
-│ - Ingress: All (Publicly accessible)                         │
-│ - Serves: LuminaPV HTML Diagnostic Console & Static Assets    │
-│ - Ingests: POST /api/v1/analyze/bulk (multipart/form-data)   │
-│ - Dispatches: Parallel REST requests to Node 2               │
-│ - Aggregates: Batch metrics & damage statistics              │
-└──────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────┐
+│ Cloud Run Service 1: `luminapv-gateway` (Node 1)                       │
+│ - Ingress: All (Publicly accessible)                                   │
+│ - Serves: LuminaPV Console (`frontend/`) & Static Assets               │
+│ - Auth/Security: JWT + RBAC + Anti-IDOR + AES-GCM + X-Correlation-ID   │
+│ - Ingests: POST /api/v1/analyze/bulk -> HTTP 202 + SQS/Redis WorkQueue │
+│ - Persistence: AWS S3 (`users/{user_id}/`, SSE-AES256) & Redis State   │
+└────────────────────────────────────────────────────────────────────────┘
           │
-          │ HTTPS (Internal Service-to-Service REST Call)
+          │ Async SQS/Redis Work Queue & Internal Service-to-Service REST
           │ Destination: $WORKER_SERVICE_URL/api/v1/process-module
           ▼
-┌──────────────────────────────────────────────────────────────┐
-│ Cloud Run Service 2: `luminapv-worker` (Node 2)              │
-│ - Ingress: Internal / IAM-protected                          │
-│ - Compute: 2 vCPU, 2 GiB RAM (OpenCV / SciPy / NumPy)        │
-│ - Perspective Normalization & Dynamic Grid Detection         │
-│ - In-Memory Cell Slicing & Defect Classification             │
-└──────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────┐
+│ Cloud Run Service 2: `luminapv-worker` (Node 2)                        │
+│ - Ingress: Internal / IAM-protected                                    │
+│ - Compute: 2 vCPU, 2 GiB RAM (OpenCV / SciPy / PyTorch YOLOv8-cls)     │
+│ - Pipeline: CLAHE + Homography -> Letterbox 224x224 -> Batch YOLO      │
+│   (`YOLO_DEFECT_THRESHOLD=0.68`) -> Spatial 6x24 -> Active Learning    │
+└────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -96,6 +98,7 @@ gcloud run deploy luminapv-worker \
     --memory 2Gi \
     --concurrency 10 \
     --timeout 120s \
+    --set-env-vars "YOLO_DEFECT_THRESHOLD=0.68,ACTIVE_LEARNING_ENABLED=true,ACTIVE_LEARNING_MIN_CONF=0.50,ACTIVE_LEARNING_MAX_CONF=0.75,AWS_INGESTION_ENABLED=false" \
     --allow-unauthenticated
 ```
 
@@ -143,7 +146,7 @@ docker build -f node1_gateway/Dockerfile -t $REGION-docker.pkg.dev/$PROJECT_ID/l
 docker push $REGION-docker.pkg.dev/$PROJECT_ID/luminapv-repo/node1-gateway:latest
 ```
 
-### 4.2 Deploy Node 1 Gateway with Injected Worker URL
+### 4.2 Deploy Node 1 Gateway with Injected Worker URL & Security Variables
 ```bash
 gcloud run deploy luminapv-gateway \
     --image $REGION-docker.pkg.dev/$PROJECT_ID/luminapv-repo/node1-gateway:latest \
@@ -154,7 +157,7 @@ gcloud run deploy luminapv-gateway \
     --concurrency 80 \
     --timeout 90s \
     --allow-unauthenticated \
-    --set-env-vars WORKER_SERVICE_URL=$WORKER_SERVICE_URL
+    --set-env-vars "WORKER_SERVICE_URL=$WORKER_SERVICE_URL,LUMINAPV_ENV=production,AUTH_STORAGE_BACKEND=s3,AUTH_ENFORCE_PROTECTED_ROUTES=true,JWT_SECRET_KEY=<SECRET>,DATA_ENCRYPTION_KEY=<FERNET_OR_AES_KEY>,ALLOWED_ORIGINS=https://your-console-domain"
 ```
 
 ### 4.3 Obtain the Public LuminaPV Console URL
@@ -224,8 +227,8 @@ Expected output:
 ### 6.2 Test Bulk Ingestion via CLI
 ```bash
 curl -X POST "$CONSOLE_URL/api/v1/analyze/bulk" \
-    -F "files=@tests/fixtures/synthetic_module_6x10_pass.png" \
-    -F "files=@tests/fixtures/synthetic_module_6x12_fail.png"
+    -F "files=@tests/fixtures/scan_module_6x10_pass.png" \
+    -F "files=@tests/fixtures/scan_module_6x12_fail.png"
 ```
 
 ---
