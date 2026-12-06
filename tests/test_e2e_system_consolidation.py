@@ -337,6 +337,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         cls.gateway_client = TestClient(gateway_module.app)
         cls.live_cluster = os.getenv("E2E_LIVE_CLUSTER", "false").lower() in ("true", "1", "yes")
         cls.live_url = os.getenv("E2E_GATEWAY_URL", "http://localhost:8080").rstrip("/")
+        cls.verify_ssl = os.getenv("E2E_VERIFY_SSL", "false").lower() in ("true", "1", "yes")
 
     def setUp(self):
         self.fake_s3 = _FakeS3Store()
@@ -427,7 +428,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         HttpOnly cookie session exchange (zero JWT in URL), AES-256-GCM tokens, RBAC & Anti-IDOR.
         """
         if self.live_cluster:
-            with httpx.Client(base_url=self.live_url, timeout=15.0) as client:
+            with httpx.Client(base_url=self.live_url, timeout=15.0, verify=self.verify_ssl) as client:
                 ts = int(time.time() * 1000)
                 r_a = client.post("/api/auth/register", json={
                     "name": "Live OpA", "email": f"live.opa.{ts}@luminapv.local", "password": "LivePassword!1", "role": "operator"
@@ -643,10 +644,10 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         and cache-hit S3 persistence for secondary operators.
         """
         if self.live_cluster:
-            with httpx.Client(base_url=self.live_url, timeout=30.0) as client:
+            with httpx.Client(base_url=self.live_url, timeout=30.0, verify=self.verify_ssl) as client:
                 ts = int(time.time() * 1000)
                 tok = client.post("/api/auth/register", json={
-                    "name": "Live AI", "email": f"live.ai.{ts}@luminapv.local", "password": "LivePassword!1", "role": "engineer"
+                    "name": "Live AI", "email": f"live.ai.{ts}@luminapv.local", "password": "LivePassword!1", "role": "operator"
                 }).json()["access_token"]
                 headers = {"Authorization": f"Bearer {tok}"}
                 up = client.post(
@@ -672,6 +673,11 @@ class TestE2ESystemConsolidation(unittest.TestCase):
                 self.assertEqual((by_name["scan_module_6x10_pass.png"]["rows"], by_name["scan_module_6x10_pass.png"]["cols"]), (6, 10))
                 self.assertEqual((by_name["scan_module_6x12_fail.png"]["rows"], by_name["scan_module_6x12_fail.png"]["cols"]), (6, 12))
                 self.assertEqual((by_name["halfcut_6x24_panel.webp"]["rows"], by_name["halfcut_6x24_panel.webp"]["cols"]), (6, 24))
+                user_batches = client.get("/api/v1/user/batches", headers=headers)
+                self.assertEqual(user_batches.status_code, 200)
+                self.assertTrue(any(b["batch_id"] == bid for b in user_batches.json()["batches"]))
+                sync = client.post("/api/v1/user/history/sync", json={"modules": b_data["modules"]}, headers=headers)
+                self.assertEqual(sync.status_code, 200)
                 self.assertGreaterEqual(client.get("/api/v1/user/history", headers=headers).json()["total"], 3)
                 return
 
@@ -680,7 +686,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         worker_module.registry.redis_client = coord_redis
 
         op_a = self.gateway_client.post("/api/auth/register", json={
-            "name": "AI Inspector A", "email": "e2e.ai.a@luminapv.local", "password": "AiPassword!123", "role": "engineer"
+            "name": "AI Inspector A", "email": "e2e.ai.a@luminapv.local", "password": "AiPassword!123", "role": "operator"
         }).json()
         tok_a = op_a["access_token"]
         uid_a = op_a["user"]["user_id"]
@@ -777,7 +783,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         eviction of dead Worker-1 in /health/detailed, Redis logs & multi-worker metrics.
         """
         if self.live_cluster:
-            with httpx.Client(base_url=self.live_url, timeout=30.0) as client:
+            with httpx.Client(base_url=self.live_url, timeout=30.0, verify=self.verify_ssl) as client:
                 cid = f"corr-live-flow3-{int(time.time())}"
                 tok_admin = client.post("/api/auth/login", json={
                     "email": auth_module.DEFAULT_OPERATOR_EMAIL, "password": auth_module.DEFAULT_OPERATOR_PASSWORD
