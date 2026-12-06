@@ -118,6 +118,15 @@ try:
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
         _SHARED_LOCAL_BATCH_STORE,
+        _SHARED_LOCAL_PROCESSING_QUEUES,
+        _SHARED_LOCAL_INFLIGHT_TASKS,
+        _SHARED_LOCAL_DLQ,
+        _SHARED_LOCAL_QUEUE_METRICS,
+        _SHARED_LOCK,
+        TASK_QUEUE_KEY,
+        INFLIGHT_KEY_PREFIX,
+        DLQ_KEY,
+        RECOVERED_TASKS_COUNTER_KEY,
     )
 except ImportError:
     try:
@@ -125,20 +134,29 @@ except ImportError:
             _SHARED_LOCAL_RAW_STORAGE,
             _SHARED_LOCAL_TASK_QUEUE,
             _SHARED_LOCAL_BATCH_STORE,
+            _SHARED_LOCAL_PROCESSING_QUEUES,
+            _SHARED_LOCAL_INFLIGHT_TASKS,
+            _SHARED_LOCAL_DLQ,
+            _SHARED_LOCAL_QUEUE_METRICS,
+            _SHARED_LOCK,
+            TASK_QUEUE_KEY,
+            INFLIGHT_KEY_PREFIX,
+            DLQ_KEY,
+            RECOVERED_TASKS_COUNTER_KEY,
         )
     except ImportError:
         _SHARED_LOCAL_RAW_STORAGE = {}
         _SHARED_LOCAL_TASK_QUEUE = []
         _SHARED_LOCAL_BATCH_STORE = {}
-
-try:
-    from node2_worker.sqs_task_consumer import _SHARED_LOCAL_DLQ, _SHARED_LOCK
-except ImportError:
-    try:
-        from sqs_task_consumer import _SHARED_LOCAL_DLQ, _SHARED_LOCK
-    except ImportError:
+        _SHARED_LOCAL_PROCESSING_QUEUES = {}
+        _SHARED_LOCAL_INFLIGHT_TASKS = {}
         _SHARED_LOCAL_DLQ = []
+        _SHARED_LOCAL_QUEUE_METRICS = {"recovered_tasks_count": 0}
         _SHARED_LOCK = asyncio.Lock()
+        TASK_QUEUE_KEY = "luminapv:queue:tasks"
+        INFLIGHT_KEY_PREFIX = "luminapv:task:inflight"
+        DLQ_KEY = "luminapv:queue:dlq"
+        RECOVERED_TASKS_COUNTER_KEY = "luminapv:queue:metrics:recovered_tasks"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -155,6 +173,7 @@ WORKER_SERVICE_NAME = os.getenv("WORKER_SERVICE_NAME", "service://luminapv-visio
 REDIS_URL = os.getenv("REDIS_URL", "redis://state.luminapv.local:6379/0")
 GATEWAY_TIMEOUT_SECONDS = float(os.getenv("GATEWAY_TIMEOUT_SECONDS", "60.0"))
 DEFAULT_LOCK_TTL_SECONDS = int(os.getenv("DEFAULT_LOCK_TTL_SECONDS", "30"))
+MAX_TASK_RETRIES = int(os.getenv("MAX_TASK_RETRIES", "3"))
 
 # AWS Ingestion Configuration (protected and resilient)
 AWS_INGESTION_ENABLED = os.getenv("AWS_INGESTION_ENABLED", "false").lower() in ("true", "1", "yes")
@@ -616,6 +635,7 @@ class BatchStatusResponse(BaseModel):
     progress_percentage: float
     batch_summary: Optional[BatchSummary] = None
     modules: List[Dict[str, Any]] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
@@ -667,11 +687,43 @@ async def serve_fixture(filename: str):
     )
 
 
+async def get_work_queue_metrics(client: Optional[aioredis.Redis]) -> Dict[str, int]:
+    """
+    Collects reliable work-queue metrics (pending, inflight, dlq, recovered)
+    from Redis with automatic fallback to shared in-memory stores.
+    """
+    if client is not None:
+        try:
+            pending = int(await client.llen(TASK_QUEUE_KEY) or 0)
+            dlq_count = int(await client.llen(DLQ_KEY) or 0)
+            inflight_keys = await client.keys(f"{INFLIGHT_KEY_PREFIX}:*")
+            raw_rec = await client.get(RECOVERED_TASKS_COUNTER_KEY)
+            recovered = int(raw_rec) if raw_rec else int(_SHARED_LOCAL_QUEUE_METRICS.get("recovered_tasks_count", 0))
+            return {
+                "pending_tasks": pending,
+                "inflight_tasks": len(inflight_keys or []),
+                "dlq_count": dlq_count,
+                "recovered_tasks_count": recovered,
+            }
+        except Exception:
+            pass
+
+    inflight_total = sum(len(v) for v in _SHARED_LOCAL_PROCESSING_QUEUES.values())
+    if inflight_total == 0:
+        inflight_total = len(_SHARED_LOCAL_INFLIGHT_TASKS)
+    return {
+        "pending_tasks": len(_SHARED_LOCAL_TASK_QUEUE),
+        "inflight_tasks": inflight_total,
+        "dlq_count": len(_SHARED_LOCAL_DLQ),
+        "recovered_tasks_count": int(_SHARED_LOCAL_QUEUE_METRICS.get("recovered_tasks_count", 0)),
+    }
+
+
 @app.get("/health", tags=["Telemetry"])
 @app.get("/api/v1/health", tags=["Telemetry"])
 async def health_check():
     """
-    Gateway health probe and worker connectivity status.
+    Gateway health probe, worker connectivity status, and reliable work-queue metrics.
     """
     worker_status = "unknown"
     try:
@@ -681,6 +733,9 @@ async def health_check():
     except Exception as e:
         worker_status = f"unreachable ({type(e).__name__})"
 
+    redis_client = await resolver.get_client()
+    queue_metrics = await get_work_queue_metrics(redis_client)
+
     return {
         "status": "healthy",
         "service": "node1_gateway",
@@ -688,6 +743,7 @@ async def health_check():
         "worker_service_url": WORKER_SERVICE_URL,
         "worker_connectivity": worker_status,
         "aws_ingestion_enabled": AWS_INGESTION_ENABLED,
+        "queue_metrics": queue_metrics,
         "sqs_audit_consumer": sqs_consumer.get_stats()
     }
 
@@ -914,28 +970,34 @@ async def analyze_bulk(
             "user_image_key": user_image_key,
             "content_sha256": content_sha256,
             "user_id": user_id,
+            "attempt": 1,
+            "max_retries": MAX_TASK_RETRIES,
             "correlation_id": cid,
         }
 
-        # Publish to AWS SQS if client is active
-        if sqs_client is not None and QUEUE_URL:
+        # Publish to AWS SQS if enabled and client is active
+        sqs_published = False
+        if AWS_INGESTION_ENABLED and sqs_client is not None and QUEUE_URL:
             try:
                 await asyncio.to_thread(
                     sqs_client.send_message,
                     QueueUrl=QUEUE_URL,
                     MessageBody=json.dumps(task_msg)
                 )
+                sqs_published = True
             except Exception as sqs_err:
                 logger.warning(f"AWS SQS task publish fallback for '{s3_image_key}': {sqs_err}")
 
-        # Always enqueue into Redis list and in-memory queue for offline/local workers
-        if client is not None:
-            try:
-                await client.rpush("luminapv:queue:tasks", json.dumps(task_msg))
-            except Exception:
-                pass
+        # Enqueue into Redis/memory fallback queue ONLY when AWS SQS is disabled or publish failed
+        if not AWS_INGESTION_ENABLED or not sqs_published:
+            if client is not None:
+                try:
+                    await client.rpush(TASK_QUEUE_KEY, json.dumps(task_msg))
+                except Exception:
+                    pass
 
-        _SHARED_LOCAL_TASK_QUEUE.append(task_msg)
+            async with _SHARED_LOCK:
+                _SHARED_LOCAL_TASK_QUEUE.append(task_msg)
 
     return BatchCreatedResponse(
         batch_id=batch_id,
@@ -1000,7 +1062,7 @@ async def get_batch_status(
     results = list(batch.get("results", []))
 
     if (completed + failed) >= total and total > 0:
-        batch["status"] = "COMPLETED"
+        batch["status"] = "COMPLETED_WITH_ERRORS" if failed > 0 else "COMPLETED"
         progress_pct = 100.0
     else:
         progress_pct = round(((completed + failed) / float(total)) * 100.0, 1) if total > 0 else 0.0
@@ -1029,6 +1091,7 @@ async def get_batch_status(
         progress_percentage=progress_pct,
         batch_summary=summary,
         modules=results,
+        errors=list(batch.get("errors", [])),
         created_at=batch.get("created_at"),
         updated_at=batch.get("updated_at")
     )
@@ -1110,6 +1173,8 @@ async def get_cluster_status():
             except Exception:
                 pass
 
+    queue_metrics = await get_work_queue_metrics(client)
+
     return {
         "status": "healthy",
         "cluster_name": "luminapv-distributed-cluster",
@@ -1126,6 +1191,11 @@ async def get_cluster_status():
         "nodes": nodes,
         "active_locks": active_locks,
         "replication_stats": replication_stats,
+        "work_queue": queue_metrics,
+        "pending_tasks": queue_metrics["pending_tasks"],
+        "inflight_tasks": queue_metrics["inflight_tasks"],
+        "dlq_count": queue_metrics["dlq_count"],
+        "recovered_tasks_count": queue_metrics["recovered_tasks_count"],
         "sqs_audit": sqs_consumer.get_stats(),
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
@@ -1195,7 +1265,7 @@ async def list_dlq_tasks_protected(
     used_redis = False
     if client is not None:
         try:
-            raw_items = await client.lrange("luminapv:queue:dlq", 0, limit - 1)
+            raw_items = await client.lrange(DLQ_KEY, 0, limit - 1)
             used_redis = True
             for raw in raw_items or []:
                 s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
@@ -1230,7 +1300,7 @@ async def reprocess_dlq_tasks_protected(
         try:
             idx = 0
             for _ in range(max(1, max_items)):
-                raw = await client.lindex("luminapv:queue:dlq", idx)
+                raw = await client.lindex(DLQ_KEY, idx)
                 used_redis = True
                 if not raw:
                     break
@@ -1250,8 +1320,8 @@ async def reprocess_dlq_tasks_protected(
                 payload.pop("moved_to_dlq_at", None)
                 payload["reprocessed_from_dlq"] = True
                 payload["reprocessed_at"] = datetime.now(timezone.utc).isoformat()
-                await client.rpush("luminapv:queue:tasks", json.dumps(payload))
-                await client.lrem("luminapv:queue:dlq", 1, raw)
+                await client.rpush(TASK_QUEUE_KEY, json.dumps(payload))
+                await client.lrem(DLQ_KEY, 1, raw)
                 requeued += 1
         except Exception:
             if not used_redis:

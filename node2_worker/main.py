@@ -33,6 +33,10 @@ try:
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
         _SHARED_LOCAL_BATCH_STORE,
+        _SHARED_LOCAL_PROCESSING_QUEUES,
+        _SHARED_LOCAL_INFLIGHT_TASKS,
+        _SHARED_LOCAL_DLQ,
+        _SHARED_LOCAL_QUEUE_METRICS,
     )
     from node2_worker.observability import (
         configure_structured_logging,
@@ -49,6 +53,10 @@ except ImportError:
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
         _SHARED_LOCAL_BATCH_STORE,
+        _SHARED_LOCAL_PROCESSING_QUEUES,
+        _SHARED_LOCAL_INFLIGHT_TASKS,
+        _SHARED_LOCAL_DLQ,
+        _SHARED_LOCAL_QUEUE_METRICS,
     )
     from observability import (
         configure_structured_logging,
@@ -661,7 +669,9 @@ task_consumer = WorkerTaskConsumer(
     bucket_name=BUCKET_NAME,
     aws_region=AWS_REGION,
     aws_ingestion_enabled=AWS_INGESTION_ENABLED,
-    replicator=replicator
+    replicator=replicator,
+    election_manager=election_manager,
+    service_registry=registry,
 )
 configure_structured_logging("node2_worker", NODE_ID)
 ring_buffer_handler.set_redis_provider(lambda: registry.redis_client)
@@ -799,6 +809,7 @@ async def health_check():
     """
     meta = await registry.register_heartbeat()
     stats = await replicator.get_replication_stats()
+    queue_metrics = await task_consumer.get_queue_metrics()
     return {
         "status": "healthy",
         "service": "node2_worker",
@@ -815,6 +826,11 @@ async def health_check():
         "consistency_model": stats["consistency_model"],
         "replicated_modules_count": stats["total_replicated_modules"],
         "task_consumer": task_consumer.get_stats(),
+        "queue_metrics": queue_metrics,
+        "pending_tasks": queue_metrics["pending_tasks"],
+        "inflight_tasks": queue_metrics["inflight_tasks"],
+        "dlq_count": queue_metrics["dlq_count"],
+        "recovered_tasks_count": queue_metrics["recovered_tasks_count"],
         "last_seen": meta["last_seen"],
         "registry_backend": meta["registry_backend"],
     }

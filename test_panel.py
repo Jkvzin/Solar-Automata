@@ -67,6 +67,7 @@ def find_default_image() -> str:
     """Busca uma imagem padrão de teste no repositório."""
     candidates = [
         Path(__file__).resolve().parent / "tests" / "fixtures" / "scan_module_6x12_fail.png",
+        Path(__file__).resolve().parent / "fixtures" / "demo_sample_pack" / "02_module_6x12_fail_multicrack.png",
         Path(__file__).resolve().parent / "tests" / "fixtures" / "scan_module_6x10_pass.png",
         Path(__file__).resolve().parent / "tests" / "fixtures" / "scan_module_12x10_fail.png",
         Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "scan_module_6x12_fail.png"
