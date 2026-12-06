@@ -30,6 +30,7 @@ from cv_engine import (
     CellBoundingBox,
     CellInspection,
     DefectType,
+    _resolve_spatial_partitions,
     _trim_cell_gap_margins,
     apply_clahe_normalization,
     apply_spatial_grid_consistency,
@@ -619,27 +620,30 @@ class TestCVEngine(unittest.TestCase):
 
     def test_letterbox_square_pad_preserves_geometry_without_stretch(self):
         """
-        Verify letterbox_square_pad produces exact 224x224 uint8 outputs across
-        rectangular Half-Cut (6x24, 12x10), extreme aspect ratios, and 300x300 cells
-        without geometric stretch (preserving diagonal line angles).
+        Verify letterbox_square_pad always produces exact (224, 224, 3) uint8 outputs across
+        grayscale, BGR, BGRA, rectangular Half-Cut (6x24, 12x10), extreme aspect ratios,
+        and 300x300 cells without geometric stretch, and rejects invalid border_mode.
         """
-        # 1. Half-Cut 6x24 portrait-like cell (96x42) and 12x10 (35x60)
-        for shape in [(96, 42), (35, 60, 3), (20, 180), (300, 300, 3)]:
+        # 1. Half-Cut 6x24 portrait-like cell (96x42), 12x10 (35x60), extreme & BGRA
+        for shape in [(96, 42), (35, 60, 3), (40, 80, 4), (20, 180), (300, 300, 3)]:
             with self.subTest(shape=shape):
                 crop = np.full(shape, 165, dtype=np.uint8)
                 padded_const = letterbox_square_pad(crop, target_size=224, border_mode=cv2.BORDER_CONSTANT)
                 padded_refl = letterbox_square_pad(crop, target_size=224, border_mode=cv2.BORDER_REFLECT_101)
-                exp_shape = (224, 224) if len(shape) == 2 else (224, 224, 3)
-                self.assertEqual(padded_const.shape, exp_shape)
-                self.assertEqual(padded_refl.shape, exp_shape)
+                self.assertEqual(padded_const.shape, (224, 224, 3))
+                self.assertEqual(padded_refl.shape, (224, 224, 3))
                 self.assertEqual(padded_const.dtype, np.uint8)
                 self.assertEqual(padded_refl.dtype, np.uint8)
+
+        with self.assertRaises(ValueError):
+            letterbox_square_pad(np.full((32, 32, 3), 150, dtype=np.uint8), border_mode=99999)
 
         # 2. Verify a 45-degree diagonal crack on a 50x100 Half-Cut crop keeps 1:1 slope (no stretch)
         rect_crop = np.full((50, 100), 180, dtype=np.uint8)
         cv2.line(rect_crop, (25, 5), (65, 45), color=10, thickness=2)
         padded = letterbox_square_pad(rect_crop, target_size=224, border_mode=cv2.BORDER_CONSTANT)
-        dark_pts = np.column_stack(np.where(padded < 60))
+        self.assertEqual(padded.shape, (224, 224, 3))
+        dark_pts = np.column_stack(np.where(padded[:, :, 0] < 60))
         self.assertGreater(len(dark_pts), 20)
         dy = float(dark_pts[:, 0].max() - dark_pts[:, 0].min())
         dx = float(dark_pts[:, 1].max() - dark_pts[:, 1].min())
@@ -699,6 +703,7 @@ class TestCVEngine(unittest.TestCase):
             tta_res = classify_single_cell_tta_yolo(crop, model=borderline_model)
             self.assertFalse(tta_res[0])
             self.assertEqual(tta_res[1], DefectType.NONE)
+            self.assertEqual(borderline_model.last_input_shapes, [(224, 224, 3), (224, 224, 3), (224, 224, 3)])
 
             # 0.72 >= 0.68 -> defective across single, batch, and TTA
             self.assertTrue(classify_cell_yolo(crop, model=strong_model)[0])
@@ -707,6 +712,27 @@ class TestCVEngine(unittest.TestCase):
 
             # Explicit threshold override 0.55 flips 0.60 -> True
             self.assertTrue(classify_cell_yolo(crop, model=borderline_model, defect_threshold=0.55)[0])
+
+            # Inverted class ordering ({0: "defeituosa", 1: "boa"} and string keys)
+            for names_map in ({0: "defeituosa", 1: "boa"}, {"0": "defeituosa", "1": "boa"}):
+                inv_res = type("_InvRes", (), {})()
+                inv_res.names = names_map
+                inv_probs = type("_InvProbs", (), {})()
+                inv_probs.data = np.array([0.74, 0.26], dtype=np.float32)
+                inv_probs.top1 = 0
+                inv_probs.top1conf = 0.74
+                inv_res.probs = inv_probs
+                inv_model = type("_InvModel", (), {"__call__": lambda _self, _inp, verbose=False, _r=inv_res: [_r]})()
+                is_def_inv, dtype_inv, conf_inv = classify_cell_yolo(crop, model=inv_model)
+                self.assertTrue(is_def_inv)
+                self.assertEqual(dtype_inv, DefectType.DEFEITUOSA)
+                self.assertAlmostEqual(conf_inv, 0.74, places=3)
+
+            # Non-finite values (NaN / inf) must safely fall back to 0.68 instead of disabling detection
+            for bad_val in ("nan", "inf", "-inf"):
+                os.environ["YOLO_DEFECT_THRESHOLD"] = bad_val
+                self.assertAlmostEqual(get_yolo_defect_threshold(), 0.68, places=4)
+            self.assertAlmostEqual(get_yolo_defect_threshold(override=float("nan")), 0.68, places=4)
         finally:
             if orig_env is None:
                 os.environ.pop("YOLO_DEFECT_THRESHOLD", None)
@@ -787,6 +813,114 @@ class TestCVEngine(unittest.TestCase):
 
         self.assertFalse(by_pos[(0, 12)].is_defective)
 
+    def test_spatial_grid_two_pass_radiometric_veto_and_12x10_partitions(self):
+        """
+        Verify:
+        - Two-pass spatial consistency: suppressed isolated FP does NOT reinforce adjacent borderline cell;
+        - Separation of radiometric_support vs radiometric_veto (no dead branch on threshold - 0.08);
+        - Symmetric Half-Cut partitions (6x12 vs 12x6 = 1 partition; 6x18 vs 18x6 = 2 partitions)
+          and vertical morphological closing (closed_v) on 12x10 without bleeding across central busbar.
+        """
+        # Partition symmetry checks
+        self.assertEqual(len(_resolve_spatial_partitions(6, 12)), 1)
+        self.assertEqual(len(_resolve_spatial_partitions(12, 6)), 1)
+        self.assertEqual(len(_resolve_spatial_partitions(6, 18)), 2)
+        self.assertEqual(len(_resolve_spatial_partitions(18, 6)), 2)
+        self.assertEqual(len(_resolve_spatial_partitions(12, 10)), 2)
+
+        def _make_grid(rows: int, cols: int):
+            grid_cells = []
+            probs = {}
+            for r in range(rows):
+                for c in range(cols):
+                    idx = r * cols + c
+                    bbox = CellBoundingBox(
+                        x=c * 20, y=r * 40, width=20, height=40,
+                        x_pct=4.0, y_pct=8.0, width_pct=4.0, height_pct=8.0,
+                    )
+                    grid_cells.append(
+                        CellInspection(
+                            index=idx, row=r, col=c, is_defective=False,
+                            defect_type=DefectType.NONE, confidence=0.92, bbox=bbox,
+                        )
+                    )
+                    probs[(r, c)] = 0.08
+            return grid_cells, probs
+
+        # A. Two-pass paradox & radiometric_support vs radiometric_veto on 6x10
+        cells_a, probs_a = _make_grid(6, 10)
+        rad_sup_a = {(r, c): False for r in range(6) for c in range(10)}
+        rad_veto_a = {(r, c): False for r in range(6) for c in range(10)}
+
+        def _set_a(r: int, c: int, is_def: bool, dtype: DefectType, p_def: float):
+            idx = r * 10 + c
+            probs_a[(r, c)] = p_def
+            cells_a[idx] = cells_a[idx].model_copy(
+                update={
+                    "is_defective": is_def,
+                    "defect_type": dtype,
+                    "confidence": round(p_def if is_def else (1.0 - p_def), 4),
+                }
+            )
+
+        # Two-pass test: [FP_isolado(0,0), borderline(0,1, p=0.56), Anchor(0,2)] -> only Anchor survives
+        _set_a(0, 0, True, DefectType.DEFEITUOSA, 0.70)
+        _set_a(0, 1, False, DefectType.NONE, 0.56)
+        _set_a(0, 2, True, DefectType.DEFEITUOSA, 0.90)
+
+        # Anchor at (3, 5) with 4-adjacent neighbors testing radiometric_support vs threshold - 0.08 (0.60)
+        _set_a(3, 5, True, DefectType.DEFEITUOSA, 0.90)
+        _set_a(3, 4, False, DefectType.NONE, 0.56)  # neutral, < 0.60 -> stays False
+        _set_a(3, 6, False, DefectType.NONE, 0.62)  # neutral, >= 0.60 -> reinforced True
+        _set_a(2, 5, False, DefectType.NONE, 0.56)  # positive radiometric support -> reinforced True
+        rad_sup_a[(2, 5)] = True
+        _set_a(4, 5, False, DefectType.NONE, 0.65)  # explicit veto -> stays False
+        rad_veto_a[(4, 5)] = True
+
+        refined_a = apply_spatial_grid_consistency(
+            cells_a,
+            rows=6,
+            cols=10,
+            raw_defect_probs=probs_a,
+            radiometric_support=rad_sup_a,
+            radiometric_veto=rad_veto_a,
+            defect_threshold=0.68,
+        )
+        by_a = {(c.row, c.col): c for c in refined_a}
+        self.assertFalse(by_a[(0, 0)].is_defective)
+        self.assertFalse(by_a[(0, 1)].is_defective)
+        self.assertTrue(by_a[(0, 2)].is_defective)
+        self.assertFalse(by_a[(3, 4)].is_defective)
+        self.assertTrue(by_a[(3, 6)].is_defective)
+        self.assertTrue(by_a[(2, 5)].is_defective)
+        self.assertFalse(by_a[(4, 5)].is_defective)
+
+        # B. Vertical closing (closed_v) and central busbar isolation on 12x10 Half-Cut
+        cells_b, probs_b = _make_grid(12, 10)
+        for r, p in [(1, 0.85), (2, 0.58), (3, 0.84), (4, 0.85), (5, 0.85)]:
+            idx = r * 10 + 4
+            is_d = (r != 2)
+            probs_b[(r, 4)] = p
+            cells_b[idx] = cells_b[idx].model_copy(
+                update={
+                    "is_defective": is_d,
+                    "defect_type": DefectType.DEFEITUOSA if is_d else DefectType.NONE,
+                    "confidence": p if is_d else (1.0 - p),
+                }
+            )
+        # Cell (6, 4) across central busbar (row 5 -> row 6) must NOT be reinforced
+        probs_b[(6, 4)] = 0.64
+        refined_b = apply_spatial_grid_consistency(
+            cells_b,
+            rows=12,
+            cols=10,
+            raw_defect_probs=probs_b,
+            defect_threshold=0.68,
+        )
+        by_b = {(c.row, c.col): c for c in refined_b}
+        self.assertTrue(by_b[(2, 4)].is_defective)
+        self.assertFalse(by_b[(6, 4)].is_defective)
+
     def test_model_sha256_invalidates_on_threshold_change(self):
         """Verify get_model_sha256 incorporates calibration parameters to auto-invalidate Redis cache."""
         orig_env = os.environ.get("YOLO_DEFECT_THRESHOLD")
@@ -809,7 +943,9 @@ class TestCVEngine(unittest.TestCase):
         Validate letterbox 224x224 + calibrated threshold (0.68) on real EL cell dataset
         (datasets/amostra) when present locally, or on reference repository fixtures otherwise.
         """
-        amostra_dir = Path(__file__).resolve().parent.parent.parent / "datasets" / "amostra"
+        repo_amostra = Path(__file__).resolve().parent.parent / "datasets" / "amostra"
+        parent_amostra = Path(__file__).resolve().parent.parent.parent / "datasets" / "amostra"
+        amostra_dir = repo_amostra if repo_amostra.is_dir() else parent_amostra
         if amostra_dir.is_dir():
             model = get_yolo_classifier()
             crops, y_true = [], []
