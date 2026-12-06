@@ -34,6 +34,9 @@ services:
       - WORKER_DNS_NAME=worker-1.luminapv.local
       - REDIS_URL=redis://state.luminapv.local:6379/0
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
+      - TASK_PROCESSING_TIMEOUT_SECONDS=${TASK_PROCESSING_TIMEOUT_SECONDS:-60}
+      - MAX_TASK_RETRIES=${MAX_TASK_RETRIES:-3}
+      - REAPER_INTERVAL_SECONDS=${REAPER_INTERVAL_SECONDS:-4.0}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-2}
       - AWS_S3_BUCKET=${AWS_S3_BUCKET:-dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026}
@@ -76,6 +79,9 @@ services:
       - WORKER_DNS_NAME=worker-2.luminapv.local
       - REDIS_URL=redis://state.luminapv.local:6379/0
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
+      - TASK_PROCESSING_TIMEOUT_SECONDS=${TASK_PROCESSING_TIMEOUT_SECONDS:-60}
+      - MAX_TASK_RETRIES=${MAX_TASK_RETRIES:-3}
+      - REAPER_INTERVAL_SECONDS=${REAPER_INTERVAL_SECONDS:-4.0}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-2}
       - AWS_S3_BUCKET=${AWS_S3_BUCKET:-dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026}

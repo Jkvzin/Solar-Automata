@@ -56,6 +56,10 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         worker_module._SHARED_LOCAL_TASK_QUEUE.clear()
         worker_module._SHARED_LOCAL_RAW_STORAGE.clear()
         worker_module._SHARED_LOCAL_BATCH_STORE.clear()
+        worker_module._SHARED_LOCAL_PROCESSING_QUEUES.clear()
+        worker_module._SHARED_LOCAL_INFLIGHT_TASKS.clear()
+        worker_module._SHARED_LOCAL_DLQ.clear()
+        worker_module._SHARED_LOCAL_QUEUE_METRICS["recovered_tasks_count"] = 0
         self.mock_s3.upload_fileobj.side_effect = None
         self.mock_s3.put_object.side_effect = None
         self.mock_sqs.send_message.side_effect = None
@@ -1303,7 +1307,8 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             ("files", ("mod_a.png", b"test_bytes_a", "image/png")),
             ("files", ("mod_b.png", b"test_bytes_b", "image/png"))
         ]
-        resp = self.gateway_client.post("/api/v1/analyze/bulk", files=files)
+        with patch.object(gateway_module, "AWS_INGESTION_ENABLED", True):
+            resp = self.gateway_client.post("/api/v1/analyze/bulk", files=files)
         self.assertEqual(resp.status_code, 202)
         body = resp.json()
 
@@ -1462,6 +1467,441 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(consumer.tasks_processed, 1)
 
     # -------------------------------------------------------------------------
+    # Issue #31: Reliable Work Queue, Orphan Reaper, Lua Atomicity & DLQ Tests
+    # -------------------------------------------------------------------------
+    def test_reliable_queue_lmove_crash_and_leader_reaper_recovery(self):
+        """
+        Issue #31: Worker-1 moves a task to its processing queue and crashes before completion.
+        Leader (worker-2) detects expired heartbeat/timeout, requeues the orphan task with
+        incremented attempt, and completes the batch with zero module loss.
+        """
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer
+
+        img_path = self.fixtures_dir / "scan_module_6x10_pass.png"
+        with open(img_path, "rb") as f:
+            raw_bytes = f.read()
+
+        with patch.object(gateway_module, "AWS_INGESTION_ENABLED", False):
+            resp = self.gateway_client.post(
+                "/api/v1/analyze/bulk",
+                files=[
+                    ("files", ("panel_1.png", raw_bytes, "image/png")),
+                    ("files", ("panel_2.png", raw_bytes, "image/png")),
+                ],
+            )
+            self.assertEqual(resp.status_code, 202)
+            batch_id = resp.json()["batch_id"]
+
+        # Simulate worker-1 dequeuing task 1 into processing:worker-1 and crashing mid-inference
+        crashed_task = worker_module._SHARED_LOCAL_TASK_QUEUE.pop(0)
+        worker_module._SHARED_LOCAL_PROCESSING_QUEUES["worker-1"] = [crashed_task]
+        worker_module._SHARED_LOCAL_INFLIGHT_TASKS[crashed_task["scan_id"]] = {
+            "scan_id": crashed_task["scan_id"],
+            "batch_id": batch_id,
+            "node_id": "worker-1",
+            "attempt": 1,
+            "started_at": 100.0,
+            "timeout_at": 160.0,
+        }
+
+        # Worker-2 is elected LEADER and runs Orphan Task Reaper (only worker-2 is alive)
+        leader_consumer = WorkerTaskConsumer(node_id="worker-2", aws_ingestion_enabled=False)
+        reap_stats = asyncio.run(leader_consumer.reap_orphaned_tasks(active_node_ids={"worker-2"}))
+        self.assertEqual(reap_stats["requeued"], 1)
+        self.assertEqual(reap_stats["moved_to_dlq"], 0)
+        self.assertEqual(leader_consumer.recovered_tasks_count, 1)
+
+        # Verify task was requeued with incremented attempt
+        requeued_items = [
+            t for t in worker_module._SHARED_LOCAL_TASK_QUEUE
+            if t["scan_id"] == crashed_task["scan_id"]
+        ]
+        self.assertEqual(len(requeued_items), 1)
+        self.assertEqual(requeued_items[0]["attempt"], 2)
+
+        # Worker-2 drains both tasks (original task 2 + recovered task 1)
+        self.assertTrue(asyncio.run(leader_consumer.poll_and_process_one()))
+        self.assertTrue(asyncio.run(leader_consumer.poll_and_process_one()))
+
+        batch_resp = self.gateway_client.get(f"/api/v1/batches/{batch_id}")
+        self.assertEqual(batch_resp.status_code, 200)
+        b_data = batch_resp.json()
+        self.assertEqual(b_data["status"], "COMPLETED")
+        self.assertEqual(b_data["total_modules"], 2)
+        self.assertEqual(b_data["completed_modules"], 2)
+        self.assertEqual(b_data["failed_modules"], 0)
+
+    def test_reliable_queue_max_retries_moves_to_dlq_and_completes_batch(self):
+        """
+        Issue #31: Repeatedly failing tasks exceeding MAX_TASK_RETRIES move to DLQ,
+        increment failed_modules, and transition batch to COMPLETED_WITH_ERRORS without stalling.
+        """
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer
+
+        batch_id = "batch-dlq-001"
+        scan_id = "scan-dlq-001"
+        worker_module._SHARED_LOCAL_BATCH_STORE[batch_id] = {
+            "batch_id": batch_id,
+            "total_modules": 1,
+            "completed_modules": 0,
+            "failed_modules": 0,
+            "status": "PROCESSING",
+            "created_at": "2026-12-06T12:00:00Z",
+            "updated_at": "2026-12-06T12:00:00Z",
+            "results": [],
+            "errors": [],
+            "processed_scan_ids": {},
+        }
+
+        # Task already at attempt=3 (max_retries=3) orphaned in dead worker-1
+        poison_task = {
+            "task_type": "INSPECT_MODULE",
+            "batch_id": batch_id,
+            "scan_id": scan_id,
+            "filename": "poison.png",
+            "s3_image_key": f"raw_uploads/{batch_id}/{scan_id}.png",
+            "attempt": 3,
+        }
+        worker_module._SHARED_LOCAL_PROCESSING_QUEUES["worker-1"] = [poison_task]
+        worker_module._SHARED_LOCAL_INFLIGHT_TASKS[scan_id] = {
+            "scan_id": scan_id,
+            "batch_id": batch_id,
+            "node_id": "worker-1",
+            "attempt": 3,
+            "timeout_at": 1.0,
+        }
+
+        leader = WorkerTaskConsumer(node_id="worker-2", aws_ingestion_enabled=False, max_retries=3)
+        reap_stats = asyncio.run(leader.reap_orphaned_tasks(active_node_ids={"worker-2"}))
+        self.assertEqual(reap_stats["moved_to_dlq"], 1)
+        self.assertEqual(len(worker_module._SHARED_LOCAL_DLQ), 1)
+        self.assertEqual(worker_module._SHARED_LOCAL_DLQ[0]["scan_id"], scan_id)
+
+        # Batch must transition cleanly to COMPLETED_WITH_ERRORS instead of hanging
+        poll_resp = self.gateway_client.get(f"/api/v1/batches/{batch_id}")
+        self.assertEqual(poll_resp.status_code, 200)
+        body = poll_resp.json()
+        self.assertEqual(body["status"], "COMPLETED_WITH_ERRORS")
+        self.assertEqual(body["failed_modules"], 1)
+        self.assertEqual(body["progress_percentage"], 100.0)
+
+        # DLQ endpoint lists the failed task
+        dlq_resp = self.gateway_client.get("/api/v1/cluster/dlq")
+        self.assertEqual(dlq_resp.status_code, 200)
+        self.assertEqual(dlq_resp.json()["dlq_count"], 1)
+
+    def test_update_batch_tracker_lua_atomic_and_scan_id_idempotency(self):
+        """
+        Issue #31: update_batch_tracker invokes atomic Lua script in Redis and deduplicates
+        repeated scan_ids (idempotency after failover) as well as concurrent worker updates.
+        """
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer, _LUA_UPDATE_BATCH_TRACKER
+
+        batch_id = "batch-lua-001"
+        worker_module._SHARED_LOCAL_BATCH_STORE[batch_id] = {
+            "batch_id": batch_id,
+            "total_modules": 2,
+            "completed_modules": 0,
+            "failed_modules": 0,
+            "status": "PROCESSING",
+            "created_at": "2026-12-06T12:00:00Z",
+            "updated_at": "2026-12-06T12:00:00Z",
+            "results": [],
+            "errors": [],
+            "processed_scan_ids": {},
+        }
+
+        mock_redis = AsyncMock()
+        mock_redis.eval.return_value = "{}"
+
+        consumer_1 = WorkerTaskConsumer(node_id="worker-1", aws_ingestion_enabled=False)
+        consumer_2 = WorkerTaskConsumer(node_id="worker-2", aws_ingestion_enabled=False)
+        consumer_1.redis_client = mock_redis
+        consumer_2.redis_client = mock_redis
+
+        async def run_updates():
+            await asyncio.gather(
+                consumer_1.update_batch_tracker(
+                    batch_id,
+                    {"module_id": "M1", "scan_id": "scan-1", "status": "PASS", "module_damage_percentage": 0.0},
+                    scan_id="scan-1",
+                ),
+                consumer_2.update_batch_tracker(
+                    batch_id,
+                    {"module_id": "M2", "scan_id": "scan-2", "status": "FAIL", "module_damage_percentage": 8.0},
+                    scan_id="scan-2",
+                ),
+            )
+            # Duplicate replay of scan-1 (e.g. post-failover redelivery) must be ignored
+            await consumer_2.update_batch_tracker(
+                batch_id,
+                {"module_id": "M1", "scan_id": "scan-1", "status": "PASS", "module_damage_percentage": 0.0},
+                scan_id="scan-1",
+            )
+
+        asyncio.run(run_updates())
+
+        self.assertEqual(mock_redis.eval.await_count, 3)
+        first_call_args = mock_redis.eval.await_args_list[0].args
+        self.assertEqual(first_call_args[0], _LUA_UPDATE_BATCH_TRACKER)
+        self.assertEqual(first_call_args[1], 1)
+        self.assertEqual(first_call_args[2], f"luminapv:batch:{batch_id}")
+
+        batch_state = worker_module._SHARED_LOCAL_BATCH_STORE[batch_id]
+        self.assertEqual(batch_state["completed_modules"], 2)
+        self.assertEqual(len(batch_state["results"]), 2)
+        self.assertEqual(batch_state["status"], "COMPLETED")
+
+    def test_sqs_transient_error_preserves_receipt_handle(self):
+        """
+        Issue #31: Transient CV/S3/network errors in SQS consumption do NOT delete the
+        ReceiptHandle (allowing VisibilityTimeout redelivery), while permanent errors delete it.
+        """
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer, TransientTaskError
+
+        mock_sqs_worker = unittest.mock.MagicMock()
+        consumer = WorkerTaskConsumer(
+            node_id="worker-sqs-resilient",
+            queue_url="https://sqs.us-east-2.amazonaws.com/123/queue",
+            bucket_name="test-bucket",
+            aws_ingestion_enabled=True,
+        )
+        consumer._sqs_client = mock_sqs_worker
+
+        transient_task = {
+            "task_type": "INSPECT_MODULE",
+            "batch_id": "batch-sqs-trans",
+            "scan_id": "scan-trans-1",
+            "filename": "transient.png",
+            "s3_image_key": "raw_uploads/batch-sqs-trans/scan-trans-1.png",
+        }
+        with patch.object(consumer, "fetch_raw_image", side_effect=TransientTaskError("S3 503 SlowDown")):
+            ok = asyncio.run(
+                consumer.process_task_payload(
+                    transient_task,
+                    receipt_handle="rh-keep-me",
+                    source="sqs",
+                )
+            )
+        self.assertFalse(ok)
+        mock_sqs_worker.delete_message.assert_not_called()
+
+        # Permanent error (corrupted bytes -> ValueError) must mark failure and delete SQS handle
+        with patch.object(consumer, "fetch_raw_image", return_value=b"not-an-image"), patch(
+            "node2_worker.sqs_task_consumer.evaluate_module",
+            side_effect=ValueError("Corrupted EL frame"),
+        ):
+            ok_perm = asyncio.run(
+                consumer.process_task_payload(
+                    transient_task,
+                    receipt_handle="rh-delete-perm",
+                    source="sqs",
+                )
+            )
+        self.assertFalse(ok_perm)
+        mock_sqs_worker.delete_message.assert_called_once_with(
+            QueueUrl="https://sqs.us-east-2.amazonaws.com/123/queue",
+            ReceiptHandle="rh-delete-perm",
+        )
+
+    def test_cluster_status_and_health_expose_queue_metrics(self):
+        """
+        Issue #31: /api/v1/cluster/status and /health expose pending_tasks, inflight_tasks,
+        dlq_count, and recovered_tasks_count.
+        """
+        worker_module._SHARED_LOCAL_TASK_QUEUE.append({"scan_id": "pending-1"})
+        worker_module._SHARED_LOCAL_PROCESSING_QUEUES["worker-1"] = [{"scan_id": "inflight-1"}]
+        worker_module._SHARED_LOCAL_DLQ.append({"scan_id": "dlq-1"})
+        worker_module._SHARED_LOCAL_QUEUE_METRICS["recovered_tasks_count"] = 2
+
+        cluster_resp = self.gateway_client.get("/api/v1/cluster/status")
+        self.assertEqual(cluster_resp.status_code, 200)
+        c_data = cluster_resp.json()
+        self.assertEqual(c_data["pending_tasks"], 1)
+        self.assertEqual(c_data["inflight_tasks"], 1)
+        self.assertEqual(c_data["dlq_count"], 1)
+        self.assertEqual(c_data["recovered_tasks_count"], 2)
+        self.assertEqual(c_data["work_queue"]["recovered_tasks_count"], 2)
+
+        worker_health = self.worker_client.get("/health")
+        self.assertEqual(worker_health.status_code, 200)
+        w_data = worker_health.json()
+        self.assertEqual(w_data["queue_metrics"]["pending_tasks"], 1)
+        self.assertEqual(w_data["queue_metrics"]["dlq_count"], 1)
+        self.assertEqual(w_data["recovered_tasks_count"], 2)
+
+    def test_dlq_reprocess_promotes_failed_scan_id_to_completed(self):
+        """
+        Issue #31 review fix: Reprocessing a DLQ task promotes processed_scan_ids[scan_id]
+        from 'failed' -> 'completed', decrements failed_modules, populates modules & errors,
+        and transitions batch status from COMPLETED_WITH_ERRORS to COMPLETED.
+        """
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer
+
+        batch_id = "batch-dlq-reproc-01"
+        scan_id = "scan-dlq-reproc-01"
+        worker_module._SHARED_LOCAL_BATCH_STORE[batch_id] = {
+            "batch_id": batch_id,
+            "total_modules": 1,
+            "completed_modules": 0,
+            "failed_modules": 0,
+            "status": "PROCESSING",
+            "created_at": "2026-12-06T12:00:00Z",
+            "updated_at": "2026-12-06T12:00:00Z",
+            "results": [],
+            "errors": [],
+            "processed_scan_ids": {},
+        }
+        img_bytes = (self.fixtures_dir / "scan_module_6x10_pass.png").read_bytes()
+        s3_key = f"raw_uploads/{batch_id}/{scan_id}.png"
+        worker_module._SHARED_LOCAL_RAW_STORAGE[s3_key] = img_bytes
+
+        # 1. Task hits max retries and lands in DLQ -> COMPLETED_WITH_ERRORS + errors list populated
+        poison_task = {
+            "task_type": "INSPECT_MODULE",
+            "batch_id": batch_id,
+            "scan_id": scan_id,
+            "filename": "recover_me.png",
+            "s3_image_key": s3_key,
+            "attempt": 3,
+        }
+        worker_module._SHARED_LOCAL_PROCESSING_QUEUES["worker-1"] = [poison_task]
+        leader = WorkerTaskConsumer(node_id="worker-2", aws_ingestion_enabled=False, max_retries=3)
+        reap_stats = asyncio.run(leader.reap_orphaned_tasks(active_node_ids={"worker-2"}))
+        self.assertEqual(reap_stats["moved_to_dlq"], 1)
+
+        poll_err = self.gateway_client.get(f"/api/v1/batches/{batch_id}")
+        self.assertEqual(poll_err.status_code, 200)
+        err_body = poll_err.json()
+        self.assertEqual(err_body["status"], "COMPLETED_WITH_ERRORS")
+        self.assertEqual(err_body["failed_modules"], 1)
+        self.assertGreaterEqual(len(err_body["errors"]), 1)
+
+        # 2. Reprocess from DLQ and drain task
+        reproc_resp = self.gateway_client.post("/api/v1/cluster/dlq/reprocess?max_items=5")
+        self.assertEqual(reproc_resp.status_code, 200)
+        self.assertEqual(reproc_resp.json()["requeued_count"], 1)
+        self.assertEqual(len(worker_module._SHARED_LOCAL_DLQ), 0)
+
+        self.assertTrue(asyncio.run(leader.poll_and_process_one()))
+
+        poll_ok = self.gateway_client.get(f"/api/v1/batches/{batch_id}")
+        self.assertEqual(poll_ok.status_code, 200)
+        ok_body = poll_ok.json()
+        self.assertEqual(ok_body["status"], "COMPLETED")
+        self.assertEqual(ok_body["completed_modules"], 1)
+        self.assertEqual(ok_body["failed_modules"], 0)
+        self.assertEqual(len(ok_body["modules"]), 1)
+
+    def test_worker_restart_recovers_own_processing_queue_and_missing_inflight(self):
+        """
+        Issue #31 review fix: WorkerTaskConsumer.recover_own_processing_queue() rescues leftover
+        tasks on fast restart, and reap_orphaned_tasks() rescues items with missing inflight metadata
+        across two consecutive scans even when owner_alive=True.
+        """
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer
+
+        # Case A: fast worker restart in memory
+        worker_module._SHARED_LOCAL_PROCESSING_QUEUES["worker-fast-restart"] = [
+            {"task_type": "INSPECT_MODULE", "batch_id": "b-rest", "scan_id": "s-rest", "attempt": 1}
+        ]
+        restarted = WorkerTaskConsumer(node_id="worker-fast-restart", aws_ingestion_enabled=False)
+        rec_count = asyncio.run(restarted.recover_own_processing_queue())
+        self.assertEqual(rec_count, 1)
+        self.assertEqual(len(worker_module._SHARED_LOCAL_PROCESSING_QUEUES.get("worker-fast-restart", [])), 0)
+        self.assertEqual(len(worker_module._SHARED_LOCAL_TASK_QUEUE), 1)
+        self.assertEqual(worker_module._SHARED_LOCAL_TASK_QUEUE[0]["attempt"], 2)
+
+        # Case B: Redis item with owner_alive=True and missing inflight metadata (e.g. crash right after LMOVE)
+        task_payload = json.dumps({"task_type": "INSPECT_MODULE", "batch_id": "b-zmb", "scan_id": "s-zmb", "attempt": 1}).encode("utf-8")
+        mock_redis = AsyncMock()
+        mock_redis.keys.return_value = [b"luminapv:queue:processing:worker-1"]
+        mock_redis.exists.return_value = 1  # owner_alive=True
+        mock_redis.lrange.return_value = [task_payload]
+        mock_redis.get.return_value = None  # missing inflight metadata
+        mock_redis.lrem.return_value = 1
+
+        leader = WorkerTaskConsumer(node_id="worker-2", aws_ingestion_enabled=False)
+        leader.redis_client = mock_redis
+
+        scan1 = asyncio.run(leader.reap_orphaned_tasks(now_ts=100.0, active_node_ids={"worker-1", "worker-2"}))
+        self.assertEqual(scan1["requeued"], 0)
+        scan2 = asyncio.run(leader.reap_orphaned_tasks(now_ts=105.0, active_node_ids={"worker-1", "worker-2"}))
+        self.assertEqual(scan2["requeued"], 1)
+        mock_redis.rpush.assert_awaited()
+
+    def test_analyze_bulk_does_not_double_enqueue_when_sqs_enabled_and_succeeds(self):
+        """
+        Issue #31 review fix: When AWS_INGESTION_ENABLED=True and SQS send_message succeeds,
+        gateway must NOT duplicate the task into the Redis/memory fallback queue; on SQS error it falls back.
+        """
+        self.mock_sqs.send_message.reset_mock()
+        self.mock_sqs.send_message.side_effect = None
+        self.mock_sqs.send_message.return_value = {"MessageId": "msg-ok"}
+
+        with patch.object(gateway_module, "AWS_INGESTION_ENABLED", True):
+            resp_ok = self.gateway_client.post(
+                "/api/v1/analyze/bulk",
+                files=[("files", ("sqs_only.png", b"bytes-sqs", "image/png"))],
+            )
+            self.assertEqual(resp_ok.status_code, 202)
+            self.assertEqual(len(worker_module._SHARED_LOCAL_TASK_QUEUE), 0)
+
+            # Now simulate SQS failure -> must fall back to local/Redis queue
+            self.mock_sqs.send_message.side_effect = RuntimeError("SQS outage")
+            resp_fb = self.gateway_client.post(
+                "/api/v1/analyze/bulk",
+                files=[("files", ("sqs_fb.png", b"bytes-fb", "image/png"))],
+            )
+            self.assertEqual(resp_fb.status_code, 202)
+            self.assertEqual(len(worker_module._SHARED_LOCAL_TASK_QUEUE), 1)
+
+    def test_dlq_reprocess_skips_malformed_json_without_local_fallback(self):
+        """
+        Issue #31 Round-2 review fix: Malformed JSON at head of Redis DLQ must NOT block
+        subsequent valid items or trigger _SHARED_LOCAL_DLQ fallback.
+        """
+        dlq_items = [
+            b"{corrupt-json-head",
+            json.dumps({"scan_id": "s-ok", "batch_id": "b-ok", "attempt": 3}).encode("utf-8"),
+        ]
+        queued_tasks = []
+        worker_module._SHARED_LOCAL_DLQ.append({"scan_id": "sentinel-local", "batch_id": "b-local", "attempt": 3})
+
+        mock_redis = AsyncMock()
+
+        async def fake_lindex(key, idx):
+            if key == "luminapv:queue:dlq" and 0 <= idx < len(dlq_items):
+                return dlq_items[idx]
+            return None
+
+        async def fake_rpush(key, val):
+            if key == "luminapv:queue:tasks":
+                queued_tasks.append(json.loads(val))
+            return len(queued_tasks)
+
+        async def fake_lrem(key, count, val):
+            if key == "luminapv:queue:dlq" and val in dlq_items:
+                dlq_items.remove(val)
+                return 1
+            return 0
+
+        mock_redis.lindex.side_effect = fake_lindex
+        mock_redis.rpush.side_effect = fake_rpush
+        mock_redis.lrem.side_effect = fake_lrem
+
+        with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=mock_redis)):
+            resp = self.gateway_client.post("/api/v1/cluster/dlq/reprocess?max_items=5")
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertEqual(body["requeued_count"], 1)
+            self.assertEqual(body["skipped_malformed"], 1)
+            self.assertEqual(len(queued_tasks), 1)
+            self.assertEqual(queued_tasks[0]["scan_id"], "s-ok")
+            self.assertEqual(queued_tasks[0]["attempt"], 1)
+            self.assertEqual(len(worker_module._SHARED_LOCAL_DLQ), 1)
+            self.assertEqual(worker_module._SHARED_LOCAL_DLQ[0]["scan_id"], "sentinel-local")
+
     # Issue #34: OAuth 2.0 Federated Auth, Token Encryption, RBAC & User Batches
     # -------------------------------------------------------------------------
     def test_oauth2_authorize_callback_pkce_state_and_token_encryption(self):
