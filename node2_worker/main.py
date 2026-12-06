@@ -12,6 +12,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 import redis.asyncio as aioredis
 
 from cv_engine import evaluate_module, generate_module_id, get_model_sha256, ModuleResult
@@ -693,13 +695,46 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+def _get_worker_allowed_origins() -> List[str]:
+    raw = os.getenv("ALLOWED_ORIGINS", "").strip()
+    env = os.getenv("LUMINAPV_ENV", "development").strip().lower()
+    if not raw:
+        return [
+            "https://localhost",
+            "https://gateway.luminapv.local",
+            "http://gateway.luminapv.local:8080",
+            "http://localhost:8080",
+        ]
+    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    if env in ("production", "prod"):
+        origins = [o for o in origins if o != "*"]
+    return origins or ["https://gateway.luminapv.local"]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_get_worker_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def verify_internal_service_token_middleware(request: Request, call_next):
+    """
+    Enforces X-Internal-Service-Token on worker internal endpoints (/api/v1/*)
+    whenever INTERNAL_SERVICE_TOKEN is configured in the environment.
+    """
+    expected_token = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
+    if expected_token and request.url.path.startswith("/api/v1/") and request.url.path != "/api/v1/health":
+        provided = (request.headers.get("X-Internal-Service-Token") or "").strip()
+        if not provided or not hmac.compare_digest(provided, expected_token):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Acesso interno negado: X-Internal-Service-Token ausente ou inválido."},
+            )
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -940,4 +975,10 @@ async def process_module(
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=WORKER_PORT)
+    ssl_certfile = os.getenv("SSL_CERTFILE") or None
+    ssl_keyfile = os.getenv("SSL_KEYFILE") or None
+    uvicorn_kwargs: Dict[str, Any] = {"host": "0.0.0.0", "port": WORKER_PORT}
+    if ssl_certfile and ssl_keyfile and os.path.isfile(ssl_certfile) and os.path.isfile(ssl_keyfile):
+        uvicorn_kwargs["ssl_certfile"] = ssl_certfile
+        uvicorn_kwargs["ssl_keyfile"] = ssl_keyfile
+    uvicorn.run(app, **uvicorn_kwargs)

@@ -614,7 +614,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         """dispatch_module_to_worker performs automatic failover if the primary worker is unreachable."""
         calls = []
 
-        async def mock_post(url, files):
+        async def mock_post(url, files, headers=None):
             calls.append(url)
             if "worker-1" in url:
                 # Primary fails with connection error
@@ -713,16 +713,38 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertIn("replication_stats", data)
 
     def test_gateway_cluster_election_endpoint(self):
-        """Gateway POST /api/v1/cluster/election requires cluster:admin scope and triggers re-election."""
+        """Gateway POST /api/v1/cluster/election requires admin RBAC and triggers re-election."""
+        # Unauthenticated request must return 401
         unauth_resp = self.gateway_client.post("/api/v1/cluster/election?action=step_down")
         self.assertEqual(unauth_resp.status_code, 401)
 
-        login_resp = self.gateway_client.post(
+        # Seeded admin logs in to authorize creating a dedicated admin account
+        seed_login = self.gateway_client.post(
             "/api/auth/login",
             json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
         )
-        self.assertEqual(login_resp.status_code, 200)
-        admin_token = login_resp.json()["access_token"]
+        self.assertEqual(seed_login.status_code, 200)
+        seed_admin_tok = seed_login.json()["access_token"]
+
+        # Register an admin user (authorized by seeded admin) and trigger election
+        reg_resp = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "Admin Election",
+                "email": f"admin.elec.{os.getpid()}.{id(self)}@luminapv.local",
+                "password": "AdminPassword!123",
+                "role": "admin",
+            },
+            headers={"Authorization": f"Bearer {seed_admin_tok}"},
+        )
+        if reg_resp.status_code == 201:
+            admin_token = reg_resp.json()["access_token"]
+        else:
+            login_resp = self.gateway_client.post(
+                "/api/auth/login",
+                json={"email": f"admin.elec.{os.getpid()}.{id(self)}@luminapv.local", "password": "AdminPassword!123"},
+            )
+            admin_token = login_resp.json()["access_token"]
 
         response = self.gateway_client.post(
             "/api/v1/cluster/election?action=step_down",
@@ -760,6 +782,13 @@ class TestDistributedAPIIntegration(unittest.TestCase):
 
     def test_auth_register_duplicate_and_logout_revocation(self):
         """POST /api/auth/register creates new operator, rejects duplicate email (409), and POST /api/auth/logout revokes JWT."""
+        seed_login = self.gateway_client.post(
+            "/api/auth/login",
+            json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+        )
+        self.assertEqual(seed_login.status_code, 200)
+        admin_hdr = {"Authorization": f"Bearer {seed_login.json()['access_token']}"}
+
         reg_resp = self.gateway_client.post(
             "/api/auth/register",
             json={
@@ -768,6 +797,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
                 "password": "StrongPassword!123",
                 "role": "engineer",
             },
+            headers=admin_hdr,
         )
         self.assertEqual(reg_resp.status_code, 201)
         reg_data = reg_resp.json()
@@ -784,6 +814,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
                 "password": "StrongPassword!123",
                 "role": "engineer",
             },
+            headers=admin_hdr,
         )
         self.assertEqual(dup_resp.status_code, 409)
 
@@ -1467,6 +1498,664 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(consumer.tasks_processed, 1)
 
     # -------------------------------------------------------------------------
+    # Issue #32: TLS/HTTPS Headers, AES-256-GCM At-Rest Encryption, Redis JTI & RBAC
+    # -------------------------------------------------------------------------
+    def test_security_data_encryptor_aes256gcm_and_oauth_redis_encryption(self):
+        """
+        Issue #32: DataEncryptor encrypts/decrypts text, JSON, and sensitive fields using AES-256-GCM,
+        rejects tampered ciphertexts, and stores encrypted OAuth tokens in Redis without plaintext leaks.
+        """
+        from node1_gateway.security import DataEncryptor, SENSITIVE_USER_FIELDS
+        from node1_gateway.auth import store_encrypted_oauth_tokens, load_encrypted_oauth_tokens
+
+        enc = DataEncryptor(secret_key="super-strong-test-encryption-key-2026-luminapv")
+        secret_text = "gho_secret_oauth_token_123456"
+        ciphertext = enc.encrypt_text(secret_text)
+        self.assertTrue(ciphertext.startswith("enc:v1:"))
+        self.assertNotIn(secret_text, ciphertext)
+        self.assertEqual(enc.decrypt_text(ciphertext), secret_text)
+
+        # Tampered ciphertext must fail GCM authentication tag verification
+        tampered = ciphertext[:-4] + ("AAAA" if ciphertext[-4:] != "AAAA" else "BBBB")
+        with self.assertRaises(Exception):
+            enc.decrypt_text(tampered)
+
+        # Field-level encryption/decryption
+        record = {
+            "user_id": "usr-enc-1",
+            "oauth_access_token": "ya29.access-token-raw",
+            "oauth_refresh_token": "1//refresh-token-raw",
+            "session_secret": "sess-secret-raw",
+        }
+        encrypted_rec = enc.encrypt_fields(record, SENSITIVE_USER_FIELDS)
+        for f in SENSITIVE_USER_FIELDS:
+            self.assertTrue(encrypted_rec[f].startswith("enc:v1:"))
+        decrypted_rec = enc.decrypt_fields(encrypted_rec, SENSITIVE_USER_FIELDS)
+        self.assertEqual(decrypted_rec, record)
+
+        # OAuth token persistence in Redis stores only encrypted payload
+        redis_kv = {}
+        mock_redis = AsyncMock()
+
+        async def fake_set(k, v, ex=None):
+            redis_kv[k] = v
+
+        async def fake_get(k):
+            return redis_kv.get(k)
+
+        mock_redis.set.side_effect = fake_set
+        mock_redis.get.side_effect = fake_get
+
+        raw_blob = asyncio.run(
+            store_encrypted_oauth_tokens(
+                user_id="usr-oauth-sec-1",
+                access_token="oauth-access-abc",
+                refresh_token="oauth-refresh-xyz",
+                provider="github",
+                redis_client=mock_redis,
+            )
+        )
+        self.assertTrue(raw_blob.startswith("enc:v1:"))
+        stored_val = redis_kv["luminapv:auth:oauth:usr-oauth-sec-1"]
+        self.assertTrue(stored_val.startswith("enc:v1:"))
+        self.assertNotIn("oauth-access-abc", stored_val)
+        self.assertNotIn("oauth-refresh-xyz", stored_val)
+
+        loaded = asyncio.run(load_encrypted_oauth_tokens("usr-oauth-sec-1", redis_client=mock_redis))
+        self.assertEqual(loaded["access_token"], "oauth-access-abc")
+        self.assertEqual(loaded["refresh_token"], "oauth-refresh-xyz")
+        self.assertEqual(loaded["provider"], "github")
+
+    def test_security_production_secret_validation(self):
+        """
+        Issue #32: validate_security_configuration rejects insecure/short secrets in production
+        and allows strong >= 32-char keys.
+        """
+        from node1_gateway.security import (
+            INSECURE_DEFAULT_DATA_KEY,
+            INSECURE_DEFAULT_JWT_SECRET,
+            validate_security_configuration,
+        )
+
+        # Development allows defaults
+        validate_security_configuration(
+            env="development",
+            jwt_secret=INSECURE_DEFAULT_JWT_SECRET,
+            data_key=INSECURE_DEFAULT_DATA_KEY,
+        )
+
+        # Production rejects default JWT secret
+        with self.assertRaises(RuntimeError):
+            validate_security_configuration(
+                env="production",
+                jwt_secret=INSECURE_DEFAULT_JWT_SECRET,
+                data_key="x" * 40,
+                internal_token="z" * 40,
+            )
+
+        # Production rejects default or short data key
+        with self.assertRaises(RuntimeError):
+            validate_security_configuration(
+                env="production",
+                jwt_secret="j" * 40,
+                data_key="too-short",
+                internal_token="z" * 40,
+            )
+
+        # Production rejects empty, default, or short INTERNAL_SERVICE_TOKEN
+        with self.assertRaises(RuntimeError):
+            validate_security_configuration(
+                env="production",
+                jwt_secret="j" * 40,
+                data_key="x" * 40,
+                internal_token="",
+            )
+        with self.assertRaises(RuntimeError):
+            validate_security_configuration(
+                env="production",
+                jwt_secret="j" * 40,
+                data_key="x" * 40,
+                internal_token="luminapv-dev-internal-service-token-2026-change-in-prod",
+            )
+
+        # Production accepts strong secrets
+        validate_security_configuration(
+            env="production",
+            jwt_secret="strong-prod-jwt-secret-key-at-least-32-chars",
+            data_key="strong-prod-data-encryption-key-32-chars",
+            internal_token="strong-prod-internal-service-token-32c",
+        )
+
+    def test_distributed_redis_jti_revocation_across_replicas(self):
+        """
+        Issue #32: Logout writes JTI revocation key to Redis with TTL; clearing local _REVOKED_TOKENS
+        (simulating a second gateway replica) still blocks the token via Redis.
+        """
+        import node1_gateway.auth as auth_module
+
+        redis_kv = {}
+        mock_redis = AsyncMock()
+
+        async def fake_set(k, v, ex=None):
+            redis_kv[k] = (v, ex)
+
+        async def fake_exists(k):
+            return 1 if k in redis_kv else 0
+
+        mock_redis.set.side_effect = fake_set
+        mock_redis.exists.side_effect = fake_exists
+
+        reg_resp = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "Replica Logout User",
+                "email": "replica.logout@luminapv.local",
+                "password": "StrongPassword!123",
+                "role": "operator",
+            },
+        )
+        self.assertEqual(reg_resp.status_code, 201)
+        token = reg_resp.json()["access_token"]
+
+        auth_module.set_auth_redis_client(mock_redis)
+        try:
+            logout_resp = self.gateway_client.post(
+                "/api/auth/logout",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(logout_resp.status_code, 200)
+            self.assertTrue(any(k.startswith("luminapv:auth:revoked:") for k in redis_kv))
+
+            # Clear in-memory blacklist to simulate a different gateway replica
+            auth_module._REVOKED_TOKENS.clear()
+
+            me_resp = self.gateway_client.get(
+                "/api/auth/me",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(me_resp.status_code, 401)
+        finally:
+            auth_module.set_auth_redis_client(None)
+
+    def test_security_headers_and_https_secure_cookie(self):
+        """
+        Issue #32: SecurityHeadersMiddleware sets HSTS, nosniff, X-Frame-Options, CSP, and
+        X-Correlation-ID; login sets Secure cookie flag when X-Forwarded-Proto=https.
+        """
+        health_resp = self.gateway_client.get(
+            "/api/v1/health/detailed",
+            headers={"X-Correlation-ID": "corr-sec-check-01"},
+        )
+        self.assertEqual(health_resp.status_code, 200)
+        self.assertEqual(health_resp.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains")
+        self.assertEqual(health_resp.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(health_resp.headers.get("X-Frame-Options"), "DENY")
+        self.assertIn("Content-Security-Policy", health_resp.headers)
+        self.assertEqual(health_resp.headers.get("X-Correlation-ID"), "corr-sec-check-01")
+        self.assertEqual(health_resp.json()["correlation_id"], "corr-sec-check-01")
+
+        login_resp = self.gateway_client.post(
+            "/api/auth/login",
+            json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        self.assertEqual(login_resp.status_code, 200)
+        set_cookie = login_resp.headers.get("set-cookie", "")
+        self.assertIn("luminapv_token=", set_cookie)
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("Secure", set_cookie)
+
+    def _register_or_login(self, name: str, email: str, role: str) -> tuple:
+        headers = {}
+        if role in ("admin", "auditor", "engineer"):
+            seed_login = self.gateway_client.post(
+                "/api/auth/login",
+                json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+            )
+            if seed_login.status_code == 200:
+                headers = {"Authorization": f"Bearer {seed_login.json()['access_token']}"}
+        resp = self.gateway_client.post(
+            "/api/auth/register",
+            json={"name": name, "email": email, "password": "StrongPassword!123", "role": role},
+            headers=headers,
+        )
+        if resp.status_code == 201:
+            data = resp.json()
+            self.gateway_client.cookies.clear()
+            return data["access_token"], data["user"]["user_id"]
+        login = self.gateway_client.post(
+            "/api/auth/login",
+            json={"email": email, "password": "StrongPassword!123"},
+        )
+        data = login.json()
+        self.gateway_client.cookies.clear()
+        return data["access_token"], data["user"]["user_id"]
+
+    def test_rbac_matrix_enforcement_401_403_200(self):
+        """
+        Issue #32: Granular RBAC scopes enforce 401 (unauthenticated), 403 (insufficient role),
+        and 200/202 (authorized role) across election, DLQ, telemetry, admin, and bulk endpoints.
+        """
+        viewer_tok, _ = self._register_or_login("Viewer User", "rbac.viewer@luminapv.local", "viewer")
+        op_tok, _ = self._register_or_login("Operator User", "rbac.operator@luminapv.local", "operator")
+        eng_tok, _ = self._register_or_login("Engineer User", "rbac.engineer@luminapv.local", "engineer")
+        adm_tok, _ = self._register_or_login("Admin User", "rbac.admin@luminapv.local", "admin")
+
+        # Unauthenticated -> 401
+        self.assertEqual(self.gateway_client.get("/api/v1/telemetry/metrics").status_code, 401)
+        self.assertEqual(self.gateway_client.get("/api/v1/cluster/dlq").status_code, 401)
+        self.assertEqual(self.gateway_client.get("/api/v1/admin/users").status_code, 401)
+        self.assertEqual(self.gateway_client.post("/api/v1/cluster/election").status_code, 401)
+
+        # Viewer cannot submit bulk batches or view telemetry/admin
+        self.assertEqual(
+            self.gateway_client.post(
+                "/api/v1/analyze/bulk",
+                files=[("files", ("v.png", b"bytes", "image/png"))],
+                headers={"Authorization": f"Bearer {viewer_tok}"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.gateway_client.get(
+                "/api/v1/telemetry/metrics",
+                headers={"Authorization": f"Bearer {viewer_tok}"},
+            ).status_code,
+            403,
+        )
+
+        # Operator can submit bulk batches (202), but is blocked (403) from telemetry, DLQ, election, admin
+        with patch.object(gateway_module, "AWS_INGESTION_ENABLED", False):
+            op_bulk = self.gateway_client.post(
+                "/api/v1/analyze/bulk",
+                files=[("files", ("op.png", b"bytes", "image/png"))],
+                headers={"Authorization": f"Bearer {op_tok}"},
+            )
+            self.assertEqual(op_bulk.status_code, 202)
+        self.assertEqual(
+            self.gateway_client.get(
+                "/api/v1/telemetry/metrics",
+                headers={"Authorization": f"Bearer {op_tok}"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.gateway_client.get(
+                "/api/v1/cluster/dlq",
+                headers={"Authorization": f"Bearer {op_tok}"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.gateway_client.post(
+                "/api/v1/cluster/election",
+                headers={"Authorization": f"Bearer {op_tok}"},
+            ).status_code,
+            403,
+        )
+
+        # Engineer can read telemetry (200), but cannot trigger election or list users (403)
+        self.assertEqual(
+            self.gateway_client.get(
+                "/api/v1/telemetry/metrics",
+                headers={"Authorization": f"Bearer {eng_tok}"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.gateway_client.get(
+                "/api/v1/admin/users",
+                headers={"Authorization": f"Bearer {eng_tok}"},
+            ).status_code,
+            403,
+        )
+
+        # Admin succeeds on all privileged endpoints
+        self.assertEqual(
+            self.gateway_client.get(
+                "/api/v1/cluster/dlq",
+                headers={"Authorization": f"Bearer {adm_tok}"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.gateway_client.get(
+                "/api/v1/admin/users",
+                headers={"Authorization": f"Bearer {adm_tok}"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.gateway_client.post(
+                "/api/v1/cluster/election?action=step_down",
+                headers={"Authorization": f"Bearer {adm_tok}"},
+            ).status_code,
+            200,
+        )
+
+    def test_anti_idor_batches_and_history(self):
+        """
+        Issue #32: Operator B cannot read Operator A's batches or history (403 Forbidden),
+        anonymous requests are rejected (401), while owner and auditor/admin are allowed (200).
+        """
+        tok_a, uid_a = self._register_or_login("Operator A", "idor.a@luminapv.local", "operator")
+        tok_b, _ = self._register_or_login("Operator B", "idor.b@luminapv.local", "operator")
+        tok_aud, _ = self._register_or_login("Auditor", "idor.auditor@luminapv.local", "auditor")
+
+        with patch.object(gateway_module, "AWS_INGESTION_ENABLED", False):
+            resp_a = self.gateway_client.post(
+                "/api/v1/analyze/bulk",
+                files=[("files", ("idor_a.png", b"bytes-a", "image/png"))],
+                headers={"Authorization": f"Bearer {tok_a}"},
+            )
+            self.assertEqual(resp_a.status_code, 202)
+            batch_id = resp_a.json()["batch_id"]
+
+        # Unauthenticated -> 401
+        self.assertEqual(self.gateway_client.get(f"/api/v1/batches/{batch_id}").status_code, 401)
+        # Operator B -> 403 anti-IDOR
+        self.assertEqual(
+            self.gateway_client.get(
+                f"/api/v1/batches/{batch_id}",
+                headers={"Authorization": f"Bearer {tok_b}"},
+            ).status_code,
+            403,
+        )
+        # Operator A (owner) -> 200
+        self.assertEqual(
+            self.gateway_client.get(
+                f"/api/v1/batches/{batch_id}",
+                headers={"Authorization": f"Bearer {tok_a}"},
+            ).status_code,
+            200,
+        )
+        # Auditor -> 200
+        self.assertEqual(
+            self.gateway_client.get(
+                f"/api/v1/batches/{batch_id}",
+                headers={"Authorization": f"Bearer {tok_aud}"},
+            ).status_code,
+            200,
+        )
+
+        # History cross-user anti-IDOR
+        self.assertEqual(
+            self.gateway_client.get(
+                f"/api/v1/user/history?user_id={uid_a}",
+                headers={"Authorization": f"Bearer {tok_b}"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.gateway_client.get(
+                f"/api/v1/user/history?user_id={uid_a}",
+                headers={"Authorization": f"Bearer {tok_aud}"},
+            ).status_code,
+            200,
+        )
+
+    def test_internal_service_token_worker_middleware(self):
+        """
+        Issue #32: When INTERNAL_SERVICE_TOKEN is configured, worker /api/v1/* endpoints
+        reject missing/wrong X-Internal-Service-Token with 403 and allow matching token.
+        """
+        with patch.dict(os.environ, {"INTERNAL_SERVICE_TOKEN": "shared-gateway-worker-secret-2026"}):
+            no_hdr = self.worker_client.get("/api/v1/replicas/stats")
+            self.assertEqual(no_hdr.status_code, 403)
+
+            wrong_hdr = self.worker_client.get(
+                "/api/v1/replicas/stats",
+                headers={"X-Internal-Service-Token": "wrong-token"},
+            )
+            self.assertEqual(wrong_hdr.status_code, 403)
+
+            valid_hdr = self.worker_client.get(
+                "/api/v1/replicas/stats",
+                headers={"X-Internal-Service-Token": "shared-gateway-worker-secret-2026"},
+            )
+            self.assertEqual(valid_hdr.status_code, 200)
+
+    def test_sse_s3_aes256_on_gateway_history_and_worker(self):
+        """
+        Issue #32: S3 put_object calls in Gateway, UserHistoryService, and WorkerTaskConsumer
+        explicitly specify ServerSideEncryption='AES256'.
+        """
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer
+
+        op_tok, _ = self._register_or_login("SSE Operator", "sse.op@luminapv.local", "operator")
+        self.mock_s3.put_object.reset_mock()
+        with patch.object(gateway_module, "AWS_INGESTION_ENABLED", True):
+            resp = self.gateway_client.post(
+                "/api/v1/analyze/bulk",
+                files=[("files", ("sse_test.png", b"raw-sse-bytes", "image/png"))],
+                headers={"Authorization": f"Bearer {op_tok}"},
+            )
+            self.assertEqual(resp.status_code, 202)
+
+        self.assertGreaterEqual(self.mock_s3.put_object.call_count, 2)
+        for call in self.mock_s3.put_object.call_args_list:
+            self.assertEqual(call.kwargs.get("ServerSideEncryption"), "AES256")
+
+        # Worker annotated image upload uses ServerSideEncryption='AES256'
+        mock_worker_s3 = unittest.mock.MagicMock()
+        mock_worker_s3.get_object.return_value = {"Body": unittest.mock.MagicMock(read=lambda: b"raw-worker-bytes")}
+        consumer = WorkerTaskConsumer(
+            node_id="worker-sse-test",
+            bucket_name="test-bucket",
+            aws_ingestion_enabled=False,
+        )
+        consumer._s3_client = mock_worker_s3
+
+        fake_result = worker_module.ModuleResult(
+            module_id="MOD-SSE-1",
+            filename="sse.png",
+            status="PASS",
+            rows=6,
+            cols=10,
+            total_cells=60,
+            defective_cells_count=0,
+            module_damage_percentage=0.0,
+            rectified_image="data:image/png;base64,iVBORw0KGgo=",
+            cells=[],
+        )
+        worker_module._SHARED_LOCAL_RAW_STORAGE["raw_uploads/batch-sse/scan-sse.png"] = b"raw-worker-bytes"
+        with patch("node2_worker.sqs_task_consumer.evaluate_module", return_value=fake_result):
+            ok = asyncio.run(
+                consumer.process_task_payload(
+                    {
+                        "task_type": "INSPECT_MODULE",
+                        "batch_id": "batch-sse",
+                        "scan_id": "scan-sse",
+                        "filename": "sse.png",
+                        "s3_image_key": "raw_uploads/batch-sse/scan-sse.png",
+                    },
+                )
+            )
+            self.assertTrue(ok)
+        mock_worker_s3.put_object.assert_called_once()
+        self.assertEqual(mock_worker_s3.put_object.call_args.kwargs.get("ServerSideEncryption"), "AES256")
+
+    def test_public_register_blocks_privileged_roles_and_allows_admin_creation(self):
+        """
+        Issue #32 Review Fix: Public registration cannot self-assign admin/auditor/engineer (403);
+        only an authenticated admin ('users:admin') can create privileged accounts.
+        """
+        for priv_role in ("admin", "auditor", "engineer"):
+            anon_resp = self.gateway_client.post(
+                "/api/auth/register",
+                json={
+                    "name": f"Self {priv_role}",
+                    "email": f"self.{priv_role}@luminapv.local",
+                    "password": "StrongPassword!123",
+                    "role": priv_role,
+                },
+            )
+            self.assertEqual(anon_resp.status_code, 403)
+
+        # Public operator registration succeeds (201)
+        op_resp = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "Regular Operator",
+                "email": "regular.op.sec@luminapv.local",
+                "password": "StrongPassword!123",
+                "role": "operator",
+            },
+        )
+        self.assertEqual(op_resp.status_code, 201)
+        op_tok = op_resp.json()["access_token"]
+
+        # Non-admin operator cannot elevate or create admin accounts (403)
+        elev_resp = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "Blocked Admin",
+                "email": "blocked.admin@luminapv.local",
+                "password": "StrongPassword!123",
+                "role": "admin",
+            },
+            headers={"Authorization": f"Bearer {op_tok}"},
+        )
+        self.assertEqual(elev_resp.status_code, 403)
+
+        # Authenticated admin can create auditor account (201)
+        seed_login = self.gateway_client.post(
+            "/api/auth/login",
+            json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+        )
+        self.assertEqual(seed_login.status_code, 200)
+        admin_tok = seed_login.json()["access_token"]
+        aud_resp = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "Approved Auditor",
+                "email": "approved.auditor@luminapv.local",
+                "password": "StrongPassword!123",
+                "role": "auditor",
+            },
+            headers={"Authorization": f"Bearer {admin_tok}"},
+        )
+        self.assertEqual(aud_resp.status_code, 201)
+        self.assertEqual(aud_resp.json()["user"]["role"], "auditor")
+
+    def test_health_detailed_masks_redis_credentials(self):
+        """
+        Issue #32 Review Fix: /api/v1/health/detailed masks embedded credentials in REDIS_URL.
+        """
+        with patch.object(gateway_module, "REDIS_URL", "redis://default:super-secret-pass@redis.internal:6379/0"):
+            resp = self.gateway_client.get("/api/v1/health/detailed")
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertNotIn("super-secret-pass", resp.text)
+            self.assertEqual(data["redis"]["url"], "redis://***:***@redis.internal:6379/0")
+
+    def test_httponly_cookie_auth_and_logout_cookie_attributes(self):
+        """
+        Issue #32 Review Fix: HttpOnly cookie 'luminapv_token' authenticates /api/auth/me and
+        /api/auth/logout without Authorization header, and delete_cookie mirrors cookie attributes.
+        """
+        from fastapi.testclient import TestClient
+
+        with TestClient(gateway_module.app, base_url="https://testserver") as cookie_client:
+            login_resp = cookie_client.post(
+                "/api/auth/login",
+                json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+                headers={"X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(login_resp.status_code, 200)
+            login_set_cookie = login_resp.headers.get("set-cookie", "")
+            self.assertIn("Path=/", login_set_cookie)
+            self.assertIn("HttpOnly", login_set_cookie)
+            self.assertIn("Secure", login_set_cookie)
+
+            # Authenticate strictly via HttpOnly cookie (no Authorization header)
+            me_resp = cookie_client.get("/api/auth/me")
+            self.assertEqual(me_resp.status_code, 200)
+            self.assertEqual(me_resp.json()["email"], "operador@luminapv.local")
+
+            # Logout via cookie sets matching delete attributes and revokes JTI
+            logout_resp = cookie_client.post(
+                "/api/auth/logout",
+                headers={"X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(logout_resp.status_code, 200)
+            del_cookie = logout_resp.headers.get("set-cookie", "")
+            self.assertIn("Path=/", del_cookie)
+            self.assertIn("HttpOnly", del_cookie)
+            self.assertIn("Secure", del_cookie)
+            self.assertIn("SameSite=lax", del_cookie)
+
+            # Revoked token is rejected even if cookie is still presented
+            me_after = cookie_client.get("/api/auth/me")
+            self.assertEqual(me_after.status_code, 401)
+
+    def test_dlq_reprocess_resets_attempt_and_skips_malformed_json(self):
+        """
+        Issue #32 Round-2 review fix: GET /api/v1/cluster/dlq enforces limit=0 / FIFO order in
+        local fallback, and POST /api/v1/cluster/dlq/reprocess resets attempt=1, returns
+        requeued_count + requeued, and skips malformed Redis entries without local fallback leak.
+        """
+        adm_tok, _ = self._register_or_login("DLQ Admin", "dlq.adm.r2@luminapv.local", "admin")
+        adm_hdr = {"Authorization": f"Bearer {adm_tok}"}
+
+        # Local fallback FIFO order & limit=0
+        gateway_module._SHARED_LOCAL_DLQ[:] = [
+            {"scan_id": "fifo-1", "batch_id": "b1", "attempt": 3},
+            {"scan_id": "fifo-2", "batch_id": "b2", "attempt": 3},
+        ]
+        try:
+            with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=None)):
+                r0 = self.gateway_client.get("/api/v1/cluster/dlq?limit=0", headers=adm_hdr)
+                self.assertEqual(r0.status_code, 200)
+                self.assertEqual(r0.json()["dlq_count"], 0)
+                self.assertEqual(r0.json()["items"], [])
+
+                r2 = self.gateway_client.get("/api/v1/cluster/dlq?limit=2", headers=adm_hdr)
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual([i["scan_id"] for i in r2.json()["items"]], ["fifo-1", "fifo-2"])
+
+            # Redis path: malformed JSON at index 0 + valid item at index 1, local DLQ must stay untouched
+            dlq_items = [
+                b"{malformed-dlq-json",
+                json.dumps({"scan_id": "dlq-ok-1", "batch_id": "b-dlq", "attempt": 4}).encode("utf-8"),
+            ]
+            requeued_payloads = []
+            mock_redis = AsyncMock()
+
+            async def fake_lindex(key, idx):
+                if key == "luminapv:queue:dlq" and 0 <= idx < len(dlq_items):
+                    return dlq_items[idx]
+                return None
+
+            async def fake_rpush(key, val):
+                if key == "luminapv:queue:tasks":
+                    requeued_payloads.append(json.loads(val))
+                return len(requeued_payloads)
+
+            async def fake_lrem(key, count, val):
+                if key == "luminapv:queue:dlq" and val in dlq_items:
+                    dlq_items.remove(val)
+                    return 1
+                return 0
+
+            mock_redis.lindex.side_effect = fake_lindex
+            mock_redis.rpush.side_effect = fake_rpush
+            mock_redis.lrem.side_effect = fake_lrem
+
+            with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=mock_redis)):
+                rep = self.gateway_client.post("/api/v1/cluster/dlq/reprocess?max_items=5", headers=adm_hdr)
+                self.assertEqual(rep.status_code, 200)
+                data = rep.json()
+                self.assertEqual(data["requeued_count"], 1)
+                self.assertEqual(data["requeued"], 1)
+                self.assertEqual(data["skipped_malformed"], 1)
+                self.assertEqual(len(requeued_payloads), 1)
+                self.assertEqual(requeued_payloads[0]["attempt"], 1)
+                self.assertEqual(len(gateway_module._SHARED_LOCAL_DLQ), 2)
+        finally:
+            gateway_module._SHARED_LOCAL_DLQ.clear()
+
+    # -------------------------------------------------------------------------
     # Issue #31: Reliable Work Queue, Orphan Reaper, Lua Atomicity & DLQ Tests
     # -------------------------------------------------------------------------
     def test_reliable_queue_lmove_crash_and_leader_reaper_recovery(self):
@@ -1585,8 +2274,12 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(body["failed_modules"], 1)
         self.assertEqual(body["progress_percentage"], 100.0)
 
-        # DLQ endpoint lists the failed task
-        dlq_resp = self.gateway_client.get("/api/v1/cluster/dlq")
+        # DLQ endpoint lists the failed task (requires 'dlq:admin' scope per Issue #32)
+        adm_tok, _ = self._register_or_login("DLQ Inspector", "dlq.inspect@luminapv.local", "admin")
+        dlq_resp = self.gateway_client.get(
+            "/api/v1/cluster/dlq",
+            headers={"Authorization": f"Bearer {adm_tok}"},
+        )
         self.assertEqual(dlq_resp.status_code, 200)
         self.assertEqual(dlq_resp.json()["dlq_count"], 1)
 
@@ -1777,8 +2470,12 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(err_body["failed_modules"], 1)
         self.assertGreaterEqual(len(err_body["errors"]), 1)
 
-        # 2. Reprocess from DLQ and drain task
-        reproc_resp = self.gateway_client.post("/api/v1/cluster/dlq/reprocess?max_items=5")
+        # 2. Reprocess from DLQ (requires 'dlq:admin' scope) and drain task
+        adm_tok, _ = self._register_or_login("DLQ Reproc Admin", "dlq.reproc@luminapv.local", "admin")
+        reproc_resp = self.gateway_client.post(
+            "/api/v1/cluster/dlq/reprocess?max_items=5",
+            headers={"Authorization": f"Bearer {adm_tok}"},
+        )
         self.assertEqual(reproc_resp.status_code, 200)
         self.assertEqual(reproc_resp.json()["requeued_count"], 1)
         self.assertEqual(len(worker_module._SHARED_LOCAL_DLQ), 0)
@@ -1890,8 +2587,12 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         mock_redis.rpush.side_effect = fake_rpush
         mock_redis.lrem.side_effect = fake_lrem
 
+        adm_tok, _ = self._register_or_login("DLQ Poison Admin", "dlq.poison@luminapv.local", "admin")
         with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=mock_redis)):
-            resp = self.gateway_client.post("/api/v1/cluster/dlq/reprocess?max_items=5")
+            resp = self.gateway_client.post(
+                "/api/v1/cluster/dlq/reprocess?max_items=5",
+                headers={"Authorization": f"Bearer {adm_tok}"},
+            )
             self.assertEqual(resp.status_code, 200)
             body = resp.json()
             self.assertEqual(body["requeued_count"], 1)

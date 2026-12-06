@@ -1431,7 +1431,11 @@ function pollBatchAsync(batchId, pollUrl, t0) {
 
     function doPoll() {
       attempts++;
-      fetch(pollUrl)
+      var pollHeaders = {};
+      if (state.auth && state.auth.token) {
+        pollHeaders["Authorization"] = "Bearer " + state.auth.token;
+      }
+      fetch(pollUrl, { headers: pollHeaders })
         .then(function(r) {
           if (!r.ok) {
             throw new Error("HTTP " + r.status + " ao consultar lote " + batchId);
