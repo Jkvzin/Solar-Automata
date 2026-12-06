@@ -33,6 +33,7 @@ var state = {
     user: null,
     authenticated: false,
     loading: false,
+    oauthCallbackPending: false,
     mode: "login",
     error: null
   },

@@ -32,12 +32,26 @@ from pydantic import BaseModel, Field
 import redis.asyncio as aioredis
 
 try:
-    from node1_gateway.auth import auth_router, verify_optional_or_enforced_auth, has_scope, UserRecord
-    from node1_gateway.history import history_router, history_service
+    from node1_gateway.auth import (
+        SSE_S3_ENCRYPTION_PARAMS,
+        UserRecord,
+        auth_router,
+        has_scope,
+        require_scopes,
+        verify_optional_or_enforced_auth,
+    )
+    from node1_gateway.history import history_router, history_service, sanitize_filename
     from node1_gateway.sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
 except ImportError:
-    from auth import auth_router, verify_optional_or_enforced_auth, has_scope, UserRecord
-    from history import history_router, history_service
+    from auth import (
+        SSE_S3_ENCRYPTION_PARAMS,
+        UserRecord,
+        auth_router,
+        has_scope,
+        require_scopes,
+        verify_optional_or_enforced_auth,
+    )
+    from history import history_router, history_service, sanitize_filename
     from sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
 
 try:
@@ -363,6 +377,7 @@ class ServiceCatalogResolver:
 
 lock_manager = DistributedLockManager(REDIS_URL)
 resolver = ServiceCatalogResolver(REDIS_URL, WORKER_SERVICE_URL, WORKER_SERVICE_NAME)
+history_service._redis_client_provider = resolver.get_client
 
 
 @asynccontextmanager
@@ -678,11 +693,17 @@ async def analyze_bulk(
         "status": "PROCESSING",
         "created_at": now_iso,
         "updated_at": now_iso,
-        "results": []
+        "results": [],
+        "errors": [],
+        "processed_scan_ids": {},
     }
     if client is not None:
         try:
             await client.set(f"luminapv:batch:{batch_id}", json.dumps(initial_tracker), ex=86400)
+            if is_authenticated and hasattr(client, "sadd"):
+                await client.sadd(f"luminapv:user:{user_id}:batches", batch_id)
+                if hasattr(client, "expire"):
+                    await client.expire(f"luminapv:user:{user_id}:batches", 86400)
         except Exception as e:
             logger.debug(f"Redis batch tracker init fallback for '{batch_id}': {e}")
 
@@ -695,10 +716,11 @@ async def analyze_bulk(
         await f.seek(0)
         content = await f.read()
         scan_id = uuid.uuid4().hex[:12]
-        filename = f.filename or "module.png"
+        raw_filename = f.filename or "module.png"
+        safe_filename = sanitize_filename(raw_filename)
         content_sha256 = hashlib.sha256(content).hexdigest()
         s3_image_key = f"raw_uploads/{batch_id}/{scan_id}.png"
-        user_image_key = f"users/{user_id}/scans/{scan_id}_{filename}" if is_authenticated else None
+        user_image_key = f"users/{user_id}/scans/{scan_id}_{safe_filename}" if is_authenticated else None
 
         # Save raw image to S3 if enabled (only persist under users/{user_id}/ for authenticated users; never anonymous/*)
         if s3_client is not None and BUCKET_NAME:
@@ -708,7 +730,8 @@ async def analyze_bulk(
                     Bucket=BUCKET_NAME,
                     Key=s3_image_key,
                     Body=content,
-                    ContentType=f.content_type or "image/png"
+                    ContentType=f.content_type or "image/png",
+                    **SSE_S3_ENCRYPTION_PARAMS,
                 )
                 if user_image_key:
                     await asyncio.to_thread(
@@ -716,7 +739,8 @@ async def analyze_bulk(
                         Bucket=BUCKET_NAME,
                         Key=user_image_key,
                         Body=content,
-                        ContentType=f.content_type or "image/png"
+                        ContentType=f.content_type or "image/png",
+                        **SSE_S3_ENCRYPTION_PARAMS,
                     )
             except Exception as s3_err:
                 logger.warning(f"S3 raw upload fallback for '{s3_image_key}': {s3_err}")
@@ -739,7 +763,7 @@ async def analyze_bulk(
             "task_type": "INSPECT_MODULE",
             "batch_id": batch_id,
             "scan_id": scan_id,
-            "filename": filename,
+            "filename": safe_filename,
             "s3_image_key": s3_image_key,
             "user_image_key": user_image_key,
             "content_sha256": content_sha256,
@@ -810,16 +834,18 @@ async def get_batch_status(
         )
 
     batch_owner = batch.get("user_id")
-    if (
-        current_user is not None
-        and batch_owner not in (None, "", "anonymous")
-        and batch_owner != current_user.user_id
-        and (current_user.role or "").strip().lower() not in ("admin", "auditor")
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Acesso negado: este lote pertence a outro operador."
-        )
+    if batch_owner not in (None, "", "anonymous"):
+        if current_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Autenticação necessária para consultar este lote privado.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if batch_owner != current_user.user_id and not has_scope(current_user, "batches:read_all"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Acesso negado: este lote pertence a outro operador.",
+            )
 
     total = int(batch.get("total_modules", 0))
     completed = int(batch.get("completed_modules", 0))
@@ -958,17 +984,12 @@ async def get_cluster_status():
 @app.post("/api/v1/cluster/election", tags=["Coordination"])
 async def trigger_cluster_election(
     action: Optional[str] = "step_down",
-    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+    current_user: UserRecord = Depends(require_scopes("cluster:admin")),
 ):
     """
     Permite simular reeleição de líder no cluster LuminaPV a partir do Gateway (Issue #3).
-    Ações suportadas: 'step_down' ou 'reelect'.
+    Ações suportadas: 'step_down' ou 'reelect'. Requer escopo 'cluster:admin' (admin).
     """
-    if current_user is not None and (current_user.role or "").strip().lower() != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Acesso restrito a administradores do cluster."
-        )
     client = await resolver.get_client()
     previous_leader = None
     if client is not None:

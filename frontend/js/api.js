@@ -801,6 +801,7 @@ function authOAuthLogin(provider) {
   log("req", "GET " + prefix + "/" + prov + "/authorize · Iniciando fluxo OAuth 2.0 + PKCE");
   return fetch(prefix + "/" + encodeURIComponent(prov) + "/authorize?ui_redirect=true", {
     method: "GET",
+    credentials: "same-origin",
     cache: "no-store"
   })
     .then(function(res) {
@@ -816,6 +817,7 @@ function authOAuthLogin(provider) {
         return fetch(authData.mock_callback_url, {
           method: "GET",
           headers: { "Accept": "application/json" },
+          credentials: "same-origin",
           cache: "no-store"
         }).then(function(cbRes) {
           return cbRes.json().catch(function() { return {}; }).then(function(cbBody) {
@@ -868,7 +870,8 @@ function authLogout() {
   if (!tok) return Promise.resolve();
   return fetch(AUTH_LOGOUT_ENDPOINT, {
     method: "POST",
-    headers: { "Authorization": "Bearer " + tok }
+    headers: { "Authorization": "Bearer " + tok },
+    credentials: "same-origin"
   }).catch(function() {
     // Graceful cleanup even if backend is offline
     return null;
@@ -884,9 +887,36 @@ function authVerifySession() {
     if (rawUser) savedUser = JSON.parse(rawUser);
   } catch (e) {}
 
-  if (!savedToken) {
-    clearAuthSession();
-    return Promise.resolve(null);
+  var pendingOAuth = !!(state.auth && state.auth.oauthCallbackPending);
+  if (state.auth) state.auth.oauthCallbackPending = false;
+
+  if (pendingOAuth || !savedToken) {
+    var sessionUrl = (typeof AUTH_SESSION_ENDPOINT !== "undefined") ? AUTH_SESSION_ENDPOINT : "/api/v1/auth/session";
+    return fetch(sessionUrl, {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store"
+    })
+      .then(function(res) {
+        if (!res.ok) {
+          clearAuthSession();
+          return null;
+        }
+        return res.json();
+      })
+      .then(function(sessionBody) {
+        if (sessionBody && sessionBody.access_token && sessionBody.user && sessionBody.user.email) {
+          saveAuthSession(sessionBody.access_token, sessionBody.user);
+          syncAndLoadUserHistory();
+          return sessionBody.user;
+        }
+        clearAuthSession();
+        return null;
+      })
+      .catch(function() {
+        clearAuthSession();
+        return null;
+      });
   }
 
   state.auth.token = savedToken;
@@ -897,6 +927,7 @@ function authVerifySession() {
   return fetch(AUTH_ME_ENDPOINT, {
     method: "GET",
     headers: { "Authorization": "Bearer " + savedToken },
+    credentials: "same-origin",
     cache: "no-store"
   })
     .then(function(res) {
@@ -1021,6 +1052,10 @@ function loadPersistedBatch(batchId) {
     })
     .then(function(batch) {
       var mods = Array.isArray(batch.modules) ? batch.modules : [];
+      if (!mods.length) {
+        log("warn", "Lote " + batchId + " ainda não possui módulos concluídos para carregar no inspetor.");
+        return batch;
+      }
       ingestPayload(
         { modules: mods, batch_summary: batch.batch_summary },
         "Lote S3 " + batchId,

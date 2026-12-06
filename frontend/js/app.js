@@ -578,12 +578,30 @@ function boot() {
   if (tb) tb.setAttribute("aria-pressed", light ? "true" : "false");
 
   var rawHash = (window.location.hash || "#payload").slice(1);
-  if (rawHash.indexOf("oauth_token=") === 0) {
-    var oauthToken = decodeURIComponent(rawHash.slice("oauth_token=".length).split("&")[0]);
-    if (oauthToken) {
-      try {
-        localStorage.setItem("luminapv.auth.token", oauthToken);
-      } catch (e) {}
+  if (rawHash.indexOf("oauth_login=") === 0) {
+    try {
+      localStorage.removeItem("luminapv.auth.user");
+      localStorage.removeItem("luminapv.auth.token");
+    } catch (e) {}
+    if (state.auth) {
+      state.auth.oauthCallbackPending = true;
+    }
+    try { if (history.replaceState) history.replaceState(null, "", "#history"); } catch (e) {}
+    rawHash = "history";
+  } else if (rawHash.indexOf("oauth_error=") === 0) {
+    var oauthErr = decodeURIComponent(rawHash.slice("oauth_error=".length).split("&")[0]).replace(/\+/g, " ");
+    try { if (history.replaceState) history.replaceState(null, "", "#payload"); } catch (e) {}
+    rawHash = "payload";
+    if (typeof openAuthModal === "function") {
+      setTimeout(function() { openAuthModal("login", oauthErr || "Autorização OAuth cancelada."); }, 20);
+    }
+  } else if (rawHash.indexOf("oauth_token=") === 0) {
+    try {
+      localStorage.removeItem("luminapv.auth.user");
+      localStorage.removeItem("luminapv.auth.token");
+    } catch (e) {}
+    if (state.auth) {
+      state.auth.oauthCallbackPending = true;
     }
     try { if (history.replaceState) history.replaceState(null, "", "#history"); } catch (e) {}
     rawHash = "history";

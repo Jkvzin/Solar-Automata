@@ -10,6 +10,7 @@ var AUTH_LOGIN_ENDPOINT = "/api/auth/login";
 var AUTH_REGISTER_ENDPOINT = "/api/auth/register";
 var AUTH_LOGOUT_ENDPOINT = "/api/auth/logout";
 var AUTH_ME_ENDPOINT = "/api/auth/me";
+var AUTH_SESSION_ENDPOINT = "/api/v1/auth/session";
 var OAUTH_ENDPOINT_PREFIX = "/api/v1/auth/oauth";
 var HISTORY_ENDPOINT = "/api/v1/user/history";
 var HISTORY_SYNC_ENDPOINT = "/api/v1/user/history/sync";

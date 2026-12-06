@@ -927,18 +927,29 @@ function renderAuthUI() {
     if (a.authenticated && a.user) {
       var prov = a.user.auth_provider ? String(a.user.auth_provider).toUpperCase() : "CONTA";
       var labelPrefix = (prov === "GITHUB" || prov === "GOOGLE") ? prov : "CONTA";
-      var avatarHtml = a.user.avatar_url
-        ? '<img class="auth-avatar" width="16" height="16" src="' + esc(a.user.avatar_url) + '" alt="Avatar de ' + esc(a.user.name || a.user.email) + '" />'
+      var rawAvatar = a.user.avatar_url ? String(a.user.avatar_url).trim() : "";
+      var safeAvatar = /^https?:\/\//i.test(rawAvatar) ? rawAvatar : "";
+      var avatarHtml = safeAvatar
+        ? '<img class="auth-avatar" width="16" height="16" src="' + esc(safeAvatar) + '" alt="Avatar de ' + esc(a.user.name || a.user.email) + '" />'
         : "";
       badge.className = "tag-auth-ok";
       badge.innerHTML = avatarHtml + '<span>' + esc(labelPrefix + ": " + (a.user.name || a.user.email)) + '</span>';
       badge.title = "Autenticado como " + a.user.email + " (" + labelPrefix + ") · Sincronização S3 ativa";
+      var avEl = badge.querySelector("img.auth-avatar");
+      if (avEl) {
+        avEl.addEventListener("error", function() { avEl.hidden = true; });
+      }
     } else {
       badge.className = "tag-replica";
       badge.textContent = "MODO LOCAL · NÃO LOGADO";
       badge.title = "Imagens salvas apenas localmente. Faça login para salvar no Amazon S3.";
     }
   }
+
+  var oauthGhBtn = $("#oauthGithubBtn");
+  var oauthGgBtn = $("#oauthGoogleBtn");
+  if (oauthGhBtn) oauthGhBtn.disabled = !!a.loading;
+  if (oauthGgBtn) oauthGgBtn.disabled = !!a.loading;
 
   if (btnLabel) {
     btnLabel.textContent = (a.authenticated && a.user) ? "Sair" : "Entrar";
