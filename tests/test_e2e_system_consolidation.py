@@ -377,6 +377,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         auth_module._memory_repo._seed_default_operator()
         ring_buffer_handler.clear()
         metrics_collector.reset()
+        worker_module._LOCAL_REPLICA_STORE.clear()
         asyncio.run(gateway_module.history_service.memory_repo.clear())
 
     @staticmethod
@@ -434,6 +435,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
                 r_b = client.post("/api/auth/register", json={
                     "name": "Live OpB", "email": f"live.opb.{ts}@luminapv.local", "password": "LivePassword!1", "role": "operator"
                 })
+                client.cookies.clear()
                 self.assertEqual(r_a.status_code, 201)
                 self.assertEqual(r_b.status_code, 201)
                 tok_a = r_a.json()["access_token"]
@@ -675,6 +677,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
 
         coord_redis = FakeCoordinatorRedis()
         gateway_module.resolver.redis_client = coord_redis
+        worker_module.registry.redis_client = coord_redis
 
         op_a = self.gateway_client.post("/api/auth/register", json={
             "name": "AI Inspector A", "email": "e2e.ai.a@luminapv.local", "password": "AiPassword!123", "role": "engineer"
@@ -708,6 +711,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         consumer._s3_client = self.fake_s3
         for _ in range(3):
             self.assertTrue(asyncio.run(consumer.poll_and_process_one()))
+        self.assertEqual(consumer.cache_hits, 0)
 
         poll = self.gateway_client.get(f"/api/v1/batches/{batch_id}", headers={"Authorization": f"Bearer {tok_a}"})
         self.assertEqual(poll.status_code, 200)
@@ -791,11 +795,14 @@ class TestE2ESystemConsolidation(unittest.TestCase):
                 )
                 self.assertEqual(up.status_code, 202)
                 bid = up.json()["batch_id"]
+                last_status = None
                 deadline = time.time() + 60.0
                 while time.time() < deadline:
-                    if client.get(f"/api/v1/batches/{bid}", headers=headers).json().get("status") == "COMPLETED":
+                    last_status = client.get(f"/api/v1/batches/{bid}", headers=headers).json().get("status")
+                    if last_status == "COMPLETED":
                         break
                     time.sleep(1.0)
+                self.assertEqual(last_status, "COMPLETED")
                 logs = client.get("/api/v1/logs/recent", params={"correlation_id": cid, "limit": 50}, headers=headers).json()
                 self.assertGreaterEqual(logs["total"], 1)
                 met = client.get("/api/v1/metrics", headers=headers).json()
