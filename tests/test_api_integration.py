@@ -50,6 +50,9 @@ class TestDistributedAPIIntegration(unittest.TestCase):
 
     def setUp(self):
         self.gateway_client.cookies.clear()
+        self.worker_client.cookies.clear()
+        from node1_gateway.observability import metrics_collector
+        metrics_collector.reset()
         worker_module._SHARED_LOCAL_TASK_QUEUE.clear()
         worker_module._SHARED_LOCAL_RAW_STORAGE.clear()
         worker_module._SHARED_LOCAL_BATCH_STORE.clear()
@@ -949,6 +952,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             self.assertTrue(any(k.startswith(f"users/{user_id}/reports/") and k.endswith("_MOD-PART-001.json") for k in put_keys))
 
             # Verify unauthenticated upload is NOT persisted to S3 (kept local-only)
+            self.gateway_client.cookies.clear()
             self.mock_s3.put_object.reset_mock()
             anon_resp = self.gateway_client.post(
                 "/api/v1/analyze/bulk",
@@ -1913,11 +1917,13 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         """
         from node2_worker.sqs_task_consumer import WorkerTaskConsumer
 
+        op_tok, _ = self._register_or_login("SSE Operator", "sse.op@luminapv.local", "operator")
         self.mock_s3.put_object.reset_mock()
         with patch.object(gateway_module, "AWS_INGESTION_ENABLED", True):
             resp = self.gateway_client.post(
                 "/api/v1/analyze/bulk",
                 files=[("files", ("sse_test.png", b"raw-sse-bytes", "image/png"))],
+                headers={"Authorization": f"Bearer {op_tok}"},
             )
             self.assertEqual(resp.status_code, 202)
 
@@ -2077,6 +2083,619 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             # Revoked token is rejected even if cookie is still presented
             me_after = cookie_client.get("/api/auth/me")
             self.assertEqual(me_after.status_code, 401)
+
+    def test_dlq_reprocess_resets_attempt_and_skips_malformed_json(self):
+        """
+        Issue #32 Round-2 review fix: GET /api/v1/cluster/dlq enforces limit=0 / FIFO order in
+        local fallback, and POST /api/v1/cluster/dlq/reprocess resets attempt=1, returns
+        requeued_count + requeued, and skips malformed Redis entries without local fallback leak.
+        """
+        adm_tok, _ = self._register_or_login("DLQ Admin", "dlq.adm.r2@luminapv.local", "admin")
+        adm_hdr = {"Authorization": f"Bearer {adm_tok}"}
+
+        # Local fallback FIFO order & limit=0
+        gateway_module._SHARED_LOCAL_DLQ[:] = [
+            {"scan_id": "fifo-1", "batch_id": "b1", "attempt": 3},
+            {"scan_id": "fifo-2", "batch_id": "b2", "attempt": 3},
+        ]
+        try:
+            with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=None)):
+                r0 = self.gateway_client.get("/api/v1/cluster/dlq?limit=0", headers=adm_hdr)
+                self.assertEqual(r0.status_code, 200)
+                self.assertEqual(r0.json()["dlq_count"], 0)
+                self.assertEqual(r0.json()["items"], [])
+
+                r2 = self.gateway_client.get("/api/v1/cluster/dlq?limit=2", headers=adm_hdr)
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual([i["scan_id"] for i in r2.json()["items"]], ["fifo-1", "fifo-2"])
+
+            # Redis path: malformed JSON at index 0 + valid item at index 1, local DLQ must stay untouched
+            dlq_items = [
+                b"{malformed-dlq-json",
+                json.dumps({"scan_id": "dlq-ok-1", "batch_id": "b-dlq", "attempt": 4}).encode("utf-8"),
+            ]
+            requeued_payloads = []
+            mock_redis = AsyncMock()
+
+            async def fake_lindex(key, idx):
+                if key == "luminapv:queue:dlq" and 0 <= idx < len(dlq_items):
+                    return dlq_items[idx]
+                return None
+
+            async def fake_rpush(key, val):
+                if key == "luminapv:queue:tasks":
+                    requeued_payloads.append(json.loads(val))
+                return len(requeued_payloads)
+
+            async def fake_lrem(key, count, val):
+                if key == "luminapv:queue:dlq" and val in dlq_items:
+                    dlq_items.remove(val)
+                    return 1
+                return 0
+
+            mock_redis.lindex.side_effect = fake_lindex
+            mock_redis.rpush.side_effect = fake_rpush
+            mock_redis.lrem.side_effect = fake_lrem
+
+            with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=mock_redis)):
+                rep = self.gateway_client.post("/api/v1/cluster/dlq/reprocess?max_items=5", headers=adm_hdr)
+                self.assertEqual(rep.status_code, 200)
+                data = rep.json()
+                self.assertEqual(data["requeued_count"], 1)
+                self.assertEqual(data["requeued"], 1)
+                self.assertEqual(data["skipped_malformed"], 1)
+                self.assertEqual(len(requeued_payloads), 1)
+                self.assertEqual(requeued_payloads[0]["attempt"], 1)
+                self.assertEqual(len(gateway_module._SHARED_LOCAL_DLQ), 2)
+        finally:
+            gateway_module._SHARED_LOCAL_DLQ.clear()
+
+    # Issue #34: OAuth 2.0 Federated Auth, Token Encryption, RBAC & User Batches
+    # -------------------------------------------------------------------------
+    def test_oauth2_authorize_callback_pkce_state_and_token_encryption(self):
+        """
+        Issue #34: Valida fluxo OAuth 2.0 (GitHub e Google) com PKCE S256, OAUTH_MOCK_ENABLED=false
+        por padrao, rejeicao de e-mail nao verificado, bloqueio 409 cross-provider, cookie HttpOnly,
+        criptografia AES-256-GCM de tokens OAuth e SSE-S3 em S3UserRepository.
+        """
+        from node1_gateway.auth import (
+            S3UserRepository,
+            InMemoryUserRepository,
+            decrypt_sensitive_data,
+            get_user_repository,
+        )
+        import io
+        import time
+
+        # 0. OAuth mock must be disabled by default and mock_* bypass rejected
+        def_auth = self.gateway_client.get(
+            "/api/v1/auth/oauth/github/authorize",
+            params={"mock_email": "attacker@luminapv.local", "mock_role": "admin"},
+        )
+        self.assertEqual(def_auth.status_code, 200)
+        self.assertFalse(def_auth.json()["mock_enabled"])
+        self.assertIsNone(def_auth.json()["mock_callback_url"])
+        blocked_mock_cb = self.gateway_client.get(
+            "/api/v1/auth/oauth/github/callback",
+            params={"code": "mock_bypass_123", "state": def_auth.json()["state"]},
+        )
+        self.assertEqual(blocked_mock_cb.status_code, 503)
+
+        # 1. GitHub OAuth authorize -> callback (explicitly enabling mock mode for test)
+        with patch.dict(os.environ, {"OAUTH_MOCK_ENABLED": "true"}):
+            auth_resp = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/authorize",
+                params={"mock_email": "dev.oauth.gh@luminapv.local", "mock_name": "Dev GitHub", "mock_role": "admin"},
+            )
+            self.assertEqual(auth_resp.status_code, 200)
+            auth_data = auth_resp.json()
+            self.assertEqual(auth_data["provider"], "github")
+            self.assertEqual(auth_data["code_challenge_method"], "S256")
+            self.assertIn("state=", auth_data["authorization_url"])
+            self.assertTrue(auth_data["mock_enabled"])
+
+            cb_resp = self.gateway_client.get(auth_data["mock_callback_url"])
+            self.assertEqual(cb_resp.status_code, 200)
+            cb_body = cb_resp.json()
+            self.assertIn("access_token", cb_body)
+            self.assertEqual(cb_body["user"]["email"], "dev.oauth.gh@luminapv.local")
+            self.assertEqual(cb_body["user"]["auth_provider"], "github")
+            # Mock OAuth must NEVER escalate to admin
+            self.assertEqual(cb_body["user"]["role"], "operator")
+            self.assertNotIn("encrypted_oauth_tokens", cb_body["user"])
+            self.assertNotIn("password_hash", cb_body["user"])
+
+            # Cross-provider email takeover blocked with 409 Conflict
+            conflict_auth = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                params={"mock_email": "dev.oauth.gh@luminapv.local", "mock_name": "Attacker"},
+            ).json()
+            conflict_cb = self.gateway_client.get(conflict_auth["mock_callback_url"])
+            self.assertEqual(conflict_cb.status_code, 409)
+
+            # UI redirect uses HttpOnly cookie + /#oauth_login=success (no JWT leaked in URL fragment)
+            ui_auth = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                params={"ui_redirect": "true", "mock_email": "ui.cookie@luminapv.local"},
+            ).json()
+            ui_redir = self.gateway_client.get(
+                ui_auth["mock_callback_url"],
+                headers={"Accept": "text/html"},
+                follow_redirects=False,
+            )
+            self.assertEqual(ui_redir.status_code, 302)
+            self.assertEqual(ui_redir.headers.get("location"), "/#oauth_login=success")
+            session_resp = self.gateway_client.get("/api/v1/auth/session")
+            self.assertEqual(session_resp.status_code, 200)
+            self.assertEqual(session_resp.json()["user"]["email"], "ui.cookie@luminapv.local")
+
+            # User cancellation (?error=access_denied) returns friendly 400 (not 422)
+            cancel_resp = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/callback",
+                params={"error": "access_denied"},
+                headers={"Accept": "application/json"},
+            )
+            self.assertEqual(cancel_resp.status_code, 400)
+
+            # Replay of used state must fail with HTTP 400 (anti-CSRF one-time use)
+            replay_resp = self.gateway_client.get(auth_data["mock_callback_url"])
+            self.assertEqual(replay_resp.status_code, 400)
+
+            # Invalid/unknown state must fail with HTTP 400
+            invalid_state_resp = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/callback",
+                params={"code": "mock_google_123", "state": "forged-csrf-state-xyz"},
+            )
+            self.assertEqual(invalid_state_resp.status_code, 400)
+
+            # Expired state must fail with HTTP 400
+            from node1_gateway import auth as auth_mod
+            asyncio.run(auth_mod.save_oauth_state("expired-state-001", {
+                "provider": "google",
+                "expires_at": time.time() - 10.0,
+                "code_verifier": "v",
+                "redirect_uri": "http://localhost:8080/api/v1/auth/oauth/google/callback",
+            }))
+            exp_resp = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/callback",
+                params={"code": "mock_google_exp", "state": "expired-state-001"},
+            )
+            self.assertEqual(exp_resp.status_code, 400)
+
+        # Unverified Google email rejected when using real provider exchange
+        with patch.dict(os.environ, {"OAUTH_MOCK_ENABLED": "false", "GOOGLE_CLIENT_SECRET": "sec-g"}):
+            g_auth_real = self.gateway_client.get("/api/v1/auth/oauth/google/authorize").json()
+
+            class _FakeHttpClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *args):
+                    return False
+                async def post(self, url, **kwargs):
+                    return unittest.mock.MagicMock(
+                        status_code=200,
+                        json=lambda: {"access_token": "tok-real-g"},
+                    )
+                async def get(self, url, **kwargs):
+                    return unittest.mock.MagicMock(
+                        status_code=200,
+                        json=lambda: {"sub": "g-unverified", "email": "unver@gmail.com", "email_verified": False},
+                    )
+
+            with patch("node1_gateway.auth.httpx.AsyncClient", _FakeHttpClient):
+                unver_resp = self.gateway_client.get(
+                    "/api/v1/auth/oauth/google/callback",
+                    params={"code": "real-code", "state": g_auth_real["state"]},
+                )
+                self.assertEqual(unver_resp.status_code, 400)
+
+        # Verify encrypted_oauth_tokens is stored encrypted at rest and decrypts accurately
+        repo = get_user_repository()
+        stored_user = asyncio.run(repo.get_user_by_email("dev.oauth.gh@luminapv.local"))
+        self.assertIsNotNone(stored_user)
+        self.assertTrue(stored_user.encrypted_oauth_tokens.startswith("enc:v1:"))
+        self.assertNotIn("mock_github_tok_", stored_user.encrypted_oauth_tokens)
+        decrypted = json.loads(decrypt_sensitive_data(stored_user.encrypted_oauth_tokens))
+        self.assertEqual(decrypted["provider"], "github")
+        self.assertTrue(decrypted["access_token"].startswith("mock_github_tok_"))
+
+        # Verify S3UserRepository reconciliation persists OAuth record with SSE-S3 AES256
+        stored_s3 = {}
+        mock_s3_repo_client = unittest.mock.MagicMock()
+
+        def _s3_repo_put(Bucket, Key, Body, ContentType, **kwargs):
+            self.assertEqual(kwargs.get("ServerSideEncryption"), "AES256")
+            stored_s3[Key] = Body
+
+        mock_s3_repo_client.put_object.side_effect = _s3_repo_put
+        mock_s3_repo_client.get_object.side_effect = lambda Bucket, Key: {"Body": io.BytesIO(stored_s3[Key])}
+        s3_repo = S3UserRepository(
+            bucket_name="test-bucket",
+            prefix="auth",
+            s3_client=mock_s3_repo_client,
+            fallback_repo=InMemoryUserRepository(seed_default=False),
+        )
+        s3_oauth_user = asyncio.run(s3_repo.get_or_create_oauth_user(
+            provider="google",
+            oauth_sub="google-sub-999",
+            email="google.s3@luminapv.local",
+            name="Google S3 User",
+            avatar_url="https://example.com/av.png",
+            oauth_tokens={"access_token": "ya29.secret-token"},
+        ))
+        self.assertEqual(s3_oauth_user.auth_provider, "google")
+        self.assertTrue(any(k.endswith(f"auth/users/by-id/{s3_oauth_user.user_id}.json") for k in stored_s3))
+
+    def test_user_batches_persistence_anti_idor_and_no_anonymous_s3(self):
+        """
+        Issue #34: Confirma vinculacao de lotes ao user_id, bloqueio de prefixo anonymous/* no S3,
+        protecao anti-IDOR cross-user (401/403), persistencia direta no S3 pelo worker e restauracao.
+        """
+        asyncio.run(gateway_module.history_service.memory_repo.clear())
+        self.mock_s3.put_object.reset_mock()
+        self.mock_s3.generate_presigned_url.side_effect = (
+            lambda method, Params, ExpiresIn=3600: f"https://{Params['Bucket']}.s3.us-east-2.amazonaws.com/{Params['Key']}?sig=mock"
+        )
+
+        # Authenticate Operator A and Operator B via OAuth 2.0 (GitHub / Google)
+        with patch.dict(os.environ, {"OAUTH_MOCK_ENABLED": "true"}):
+            a_auth = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/authorize",
+                params={"mock_email": "opA.batch@luminapv.local", "mock_name": "Operator A", "mock_role": "operator"},
+            ).json()
+            op_a = self.gateway_client.get(a_auth["mock_callback_url"]).json()
+            tok_a = op_a["access_token"]
+            uid_a = op_a["user"]["user_id"]
+
+            b_auth = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                params={"mock_email": "opB.batch@luminapv.local", "mock_name": "Operator B", "mock_role": "operator"},
+            ).json()
+            op_b = self.gateway_client.get(b_auth["mock_callback_url"]).json()
+            tok_b = op_b["access_token"]
+
+        self.gateway_client.cookies.clear()
+
+        # RBAC checks: unauthenticated -> 401, operator on admin routes -> 403
+        self.assertEqual(self.gateway_client.get("/api/v1/user/batches").status_code, 401)
+        self.assertEqual(self.gateway_client.post("/api/v1/cluster/election").status_code, 401)
+        self.assertEqual(
+            self.gateway_client.get("/api/v1/auth/users", headers={"Authorization": f"Bearer {tok_a}"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.gateway_client.post("/api/v1/cluster/election", headers={"Authorization": f"Bearer {tok_a}"}).status_code,
+            403,
+        )
+
+        img_path = self.fixtures_dir / "scan_module_6x10_pass.png"
+        with open(img_path, "rb") as f:
+            valid_bytes = f.read()
+
+        # Anonymous upload must NOT persist under anonymous/* in S3
+        self.gateway_client.cookies.clear()
+        self.mock_s3.put_object.reset_mock()
+        anon_up = self.gateway_client.post(
+            "/api/v1/analyze/bulk",
+            files=[("files", ("anon_no_s3.png", valid_bytes, "image/png"))],
+        )
+        self.assertEqual(anon_up.status_code, 202)
+        anon_keys = [
+            c.kwargs.get("Key") or (c.args[1] if len(c.args) > 1 else "")
+            for c in self.mock_s3.put_object.call_args_list
+        ]
+        self.assertFalse(any(str(k).startswith("anonymous/") for k in anon_keys))
+        worker_module._SHARED_LOCAL_TASK_QUEUE.clear()
+
+        # Operator A uploads authenticated batch
+        self.mock_s3.put_object.reset_mock()
+        up_a = self.gateway_client.post(
+            "/api/v1/analyze/bulk",
+            files=[("files", ("opA_panel.png", valid_bytes, "image/png"))],
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        self.assertEqual(up_a.status_code, 202)
+        batch_id = up_a.json()["batch_id"]
+
+        processed = asyncio.run(worker_module.task_consumer.poll_and_process_one())
+        self.assertTrue(processed)
+
+        # Verify S3 batch key users/{uid_a}/batches/{batch_id}.json written with SSE-S3
+        auth_calls = [
+            (c.kwargs.get("Key") or (c.args[1] if len(c.args) > 1 else ""), c.kwargs.get("ServerSideEncryption"))
+            for c in self.mock_s3.put_object.call_args_list
+        ]
+        self.assertTrue(any(k == f"users/{uid_a}/batches/{batch_id}.json" and sse == "AES256" for k, sse in auth_calls))
+
+        # Unauthenticated poll on private batch MUST return 401 (no IDOR bypass by omitting header)
+        self.assertEqual(self.gateway_client.get(f"/api/v1/batches/{batch_id}").status_code, 401)
+
+        # Operator A retrieves their persisted batches and reloads cross-session without reprocessing
+        list_a = self.gateway_client.get(
+            "/api/v1/user/batches",
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        self.assertEqual(list_a.status_code, 200)
+        batches_a = list_a.json()["batches"]
+        self.assertTrue(any(b["batch_id"] == batch_id and b["status"] == "COMPLETED" for b in batches_a))
+
+        # Operator B cannot inspect Operator A's batch (anti-IDOR 403)
+        idor_user_batch = self.gateway_client.get(
+            f"/api/v1/user/batches/{batch_id}",
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        self.assertEqual(idor_user_batch.status_code, 403)
+
+        idor_poll = self.gateway_client.get(
+            f"/api/v1/batches/{batch_id}",
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        self.assertEqual(idor_poll.status_code, 403)
+
+        # Operator B's batch list does not include Operator A's batch
+        list_b = self.gateway_client.get(
+            "/api/v1/user/batches",
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        self.assertEqual(list_b.status_code, 200)
+        self.assertFalse(any(b["batch_id"] == batch_id for b in list_b.json()["batches"]))
+
+        # Verify isolated worker S3 persistence (without gateway history_service) on cache hit with s3_annotated_key
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer
+        worker_s3_store = {}
+        worker_mock_s3 = unittest.mock.MagicMock()
+
+        def _worker_put(Bucket, Key, Body, ContentType, **kwargs):
+            self.assertEqual(kwargs.get("ServerSideEncryption"), "AES256")
+            worker_s3_store[Key] = Body
+
+        worker_mock_s3.put_object.side_effect = _worker_put
+        cached_sample = asyncio.run(worker_module.replicator.get_cached_result(
+            valid_bytes, filename="cached_panel.png", use_yolo=True
+        ))
+        self.assertIsNotNone(cached_sample)
+
+        iso_consumer = WorkerTaskConsumer(node_id="worker-iso", aws_ingestion_enabled=False, bucket_name="test-bucket")
+        iso_consumer._s3_client = worker_mock_s3
+        iso_consumer.replicator = worker_module.replicator
+        worker_module._SHARED_LOCAL_RAW_STORAGE["raw_uploads/batch-cache-iso/scan-cache-1.png"] = valid_bytes
+        ok_cache = asyncio.run(iso_consumer.process_task_payload({
+            "batch_id": "batch-cache-iso",
+            "scan_id": "scan-cache-1",
+            "filename": "../../etc/passwd_panel.png",
+            "s3_image_key": "raw_uploads/batch-cache-iso/scan-cache-1.png",
+            "content_sha256": cached_sample.content_sha256,
+            "user_id": uid_a,
+        }))
+        self.assertTrue(ok_cache)
+        batch_key_iso = f"users/{uid_a}/batches/batch-cache-iso.json"
+        self.assertIn(batch_key_iso, worker_s3_store)
+        rep_keys = [k for k in worker_s3_store if k.startswith(f"users/{uid_a}/reports/scan-cache-1_")]
+        self.assertEqual(len(rep_keys), 1)
+        rep_json = json.loads(worker_s3_store[rep_keys[0]].decode("utf-8"))
+        self.assertEqual(rep_json.get("s3_annotated_key"), f"users/{uid_a}/scans/scan-cache-1_annotated.png")
+        self.assertIn(f"users/{uid_a}/scans/scan-cache-1_annotated.png", worker_s3_store)
+        self.mock_s3.generate_presigned_url.side_effect = None
+
+    # -------------------------------------------------------------------------
+    # Issue #35: Structured JSON Logs, Correlation ID & Observability Metrics
+    # -------------------------------------------------------------------------
+    def test_observability_correlation_id_propagation_json_logs_and_metrics(self):
+        """
+        Issue #35: Valida propagacao de X-Correlation-ID (e sanitizacao), zero duplicacao em loggers filhos,
+        leitura Redis de luminapv:logs:recent, agregacao multi-container luminapv:metrics:workers,
+        fallback standalone do worker e contrato unificado de /api/v1/health/detailed e /api/v1/metrics.
+        """
+        from node1_gateway.observability import (
+            LOGS_REDIS_KEY,
+            METRICS_WORKERS_HASH_KEY,
+            json_formatter,
+            metrics_collector,
+            ring_buffer_handler,
+        )
+        import logging
+
+        ring_buffer_handler.clear()
+        metrics_collector.reset()
+
+        img_path = self.fixtures_dir / "scan_module_6x10_pass.png"
+        with open(img_path, "rb") as f:
+            valid_bytes = f.read()
+
+        # Malicious CRLF correlation ID must be sanitized / replaced safely
+        bad_cid_resp = self.gateway_client.get(
+            "/api/v1/health/detailed",
+            headers={"X-Correlation-ID": "bad\r\nInjected: yes"},
+        )
+        self.assertEqual(bad_cid_resp.status_code, 200)
+        self.assertNotIn("\r", bad_cid_resp.headers.get("X-Correlation-ID", ""))
+        self.assertTrue(bad_cid_resp.headers.get("X-Correlation-ID", "").startswith("corr-"))
+
+        custom_cid = "corr-obs-issue35-abc"
+        up_resp = self.gateway_client.post(
+            "/api/v1/analyze/bulk",
+            files=[("files", ("obs_panel.png", valid_bytes, "image/png"))],
+            headers={"X-Correlation-ID": custom_cid},
+        )
+        self.assertEqual(up_resp.status_code, 202)
+        self.assertEqual(up_resp.headers.get("X-Correlation-ID"), custom_cid)
+        batch_id = up_resp.json()["batch_id"]
+
+        # Execute worker task consumer and ensure logs carry same correlation_id
+        did_work = asyncio.run(worker_module.task_consumer.poll_and_process_one())
+        self.assertTrue(did_work)
+
+        # Verify child logger does NOT emit 2x duplicate entries into ring_buffer_handler
+        ring_buffer_handler.clear()
+        logging.getLogger("node2_worker.task_consumer").info("unique child logger probe")
+        child_hits = [e for e in ring_buffer_handler.get_recent(limit=20) if "unique child logger probe" in e.get("message", "")]
+        self.assertEqual(len(child_hits), 1)
+
+        # Failed module inference must NOT pollute avg latency or cache_misses
+        metrics_collector.record_module_inference(total_ms=9999.0, failed=True)
+        snap_after_fail = metrics_collector.snapshot()
+        self.assertEqual(snap_after_fail["modules"]["failed_total"], 1)
+        self.assertLess(snap_after_fail["inference_latency_ms"]["avg_ms"], 5000.0)
+
+        # Verify StructuredJsonFormatter produces valid JSON with required keys
+        sample_rec = logging.LogRecord(
+            name="node1_gateway",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="teste estruturado",
+            args=(),
+            exc_info=None,
+        )
+        sample_rec.correlation_id = custom_cid
+        sample_rec.latency_ms = 12.34
+        parsed_json = json.loads(json_formatter.format(sample_rec))
+        self.assertEqual(parsed_json["level"], "WARN")
+        self.assertEqual(parsed_json["correlation_id"], custom_cid)
+        self.assertEqual(parsed_json["latency_ms"], 12.34)
+        self.assertEqual(parsed_json["message"], "teste estruturado")
+        self.assertIn("timestamp", parsed_json)
+
+        # Query /api/v1/logs/recent via local buffer + verify Redis log fetch & remote worker metrics
+        logs_resp = self.gateway_client.get(
+            "/api/v1/logs/recent",
+            params={"correlation_id": custom_cid, "limit": 50},
+        )
+        self.assertEqual(logs_resp.status_code, 200)
+
+        mock_obs_redis = unittest.mock.AsyncMock()
+        mock_obs_redis.ping.return_value = True
+        mock_obs_redis.llen.return_value = 0
+        mock_obs_redis.keys.return_value = []
+        mock_obs_redis.smembers.return_value = set()
+        redis_log_item = json.dumps({
+            "timestamp": "2026-12-06T20:00:00+00:00",
+            "level": "INFO",
+            "service": "node2_worker",
+            "node_id": "worker-2",
+            "correlation_id": custom_cid,
+            "batch_id": batch_id,
+            "module_id": "MOD-REDIS-OBS",
+            "user_id": "usr-secret-999",
+            "event": "TASK_COMPLETED",
+            "latency_ms": 42.5,
+            "message": "log vindo direto do Redis",
+        })
+        mock_obs_redis.lrange.return_value = [redis_log_item]
+        mock_obs_redis.hgetall.return_value = {
+            "worker-2": json.dumps({
+                "node_id": "worker-2",
+                "instance_id": "remote-container-worker-2",
+                "updated_at": 9999999999.0,
+                "batches_completed_total": 1,
+                "modules_processed_total": 4,
+                "modules_failed_total": 0,
+                "cache_hits_total": 2,
+                "cache_misses_total": 2,
+                "total_module_ms": [80.0, 120.0],
+                "per_cell_ms": [1.5, 2.0],
+                "homography_ms": [10.0, 20.0],
+                "grid_segmentation_ms": [15.0, 25.0],
+                "yolo_inference_ms": [55.0, 75.0],
+            })
+        }
+
+        ring_buffer_handler.clear()
+        orig_res = gateway_module.resolver.redis_client
+        gateway_module.resolver.redis_client = mock_obs_redis
+        try:
+            # Unauthenticated / operator without telemetry:read sees masked user_id "***"
+            redis_logs_resp = self.gateway_client.get(
+                "/api/v1/logs/recent",
+                params={"correlation_id": custom_cid, "limit": 50},
+            )
+            self.assertEqual(redis_logs_resp.status_code, 200)
+            redis_items = redis_logs_resp.json()["items"]
+            self.assertTrue(any(it.get("message") == "log vindo direto do Redis" for it in redis_items))
+            self.assertEqual(redis_items[0].get("user_id"), "***")
+
+            # Unified detailed health schema (workers: {count, nodes}) without sensitive bucket/queue_url
+            health_resp = self.gateway_client.get("/api/v1/health/detailed")
+            self.assertEqual(health_resp.status_code, 200)
+            h_data = health_resp.json()
+            self.assertIn("gateway", h_data)
+            self.assertTrue(h_data["redis"]["connected"])
+            self.assertIn("count", h_data["workers"])
+            self.assertIsInstance(h_data["workers"]["nodes"], list)
+            self.assertNotIn("bucket", h_data["storage_s3"])
+            self.assertNotIn("queue_url", h_data["sqs_queue"])
+
+            # Verify multi-container remote worker metrics aggregation + Prometheus format
+            metrics_resp = self.gateway_client.get("/api/v1/metrics")
+            self.assertEqual(metrics_resp.status_code, 200)
+            m_data = metrics_resp.json()
+            self.assertGreaterEqual(m_data["modules"]["processed_total"], 5)
+            self.assertGreaterEqual(m_data["modules"]["cache_hits"], 2)
+            self.assertIn("stages_avg_ms", m_data["inference_latency_ms"])
+            self.assertIn("queues", m_data)
+
+            prom_resp = self.gateway_client.get("/api/v1/metrics", params={"format": "prometheus"})
+            self.assertEqual(prom_resp.status_code, 200)
+            self.assertIn("luminapv_modules_processed_total", prom_resp.text)
+            self.assertIn("luminapv_inference_latency_avg_ms", prom_resp.text)
+        finally:
+            gateway_module.resolver.redis_client = orig_res
+
+        # Viewer RBAC must be denied (403) on /api/v1/logs/recent
+        with patch.dict(os.environ, {"OAUTH_MOCK_ENABLED": "true"}):
+            v_auth = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/authorize",
+                params={"mock_email": "obs.viewer@luminapv.local", "mock_role": "viewer"},
+            ).json()
+            v_tok = self.gateway_client.get(v_auth["mock_callback_url"]).json()["access_token"]
+            self.gateway_client.cookies.clear()
+            self.assertEqual(
+                self.gateway_client.get("/api/v1/logs/recent", headers={"Authorization": f"Bearer {v_tok}"}).status_code,
+                403,
+            )
+
+        # Verify standalone fallback of node2_worker/observability.py (isolated container behavior)
+        import importlib.util
+        worker_obs_path = ROOT_DIR / "node2_worker" / "observability.py"
+        spec = importlib.util.spec_from_file_location("_test_standalone_worker_obs", worker_obs_path)
+        standalone_obs = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"node1_gateway.observability": None}):
+            assert spec and spec.loader
+            spec.loader.exec_module(standalone_obs)
+            sc = standalone_obs.MetricsCollector()
+            sc.record_http_request(200, 10.0)
+            sc.record_http_request(500, 20.0)
+            sc.record_cache_hit()
+            sc.record_module_inference(50.0, cell_count=60, stages={"homography_ms": 5.0}, cache_hit=False)
+            ss = sc.snapshot()
+            self.assertEqual(ss["modules"]["cache_hit_rate"], 0.5)
+            self.assertEqual(ss["http"]["error_rate"], 0.5)
+            filtered = standalone_obs.filter_log_entries(
+                [{"level": "INFO", "correlation_id": "a", "message": "hello"}, {"level": "WARN", "correlation_id": "b", "message": "alert"}],
+                level="WARN",
+                correlation_id="b",
+            )
+            self.assertEqual(len(filtered), 1)
+            prom_txt = standalone_obs.format_prometheus_metrics(ss)
+            self.assertIn("luminapv_inference_latency_p95_ms", prom_txt)
+            orig_root_fmts = [(h, h.formatter) for h in logging.getLogger().handlers]
+            try:
+                standalone_obs.configure_structured_logging("node2_worker", "worker-iso-1")
+                self.assertTrue(any(
+                    isinstance(h.formatter, standalone_obs.StructuredJsonFormatter)
+                    for h in logging.getLogger().handlers
+                ))
+            finally:
+                for h, fmt in orig_root_fmts:
+                    h.setFormatter(fmt)
+
+        # Verify batch completed cleanly
+        b_poll = self.gateway_client.get(f"/api/v1/batches/{batch_id}")
+        self.assertEqual(b_poll.status_code, 200)
+        self.assertEqual(b_poll.json()["status"], "COMPLETED")
+        self.assertEqual(b_poll.json()["modules"][0].get("correlation_id"), custom_cid)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import urlsplit, urlunsplit
@@ -266,9 +267,22 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         "frame-ancestors 'none'; "
         "base-uri 'self'"
     )
+    _CORRELATION_ID_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,64}$")
+
+    @classmethod
+    def _sanitize_correlation_id(cls, raw: Optional[str]) -> Optional[str]:
+        if not raw or not isinstance(raw, str):
+            return None
+        candidate = raw.strip()
+        if not cls._CORRELATION_ID_RE.match(candidate):
+            return None
+        return candidate
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        correlation_id = request.headers.get("X-Correlation-ID") or f"corr-{uuid.uuid4().hex[:12]}"
+        correlation_id = (
+            self._sanitize_correlation_id(request.headers.get("X-Correlation-ID"))
+            or f"corr-{uuid.uuid4().hex[:12]}"
+        )
         request.state.correlation_id = correlation_id
 
         response = await call_next(request)

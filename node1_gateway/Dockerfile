@@ -15,6 +15,7 @@ COPY node1_gateway/main.py .
 COPY node1_gateway/auth.py .
 COPY node1_gateway/history.py .
 COPY node1_gateway/security.py .
+COPY node1_gateway/observability.py .
 COPY node1_gateway/sqs_audit_consumer.py .
 COPY luminapv-el-console.html ./luminapv-el-console.html
 COPY frontend/ ./frontend/
