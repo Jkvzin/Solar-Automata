@@ -32,12 +32,48 @@ from pydantic import BaseModel, Field
 import redis.asyncio as aioredis
 
 try:
-    from node1_gateway.auth import auth_router, verify_optional_or_enforced_auth, UserRecord
+    from node1_gateway.auth import (
+        auth_router,
+        verify_optional_or_enforced_auth,
+        UserRecord,
+        require_scopes,
+        require_roles,
+        get_role_scopes,
+        get_user_repository,
+        UserRepository,
+        to_public_dto,
+        set_auth_redis_client,
+    )
     from node1_gateway.history import history_router, history_service
+    from node1_gateway.security import (
+        SecurityHeadersMiddleware,
+        SSE_S3_ENCRYPTION_PARAMS,
+        get_allowed_origins,
+        get_internal_service_headers,
+        LUMINAPV_ENV,
+    )
     from node1_gateway.sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
 except ImportError:
-    from auth import auth_router, verify_optional_or_enforced_auth, UserRecord
+    from auth import (
+        auth_router,
+        verify_optional_or_enforced_auth,
+        UserRecord,
+        require_scopes,
+        require_roles,
+        get_role_scopes,
+        get_user_repository,
+        UserRepository,
+        to_public_dto,
+        set_auth_redis_client,
+    )
     from history import history_router, history_service
+    from security import (
+        SecurityHeadersMiddleware,
+        SSE_S3_ENCRYPTION_PARAMS,
+        get_allowed_origins,
+        get_internal_service_headers,
+        LUMINAPV_ENV,
+    )
     from sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
 
 try:
@@ -367,11 +403,13 @@ resolver = ServiceCatalogResolver(REDIS_URL, WORKER_SERVICE_URL, WORKER_SERVICE_
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await resolver.get_client()
+    client = await resolver.get_client()
+    set_auth_redis_client(client)
     await lock_manager.get_client()
     await sqs_consumer.start()
     yield
     await sqs_consumer.stop()
+    set_auth_redis_client(None)
     if resolver.redis_client is not None:
         try:
             await resolver.redis_client.close()
@@ -391,9 +429,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -542,7 +581,10 @@ async def health_check():
     worker_status = "unknown"
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(f"{WORKER_SERVICE_URL}/health")
+            resp = await client.get(
+                f"{WORKER_SERVICE_URL}/health",
+                headers=get_internal_service_headers(),
+            )
             worker_status = "connected" if resp.status_code == 200 else f"status_{resp.status_code}"
     except Exception as e:
         worker_status = f"unreachable ({type(e).__name__})"
@@ -550,10 +592,46 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "node1_gateway",
+        "environment": LUMINAPV_ENV,
         "worker_service_url": WORKER_SERVICE_URL,
         "worker_connectivity": worker_status,
         "aws_ingestion_enabled": AWS_INGESTION_ENABLED,
         "sqs_audit_consumer": sqs_consumer.get_stats()
+    }
+
+
+@app.get("/api/v1/health/detailed", tags=["Telemetry"])
+async def detailed_health_check(request: Request):
+    """
+    Detailed cluster health endpoint exposing gateway, Redis, workers,
+    correlation_id, and active security posture.
+    """
+    redis_client = await resolver.get_client()
+    redis_ok = False
+    if redis_client is not None:
+        try:
+            await redis_client.ping()
+            redis_ok = True
+        except Exception:
+            redis_ok = False
+
+    nodes = await resolver.resolve_instances()
+    correlation_id = getattr(request.state, "correlation_id", None) or request.headers.get("X-Correlation-ID")
+
+    return {
+        "status": "healthy",
+        "service": "node1_gateway",
+        "environment": LUMINAPV_ENV,
+        "correlation_id": correlation_id,
+        "redis": {"connected": redis_ok, "url": REDIS_URL},
+        "workers": {"count": len(nodes), "nodes": nodes},
+        "security": {
+            "at_rest_encryption": "AES-256-GCM + SSE-S3 (AES256)",
+            "rbac_enforced": True,
+            "internal_service_token_configured": bool(get_internal_service_headers()),
+            "allowed_origins": get_allowed_origins(),
+        },
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -593,7 +671,7 @@ async def dispatch_module_to_worker(
                 f"Dispatching '{filename}' to worker at {url} "
                 f"(attempt {attempt_idx + 1}/{len(candidates)})"
             )
-            response = await client.post(url, files=files)
+            response = await client.post(url, files=files, headers=get_internal_service_headers())
 
             if response.status_code == 422:
                 err_body = response.json() if response.headers.get("content-type", "").startswith("application/json") else response.text
@@ -637,6 +715,7 @@ async def dispatch_module_to_worker(
 )
 async def analyze_bulk(
     files: list[UploadFile],
+    request: Request,
     current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth)
 ):
     """
@@ -645,6 +724,12 @@ async def analyze_bulk(
     initializes the batch tracker in Redis ('luminapv:batch:{batch_id}'), publishes inspection task messages
     to AWS SQS (or Redis fallback task queue), and immediately returns HTTP 202 Accepted with a poll_url.
     """
+    if current_user is not None and "batches:write" not in get_role_scopes(current_user.role):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Permissão insuficiente (RBAC): role '{current_user.role}' não pode submeter lotes."
+        )
+
     if not files:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -655,14 +740,20 @@ async def analyze_bulk(
     now_iso = datetime.now(timezone.utc).isoformat()
     total_modules = len(files)
     user_id = current_user.user_id if current_user else "anonymous"
+    correlation_id = getattr(request.state, "correlation_id", None) or request.headers.get("X-Correlation-ID") or f"corr-{uuid.uuid4().hex[:12]}"
 
-    logger.info(f"Ingesting asynchronous batch '{batch_id}' with {total_modules} module scans...")
+    logger.info(
+        f"Ingesting asynchronous batch '{batch_id}' with {total_modules} module scans "
+        f"(user={user_id}, corr={correlation_id})..."
+    )
 
     client = await resolver.get_client()
 
     # 1. Initialize batch tracker in Redis and shared memory fallback
     initial_tracker = {
         "batch_id": batch_id,
+        "user_id": user_id,
+        "correlation_id": correlation_id,
         "total_modules": total_modules,
         "completed_modules": 0,
         "failed_modules": 0,
@@ -690,7 +781,7 @@ async def analyze_bulk(
         user_prefix = f"users/{user_id}" if user_id and user_id != "anonymous" else "anonymous"
         user_image_key = f"{user_prefix}/scans/{scan_id}_{filename}"
 
-        # Save raw image to S3 if enabled (both under raw_uploads and user-partitioned gallery)
+        # Save raw image to S3 if enabled (both under raw_uploads and user-partitioned gallery) with SSE-S3 AES256
         if s3_client is not None and BUCKET_NAME:
             try:
                 await asyncio.to_thread(
@@ -698,14 +789,16 @@ async def analyze_bulk(
                     Bucket=BUCKET_NAME,
                     Key=s3_image_key,
                     Body=content,
-                    ContentType=f.content_type or "image/png"
+                    ContentType=f.content_type or "image/png",
+                    **SSE_S3_ENCRYPTION_PARAMS,
                 )
                 await asyncio.to_thread(
                     s3_client.put_object,
                     Bucket=BUCKET_NAME,
                     Key=user_image_key,
                     Body=content,
-                    ContentType=f.content_type or "image/png"
+                    ContentType=f.content_type or "image/png",
+                    **SSE_S3_ENCRYPTION_PARAMS,
                 )
             except Exception as s3_err:
                 logger.warning(f"S3 raw upload fallback for '{s3_image_key}': {s3_err}")
@@ -730,7 +823,8 @@ async def analyze_bulk(
             "s3_image_key": s3_image_key,
             "user_image_key": user_image_key,
             "content_sha256": content_sha256,
-            "user_id": user_id
+            "user_id": user_id,
+            "correlation_id": correlation_id,
         }
 
         # Publish to AWS SQS if client is active
@@ -768,10 +862,13 @@ async def analyze_bulk(
     tags=["Analysis"],
     summary="Poll status and consolidated results of an asynchronous inspection batch"
 )
-async def get_batch_status(batch_id: str):
+async def get_batch_status(
+    batch_id: str,
+    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+):
     """
     Returns the real-time progress and completed inspection results for batch_id.
-    When completed_modules + failed_modules == total_modules, status is updated to 'COMPLETED'.
+    Enforces anti-IDOR ownership verification when a batch belongs to an authenticated operator.
     """
     batch = None
     client = await resolver.get_client()
@@ -792,6 +889,23 @@ async def get_batch_status(batch_id: str):
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Batch '{batch_id}' not found."
         )
+
+    owner_id = str(batch.get("user_id") or "").strip()
+    if owner_id and owner_id != "anonymous":
+        if current_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Autenticação necessária para consultar lote de operador.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if (
+            current_user.user_id != owner_id
+            and "batches:read_all" not in get_role_scopes(current_user.role)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Acesso negado (anti-IDOR): este lote pertence a outro operador.",
+            )
 
     total = int(batch.get("total_modules", 0))
     completed = int(batch.get("completed_modules", 0))
@@ -899,7 +1013,10 @@ async def get_cluster_status():
         if nodes and nodes[0].get("endpoint"):
             try:
                 async with httpx.AsyncClient(timeout=2.0) as http_c:
-                    worker_stat_resp = await http_c.get(f"{nodes[0]['endpoint']}/api/v1/replicas/stats")
+                    worker_stat_resp = await http_c.get(
+                        f"{nodes[0]['endpoint']}/api/v1/replicas/stats",
+                        headers=get_internal_service_headers(),
+                    )
                     if worker_stat_resp.status_code == 200:
                         replication_stats = worker_stat_resp.json()
             except Exception:
@@ -927,10 +1044,13 @@ async def get_cluster_status():
 
 
 @app.post("/api/v1/cluster/election", tags=["Coordination"])
-async def trigger_cluster_election(action: Optional[str] = "step_down"):
+async def trigger_cluster_election(
+    action: Optional[str] = "step_down",
+    current_user: UserRecord = Depends(require_scopes("cluster:admin")),
+):
     """
-    Permite simular reeleição de líder no cluster LuminaPV a partir do Gateway (Issue #3).
-    Ações suportadas: 'step_down' ou 'reelect'.
+    Permite simular reeleição de líder no cluster LuminaPV a partir do Gateway (Issue #3 / #32).
+    Requer escopo RBAC 'cluster:admin' (role admin).
     """
     client = await resolver.get_client()
     previous_leader = None
@@ -952,18 +1072,87 @@ async def trigger_cluster_election(action: Optional[str] = "step_down"):
         if n.get("endpoint"):
             try:
                 async with httpx.AsyncClient(timeout=2.0) as http_c:
-                    await http_c.post(f"{n['endpoint']}/api/v1/cluster/election?action={action}")
+                    await http_c.post(
+                        f"{n['endpoint']}/api/v1/cluster/election?action={action}",
+                        headers=get_internal_service_headers(),
+                    )
             except Exception:
                 pass
 
     return {
         "status": "election_triggered",
         "action": action,
+        "triggered_by": current_user.email,
         "previous_leader": previous_leader,
         "message": "Leader lease relinquished, failover election triggered across active workers."
     }
 
 
+@app.get("/api/v1/cluster/dlq", tags=["Security & Administration"])
+async def list_dlq_tasks_protected(
+    limit: int = 50,
+    current_user: UserRecord = Depends(require_scopes("cluster:admin")),
+):
+    """Inspect Dead-Letter Queue (DLQ) tasks. Protected by RBAC scope 'cluster:admin'."""
+    client = await resolver.get_client()
+    items: List[Dict[str, Any]] = []
+    if client is not None:
+        try:
+            raw_items = await client.lrange("luminapv:queue:dlq", 0, max(0, limit - 1))
+            for raw in raw_items or []:
+                s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                try:
+                    items.append(json.loads(s))
+                except Exception:
+                    items.append({"raw": s})
+        except Exception:
+            pass
+    return {
+        "status": "ok",
+        "requested_by": current_user.user_id,
+        "dlq_count": len(items),
+        "items": items,
+    }
+
+
+@app.get("/api/v1/telemetry/metrics", tags=["Cluster Telemetry"])
+async def get_protected_telemetry_metrics(
+    current_user: UserRecord = Depends(require_scopes("telemetry:read")),
+):
+    """Protected operational telemetry endpoint (engineer / auditor / admin)."""
+    nodes = await resolver.resolve_instances()
+    active_locks = await lock_manager.get_active_locks()
+    return {
+        "status": "ok",
+        "viewer_role": current_user.role,
+        "nodes_count": len(nodes),
+        "active_locks_count": len(active_locks),
+        "sqs_audit": sqs_consumer.get_stats(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/v1/admin/users", tags=["Administration"])
+async def list_registered_users_admin(
+    current_user: UserRecord = Depends(require_scopes("users:admin")),
+    repo: UserRepository = Depends(get_user_repository),
+):
+    """Administrative endpoint listing operator accounts (admin only)."""
+    users = await repo.list_users()
+    return {
+        "requested_by": current_user.user_id,
+        "total": len(users),
+        "users": [to_public_dto(u, repo).model_dump() for u in users],
+    }
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8080)
+    port = int(os.getenv("PORT", "8080"))
+    ssl_certfile = os.getenv("SSL_CERTFILE") or None
+    ssl_keyfile = os.getenv("SSL_KEYFILE") or None
+    uvicorn_kwargs: Dict[str, Any] = {"host": "0.0.0.0", "port": port}
+    if ssl_certfile and ssl_keyfile and os.path.isfile(ssl_certfile) and os.path.isfile(ssl_keyfile):
+        uvicorn_kwargs["ssl_certfile"] = ssl_certfile
+        uvicorn_kwargs["ssl_keyfile"] = ssl_keyfile
+    uvicorn.run(app, **uvicorn_kwargs)

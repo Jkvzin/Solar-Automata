@@ -29,9 +29,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 
 try:
-    from node1_gateway.auth import UserRecord, get_current_active_user
+    from node1_gateway.auth import UserRecord, get_current_active_user, get_role_scopes, require_scopes
+    from node1_gateway.security import SSE_S3_ENCRYPTION_PARAMS
 except ImportError:
-    from auth import UserRecord, get_current_active_user
+    from auth import UserRecord, get_current_active_user, get_role_scopes, require_scopes
+    from security import SSE_S3_ENCRYPTION_PARAMS
 
 logger = logging.getLogger("node1_gateway.history")
 
@@ -392,14 +394,16 @@ class UserHistoryService:
                         Bucket=self.bucket_name,
                         Key=image_key,
                         Body=image_bytes,
-                        ContentType=content_type or "image/png"
+                        ContentType=content_type or "image/png",
+                        **SSE_S3_ENCRYPTION_PARAMS,
                     )
                 await asyncio.to_thread(
                     s3.put_object,
                     Bucket=self.bucket_name,
                     Key=report_key,
                     Body=report_bytes,
-                    ContentType="application/json"
+                    ContentType="application/json",
+                    **SSE_S3_ENCRYPTION_PARAMS,
                 )
             except Exception as aws_err:
                 logger.warning(
@@ -667,16 +671,26 @@ history_router = APIRouter(tags=["User History & Gallery"])
 async def get_user_history(
     limit: int = Query(default=50, ge=1, le=500, description="Max number of history items to return"),
     offset: int = Query(default=0, ge=0, description="Pagination offset"),
-    current_user: UserRecord = Depends(get_current_active_user),
+    user_id: Optional[str] = Query(default=None, description="Optional target user_id (requires admin/auditor)"),
+    current_user: UserRecord = Depends(require_scopes("history:read")),
     service: UserHistoryService = Depends(get_history_service)
 ):
+    target_user_id = current_user.user_id
+    if user_id and user_id.strip() and user_id.strip() != current_user.user_id:
+        if "history:read_all" not in get_role_scopes(current_user.role):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Acesso negado (anti-IDOR): você só pode consultar seu próprio histórico."
+            )
+        target_user_id = user_id.strip()
+
     items, total = await service.list_user_history(
-        user_id=current_user.user_id,
+        user_id=target_user_id,
         limit=limit,
         offset=offset
     )
     return UserHistoryListResponse(
-        user_id=current_user.user_id,
+        user_id=target_user_id,
         total=total,
         limit=limit,
         offset=offset,
@@ -693,7 +707,7 @@ async def get_user_history(
 )
 async def sync_user_history(
     payload: SyncHistoryRequest,
-    current_user: UserRecord = Depends(get_current_active_user),
+    current_user: UserRecord = Depends(require_scopes("history:write")),
     service: UserHistoryService = Depends(get_history_service)
 ):
     items, total = await service.sync_local_modules_to_user(
@@ -717,7 +731,7 @@ async def sync_user_history(
 )
 async def get_user_history_detail(
     module_id: str,
-    current_user: UserRecord = Depends(get_current_active_user),
+    current_user: UserRecord = Depends(require_scopes("history:read")),
     service: UserHistoryService = Depends(get_history_service)
 ):
     detail = await service.get_user_module_detail(
@@ -739,7 +753,7 @@ async def get_user_history_detail(
 )
 async def delete_user_history_item(
     module_id: str,
-    current_user: UserRecord = Depends(get_current_active_user),
+    current_user: UserRecord = Depends(require_scopes("history:write")),
     service: UserHistoryService = Depends(get_history_service)
 ):
     removed = await service.delete_user_module(

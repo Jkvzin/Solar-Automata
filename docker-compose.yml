@@ -33,6 +33,9 @@ services:
       - SERVICE_NAME=service://luminapv-vision-worker
       - WORKER_DNS_NAME=worker-1.luminapv.local
       - REDIS_URL=redis://state.luminapv.local:6379/0
+      - LUMINAPV_ENV=${LUMINAPV_ENV:-development}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-2}
@@ -74,6 +77,9 @@ services:
       - SERVICE_NAME=service://luminapv-vision-worker
       - WORKER_DNS_NAME=worker-2.luminapv.local
       - REDIS_URL=redis://state.luminapv.local:6379/0
+      - LUMINAPV_ENV=${LUMINAPV_ENV:-development}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-2}
@@ -115,12 +121,19 @@ services:
       - REDIS_URL=redis://state.luminapv.local:6379/0
       - AUTH_STORAGE_BACKEND=${AUTH_STORAGE_BACKEND:-memory}
       - AUTH_ENFORCE_PROTECTED_ROUTES=${AUTH_ENFORCE_PROTECTED_ROUTES:-false}
+      - LUMINAPV_ENV=${LUMINAPV_ENV:-development}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-luminapv-industrial-secret-key-2026-hs256-solar-automata}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:-luminapv-dev-data-encryption-key-2026-change-in-prod}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      - LUMINAPV_HTTPS_ENABLED=${LUMINAPV_HTTPS_ENABLED:-false}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - PYTHONUNBUFFERED=1
     volumes:
       - ./node1_gateway/main.py:/app/main.py
       - ./node1_gateway/auth.py:/app/auth.py
       - ./node1_gateway/history.py:/app/history.py
+      - ./node1_gateway/security.py:/app/security.py
       - ./node1_gateway/sqs_audit_consumer.py:/app/sqs_audit_consumer.py
       - ./luminapv-el-console.html:/app/luminapv-el-console.html
       - ./frontend:/app/frontend
@@ -142,6 +155,23 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+
+  luminapv-tls-proxy:
+    build:
+      context: ./deploy/tls
+      dockerfile: Dockerfile
+    container_name: luminapv-tls-proxy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      node1_gateway:
+        condition: service_healthy
+    networks:
+      luminapv-network:
+        aliases:
+          - tls.luminapv.local
 
 networks:
   luminapv-network:

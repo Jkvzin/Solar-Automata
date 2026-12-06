@@ -345,7 +345,8 @@ class WorkerTaskConsumer:
                             Bucket=self.bucket_name,
                             Key=annotated_key,
                             Body=annotated_bytes,
-                            ContentType="image/png"
+                            ContentType="image/png",
+                            ServerSideEncryption="AES256",
                         )
                     except Exception as s3_annot_err:
                         logger.debug(f"Failed to persist annotated image to S3: {s3_annot_err}")
