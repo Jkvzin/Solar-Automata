@@ -491,6 +491,31 @@ function initEvents() {
     });
   }
 
+  var oauthGithubBtn = $("#oauthGithubBtn");
+  if (oauthGithubBtn) {
+    oauthGithubBtn.addEventListener("click", function() {
+      if (typeof authOAuthLogin === "function") authOAuthLogin("github").catch(function() {});
+    });
+  }
+
+  var oauthGoogleBtn = $("#oauthGoogleBtn");
+  if (oauthGoogleBtn) {
+    oauthGoogleBtn.addEventListener("click", function() {
+      if (typeof authOAuthLogin === "function") authOAuthLogin("google").catch(function() {});
+    });
+  }
+
+  var historyBatchesList = $("#historyBatchesList");
+  if (historyBatchesList) {
+    historyBatchesList.addEventListener("click", function(e) {
+      var batchBtn = e.target.closest("[data-load-batch]");
+      if (batchBtn && typeof loadPersistedBatch === "function") {
+        var bid = batchBtn.getAttribute("data-load-batch");
+        if (bid) loadPersistedBatch(bid);
+      }
+    });
+  }
+
   var historyRefreshBtn = $("#historyRefreshBtn");
   if (historyRefreshBtn) {
     historyRefreshBtn.addEventListener("click", function() {
@@ -499,6 +524,33 @@ function initEvents() {
       } else if (typeof fetchUserHistory === "function") {
         fetchUserHistory();
       }
+    });
+  }
+
+  $$("[data-obs-level]").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      if (!state.obs) return;
+      state.obs.levelFilter = btn.getAttribute("data-obs-level") || "ALL";
+      $$("[data-obs-level]").forEach(function(b) {
+        b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+      });
+      if (typeof fetchObservabilityData === "function") fetchObservabilityData();
+    });
+  });
+
+  var obsSearchInput = $("#obsSearchInput");
+  if (obsSearchInput) {
+    obsSearchInput.addEventListener("input", debounce(function() {
+      if (!state.obs) return;
+      state.obs.query = obsSearchInput.value || "";
+      if (typeof fetchObservabilityData === "function") fetchObservabilityData();
+    }, 220));
+  }
+
+  var obsRefreshBtn = $("#obsRefreshBtn");
+  if (obsRefreshBtn) {
+    obsRefreshBtn.addEventListener("click", function() {
+      if (typeof fetchObservabilityData === "function") fetchObservabilityData();
     });
   }
 
@@ -552,8 +604,36 @@ function boot() {
   var tb = $("#themeBtn");
   if (tb) tb.setAttribute("aria-pressed", light ? "true" : "false");
 
-  var hash = (window.location.hash || "#payload").slice(1);
-  setDockTab(["payload", "dist", "topology", "history", "log"].indexOf(hash) >= 0 ? hash : "payload");
+  var rawHash = (window.location.hash || "#payload").slice(1);
+  if (rawHash.indexOf("oauth_login=") === 0) {
+    try {
+      localStorage.removeItem("luminapv.auth.user");
+      localStorage.removeItem("luminapv.auth.token");
+    } catch (e) {}
+    if (state.auth) {
+      state.auth.oauthCallbackPending = true;
+    }
+    try { if (history.replaceState) history.replaceState(null, "", "#history"); } catch (e) {}
+    rawHash = "history";
+  } else if (rawHash.indexOf("oauth_error=") === 0) {
+    var oauthErr = decodeURIComponent(rawHash.slice("oauth_error=".length).split("&")[0]).replace(/\+/g, " ");
+    try { if (history.replaceState) history.replaceState(null, "", "#payload"); } catch (e) {}
+    rawHash = "payload";
+    if (typeof openAuthModal === "function") {
+      setTimeout(function() { openAuthModal("login", oauthErr || "Autorização OAuth cancelada."); }, 20);
+    }
+  } else if (rawHash.indexOf("oauth_token=") === 0) {
+    try {
+      localStorage.removeItem("luminapv.auth.user");
+      localStorage.removeItem("luminapv.auth.token");
+    } catch (e) {}
+    if (state.auth) {
+      state.auth.oauthCallbackPending = true;
+    }
+    try { if (history.replaceState) history.replaceState(null, "", "#history"); } catch (e) {}
+    rawHash = "history";
+  }
+  setDockTab(["payload", "dist", "topology", "obs", "history", "log"].indexOf(rawHash) >= 0 ? rawHash : "payload");
 
   try {
     var savedFilter = localStorage.getItem("luminapv.filter");

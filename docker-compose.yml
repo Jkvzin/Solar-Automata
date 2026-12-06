@@ -46,6 +46,7 @@ services:
       - ./node2_worker/main.py:/app/main.py
       - ./node2_worker/cv_engine.py:/app/cv_engine.py
       - ./node2_worker/sqs_task_consumer.py:/app/sqs_task_consumer.py
+      - ./node2_worker/observability.py:/app/observability.py
       - ./node2_worker/models:/app/models
     depends_on:
       luminapv-registry:
@@ -90,6 +91,7 @@ services:
       - ./node2_worker/main.py:/app/main.py
       - ./node2_worker/cv_engine.py:/app/cv_engine.py
       - ./node2_worker/sqs_task_consumer.py:/app/sqs_task_consumer.py
+      - ./node2_worker/observability.py:/app/observability.py
       - ./node2_worker/models:/app/models
     depends_on:
       luminapv-registry:
@@ -121,12 +123,20 @@ services:
       - REDIS_URL=redis://state.luminapv.local:6379/0
       - AUTH_STORAGE_BACKEND=${AUTH_STORAGE_BACKEND:-memory}
       - AUTH_ENFORCE_PROTECTED_ROUTES=${AUTH_ENFORCE_PROTECTED_ROUTES:-false}
+      - OAUTH_MOCK_ENABLED=${OAUTH_MOCK_ENABLED:-false}
+      - OAUTH_REDIRECT_BASE_URL=${OAUTH_REDIRECT_BASE_URL:-http://localhost:8080}
+      - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
+      - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:-}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:-luminapv-dev-data-encryption-key-2026-change-in-prod}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - PYTHONUNBUFFERED=1
     volumes:
       - ./node1_gateway/main.py:/app/main.py
       - ./node1_gateway/auth.py:/app/auth.py
       - ./node1_gateway/history.py:/app/history.py
+      - ./node1_gateway/observability.py:/app/observability.py
       - ./node1_gateway/sqs_audit_consumer.py:/app/sqs_audit_consumer.py
       - ./luminapv-el-console.html:/app/luminapv-el-console.html
       - ./frontend:/app/frontend
