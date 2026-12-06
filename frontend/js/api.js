@@ -396,7 +396,24 @@ function pollBatchAsync(batchId, pollUrl, t0) {
           if (bar) bar.style.width = Math.max(4, pct) + "%";
 
           if (bData.status === "COMPLETED" || bData.status === "COMPLETED_WITH_ERRORS" || (completed + failed) >= total) {
-            log("ok", "Lote " + batchId + " concluído com sucesso em " + ((performance.now() - t0) / 1000).toFixed(2).replace(".", ",") + " s · " + completed + " módulo(s) inspecionado(s)");
+            var elapsedStr = ((performance.now() - t0) / 1000).toFixed(2).replace(".", ",");
+            if (completed === 0 && failed > 0) {
+              var firstErr = (Array.isArray(bData.errors) && bData.errors.length) ? bData.errors[0] : "Módulos enviados à DLQ.";
+              log("err", "Lote " + batchId + " finalizado com erro total: " + failed + " módulo(s) enviado(s) para DLQ (" + firstErr + ")");
+              setError({
+                title: "Falha no processamento do lote",
+                detail: failed + " módulo(s) falharam após esgotar tentativas e foram enviados para a DLQ.",
+                retriable: true,
+                status: 500
+              });
+              reject(new Error(firstErr));
+              return;
+            }
+            if (failed > 0) {
+              log("warn", "Lote " + batchId + " concluído parcialmente em " + elapsedStr + " s · " + completed + " concluído(s), " + failed + " falha(s) enviada(s) para DLQ");
+            } else {
+              log("ok", "Lote " + batchId + " concluído com sucesso em " + elapsedStr + " s · " + completed + " módulo(s) inspecionado(s)");
+            }
             if (Array.isArray(bData.modules) && bData.modules.length) {
               var repCount = bData.modules.filter(function(m) { return m.replicated; }).length;
               var cacheCount = bData.modules.filter(function(m) { return m.cache_hit; }).length;

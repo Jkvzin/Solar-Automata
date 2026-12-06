@@ -49,6 +49,7 @@ try:
         _SHARED_LOCAL_INFLIGHT_TASKS,
         _SHARED_LOCAL_DLQ,
         _SHARED_LOCAL_QUEUE_METRICS,
+        _SHARED_LOCK,
         TASK_QUEUE_KEY,
         INFLIGHT_KEY_PREFIX,
         DLQ_KEY,
@@ -64,6 +65,7 @@ except ImportError:
             _SHARED_LOCAL_INFLIGHT_TASKS,
             _SHARED_LOCAL_DLQ,
             _SHARED_LOCAL_QUEUE_METRICS,
+            _SHARED_LOCK,
             TASK_QUEUE_KEY,
             INFLIGHT_KEY_PREFIX,
             DLQ_KEY,
@@ -77,6 +79,7 @@ except ImportError:
         _SHARED_LOCAL_INFLIGHT_TASKS = {}
         _SHARED_LOCAL_DLQ = []
         _SHARED_LOCAL_QUEUE_METRICS = {"recovered_tasks_count": 0}
+        _SHARED_LOCK = asyncio.Lock()
         TASK_QUEUE_KEY = "luminapv:queue:tasks"
         INFLIGHT_KEY_PREFIX = "luminapv:task:inflight"
         DLQ_KEY = "luminapv:queue:dlq"
@@ -506,6 +509,7 @@ class BatchStatusResponse(BaseModel):
     progress_percentage: float
     batch_summary: Optional[BatchSummary] = None
     modules: List[Dict[str, Any]] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
@@ -797,25 +801,29 @@ async def analyze_bulk(
             "attempt": 1,
         }
 
-        # Publish to AWS SQS if client is active
-        if sqs_client is not None and QUEUE_URL:
+        # Publish to AWS SQS if enabled and client is active
+        sqs_published = False
+        if AWS_INGESTION_ENABLED and sqs_client is not None and QUEUE_URL:
             try:
                 await asyncio.to_thread(
                     sqs_client.send_message,
                     QueueUrl=QUEUE_URL,
                     MessageBody=json.dumps(task_msg)
                 )
+                sqs_published = True
             except Exception as sqs_err:
                 logger.warning(f"AWS SQS task publish fallback for '{s3_image_key}': {sqs_err}")
 
-        # Always enqueue into Redis list and in-memory queue for offline/local workers
-        if client is not None:
-            try:
-                await client.rpush("luminapv:queue:tasks", json.dumps(task_msg))
-            except Exception:
-                pass
+        # Enqueue into Redis/memory fallback queue ONLY when AWS SQS is disabled or publish failed
+        if not AWS_INGESTION_ENABLED or not sqs_published:
+            if client is not None:
+                try:
+                    await client.rpush(TASK_QUEUE_KEY, json.dumps(task_msg))
+                except Exception:
+                    pass
 
-        _SHARED_LOCAL_TASK_QUEUE.append(task_msg)
+            async with _SHARED_LOCK:
+                _SHARED_LOCAL_TASK_QUEUE.append(task_msg)
 
     return BatchCreatedResponse(
         batch_id=batch_id,
@@ -891,6 +899,7 @@ async def get_batch_status(batch_id: str):
         progress_percentage=progress_pct,
         batch_summary=summary,
         modules=results,
+        errors=list(batch.get("errors", [])),
         created_at=batch.get("created_at"),
         updated_at=batch.get("updated_at")
     )
@@ -998,13 +1007,18 @@ async def get_cluster_status():
 
 
 @app.get("/api/v1/cluster/dlq", tags=["Fault Tolerance"])
-async def list_dlq_tasks(limit: int = 50):
+async def list_dlq_tasks(
+    limit: int = 50,
+    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+):
     """Inspect Dead-Letter Queue (DLQ) tasks for failed/unrecoverable modules."""
     client = await resolver.get_client()
     items: List[Dict[str, Any]] = []
+    used_redis = False
     if client is not None:
         try:
             raw_items = await client.lrange(DLQ_KEY, 0, max(0, limit - 1))
+            used_redis = True
             for raw in raw_items or []:
                 s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
                 try:
@@ -1012,9 +1026,11 @@ async def list_dlq_tasks(limit: int = 50):
                 except Exception:
                     items.append({"raw": s})
         except Exception:
-            pass
-    if not items and _SHARED_LOCAL_DLQ:
-        items = list(_SHARED_LOCAL_DLQ[:limit])
+            used_redis = False
+    if not used_redis:
+        async with _SHARED_LOCK:
+            if _SHARED_LOCAL_DLQ:
+                items = list(_SHARED_LOCAL_DLQ[:limit])
     return {
         "status": "ok",
         "dlq_count": len(items),
@@ -1023,31 +1039,40 @@ async def list_dlq_tasks(limit: int = 50):
 
 
 @app.post("/api/v1/cluster/dlq/reprocess", tags=["Fault Tolerance"])
-async def reprocess_dlq_tasks(max_items: int = 20):
-    """Requeues tasks from the DLQ back into the primary task queue."""
+async def reprocess_dlq_tasks(
+    max_items: int = 20,
+    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+):
+    """Requeues tasks from the DLQ back into the primary task queue safely without message loss."""
     client = await resolver.get_client()
     requeued = 0
+    used_redis = False
     if client is not None:
         try:
             for _ in range(max(1, max_items)):
-                raw = await client.lpop(DLQ_KEY)
+                raw = await client.lindex(DLQ_KEY, 0)
                 if not raw:
+                    used_redis = True
                     break
                 s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
                 task = json.loads(s)
                 task["attempt"] = 1
                 task["reprocessed_at"] = datetime.now(timezone.utc).isoformat()
                 await client.rpush(TASK_QUEUE_KEY, json.dumps(task))
+                await client.lrem(DLQ_KEY, 1, raw)
                 requeued += 1
+                used_redis = True
         except Exception as exc:
             logger.warning(f"Redis DLQ reprocess error: {exc}")
 
-    while _SHARED_LOCAL_DLQ and requeued < max_items:
-        item = dict(_SHARED_LOCAL_DLQ.pop(0))
-        item["attempt"] = 1
-        item["reprocessed_at"] = datetime.now(timezone.utc).isoformat()
-        _SHARED_LOCAL_TASK_QUEUE.append(item)
-        requeued += 1
+    if not used_redis:
+        async with _SHARED_LOCK:
+            while _SHARED_LOCAL_DLQ and requeued < max_items:
+                item = dict(_SHARED_LOCAL_DLQ.pop(0))
+                item["attempt"] = 1
+                item["reprocessed_at"] = datetime.now(timezone.utc).isoformat()
+                _SHARED_LOCAL_TASK_QUEUE.append(item)
+                requeued += 1
 
     return {
         "status": "reprocessed",

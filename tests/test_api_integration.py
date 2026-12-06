@@ -1285,7 +1285,8 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             ("files", ("mod_a.png", b"test_bytes_a", "image/png")),
             ("files", ("mod_b.png", b"test_bytes_b", "image/png"))
         ]
-        resp = self.gateway_client.post("/api/v1/analyze/bulk", files=files)
+        with patch.object(gateway_module, "AWS_INGESTION_ENABLED", True):
+            resp = self.gateway_client.post("/api/v1/analyze/bulk", files=files)
         self.assertEqual(resp.status_code, 202)
         body = resp.json()
 
@@ -1706,6 +1707,132 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(w_data["queue_metrics"]["pending_tasks"], 1)
         self.assertEqual(w_data["queue_metrics"]["dlq_count"], 1)
         self.assertEqual(w_data["recovered_tasks_count"], 2)
+
+    def test_dlq_reprocess_promotes_failed_scan_id_to_completed(self):
+        """
+        Issue #31 review fix: Reprocessing a DLQ task promotes processed_scan_ids[scan_id]
+        from 'failed' -> 'completed', decrements failed_modules, populates modules & errors,
+        and transitions batch status from COMPLETED_WITH_ERRORS to COMPLETED.
+        """
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer
+
+        batch_id = "batch-dlq-reproc-01"
+        scan_id = "scan-dlq-reproc-01"
+        worker_module._SHARED_LOCAL_BATCH_STORE[batch_id] = {
+            "batch_id": batch_id,
+            "total_modules": 1,
+            "completed_modules": 0,
+            "failed_modules": 0,
+            "status": "PROCESSING",
+            "created_at": "2026-12-06T12:00:00Z",
+            "updated_at": "2026-12-06T12:00:00Z",
+            "results": [],
+            "errors": [],
+            "processed_scan_ids": {},
+        }
+        img_bytes = (self.fixtures_dir / "scan_module_6x10_pass.png").read_bytes()
+        s3_key = f"raw_uploads/{batch_id}/{scan_id}.png"
+        worker_module._SHARED_LOCAL_RAW_STORAGE[s3_key] = img_bytes
+
+        # 1. Task hits max retries and lands in DLQ -> COMPLETED_WITH_ERRORS + errors list populated
+        poison_task = {
+            "task_type": "INSPECT_MODULE",
+            "batch_id": batch_id,
+            "scan_id": scan_id,
+            "filename": "recover_me.png",
+            "s3_image_key": s3_key,
+            "attempt": 3,
+        }
+        worker_module._SHARED_LOCAL_PROCESSING_QUEUES["worker-1"] = [poison_task]
+        leader = WorkerTaskConsumer(node_id="worker-2", aws_ingestion_enabled=False, max_retries=3)
+        reap_stats = asyncio.run(leader.reap_orphaned_tasks(active_node_ids={"worker-2"}))
+        self.assertEqual(reap_stats["moved_to_dlq"], 1)
+
+        poll_err = self.gateway_client.get(f"/api/v1/batches/{batch_id}")
+        self.assertEqual(poll_err.status_code, 200)
+        err_body = poll_err.json()
+        self.assertEqual(err_body["status"], "COMPLETED_WITH_ERRORS")
+        self.assertEqual(err_body["failed_modules"], 1)
+        self.assertGreaterEqual(len(err_body["errors"]), 1)
+
+        # 2. Reprocess from DLQ and drain task
+        reproc_resp = self.gateway_client.post("/api/v1/cluster/dlq/reprocess?max_items=5")
+        self.assertEqual(reproc_resp.status_code, 200)
+        self.assertEqual(reproc_resp.json()["requeued_count"], 1)
+        self.assertEqual(len(worker_module._SHARED_LOCAL_DLQ), 0)
+
+        self.assertTrue(asyncio.run(leader.poll_and_process_one()))
+
+        poll_ok = self.gateway_client.get(f"/api/v1/batches/{batch_id}")
+        self.assertEqual(poll_ok.status_code, 200)
+        ok_body = poll_ok.json()
+        self.assertEqual(ok_body["status"], "COMPLETED")
+        self.assertEqual(ok_body["completed_modules"], 1)
+        self.assertEqual(ok_body["failed_modules"], 0)
+        self.assertEqual(len(ok_body["modules"]), 1)
+
+    def test_worker_restart_recovers_own_processing_queue_and_missing_inflight(self):
+        """
+        Issue #31 review fix: WorkerTaskConsumer.recover_own_processing_queue() rescues leftover
+        tasks on fast restart, and reap_orphaned_tasks() rescues items with missing inflight metadata
+        across two consecutive scans even when owner_alive=True.
+        """
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer
+
+        # Case A: fast worker restart in memory
+        worker_module._SHARED_LOCAL_PROCESSING_QUEUES["worker-fast-restart"] = [
+            {"task_type": "INSPECT_MODULE", "batch_id": "b-rest", "scan_id": "s-rest", "attempt": 1}
+        ]
+        restarted = WorkerTaskConsumer(node_id="worker-fast-restart", aws_ingestion_enabled=False)
+        rec_count = asyncio.run(restarted.recover_own_processing_queue())
+        self.assertEqual(rec_count, 1)
+        self.assertEqual(len(worker_module._SHARED_LOCAL_PROCESSING_QUEUES.get("worker-fast-restart", [])), 0)
+        self.assertEqual(len(worker_module._SHARED_LOCAL_TASK_QUEUE), 1)
+        self.assertEqual(worker_module._SHARED_LOCAL_TASK_QUEUE[0]["attempt"], 2)
+
+        # Case B: Redis item with owner_alive=True and missing inflight metadata (e.g. crash right after LMOVE)
+        task_payload = json.dumps({"task_type": "INSPECT_MODULE", "batch_id": "b-zmb", "scan_id": "s-zmb", "attempt": 1}).encode("utf-8")
+        mock_redis = AsyncMock()
+        mock_redis.keys.return_value = [b"luminapv:queue:processing:worker-1"]
+        mock_redis.exists.return_value = 1  # owner_alive=True
+        mock_redis.lrange.return_value = [task_payload]
+        mock_redis.get.return_value = None  # missing inflight metadata
+        mock_redis.lrem.return_value = 1
+
+        leader = WorkerTaskConsumer(node_id="worker-2", aws_ingestion_enabled=False)
+        leader.redis_client = mock_redis
+
+        scan1 = asyncio.run(leader.reap_orphaned_tasks(now_ts=100.0, active_node_ids={"worker-1", "worker-2"}))
+        self.assertEqual(scan1["requeued"], 0)
+        scan2 = asyncio.run(leader.reap_orphaned_tasks(now_ts=105.0, active_node_ids={"worker-1", "worker-2"}))
+        self.assertEqual(scan2["requeued"], 1)
+        mock_redis.rpush.assert_awaited()
+
+    def test_analyze_bulk_does_not_double_enqueue_when_sqs_enabled_and_succeeds(self):
+        """
+        Issue #31 review fix: When AWS_INGESTION_ENABLED=True and SQS send_message succeeds,
+        gateway must NOT duplicate the task into the Redis/memory fallback queue; on SQS error it falls back.
+        """
+        self.mock_sqs.send_message.reset_mock()
+        self.mock_sqs.send_message.side_effect = None
+        self.mock_sqs.send_message.return_value = {"MessageId": "msg-ok"}
+
+        with patch.object(gateway_module, "AWS_INGESTION_ENABLED", True):
+            resp_ok = self.gateway_client.post(
+                "/api/v1/analyze/bulk",
+                files=[("files", ("sqs_only.png", b"bytes-sqs", "image/png"))],
+            )
+            self.assertEqual(resp_ok.status_code, 202)
+            self.assertEqual(len(worker_module._SHARED_LOCAL_TASK_QUEUE), 0)
+
+            # Now simulate SQS failure -> must fall back to local/Redis queue
+            self.mock_sqs.send_message.side_effect = RuntimeError("SQS outage")
+            resp_fb = self.gateway_client.post(
+                "/api/v1/analyze/bulk",
+                files=[("files", ("sqs_fb.png", b"bytes-fb", "image/png"))],
+            )
+            self.assertEqual(resp_fb.status_code, 202)
+            self.assertEqual(len(worker_module._SHARED_LOCAL_TASK_QUEUE), 1)
 
 
 if __name__ == "__main__":

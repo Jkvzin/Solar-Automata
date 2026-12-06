@@ -95,7 +95,11 @@ if type(batch.errors) ~= "table" then
 end
 
 if scan_id ~= "" and batch.processed_scan_ids[scan_id] ~= nil then
-    return raw or cjson.encode(batch)
+    if not (batch.processed_scan_ids[scan_id] == "failed" and not is_fail) then
+        return raw or cjson.encode(batch)
+    end
+    -- Promote previously failed scan_id after DLQ reprocessing
+    batch.failed_modules = math.max(0, (tonumber(batch.failed_modules) or 0) - 1)
 end
 
 if scan_id ~= "" then
@@ -245,6 +249,7 @@ class WorkerTaskConsumer:
         self.tasks_failed: int = 0
         self.cache_hits: int = 0
         self.recovered_tasks_count: int = 0
+        self._missing_inflight_seen: Dict[str, float] = {}
 
         self._init_aws_clients()
 
@@ -385,7 +390,11 @@ class WorkerTaskConsumer:
                             "processed_scan_ids": {},
                         }
                     processed_ids = batch_dict.setdefault("processed_scan_ids", {})
-                    if not (dedup_scan_id and dedup_scan_id in processed_ids):
+                    prev_state = processed_ids.get(dedup_scan_id) if dedup_scan_id else None
+                    can_promote_from_dlq = (prev_state == "failed" and not is_failure)
+                    if not (dedup_scan_id and prev_state is not None and not can_promote_from_dlq):
+                        if can_promote_from_dlq:
+                            batch_dict["failed_modules"] = max(0, int(batch_dict.get("failed_modules", 0)) - 1)
                         if dedup_scan_id:
                             processed_ids[dedup_scan_id] = "failed" if is_failure else "completed"
                         if is_failure:
@@ -406,7 +415,7 @@ class WorkerTaskConsumer:
                 except Exception as e:
                     logger.debug(f"[{self.node_id}] Redis batch update fallback error for '{batch_id}': {e}")
 
-        # Update in-memory fallback store atomically with scan_id idempotency
+        # Update in-memory fallback store atomically with scan_id idempotency & DLQ promotion
         async with _SHARED_LOCK:
             b = _SHARED_LOCAL_BATCH_STORE.setdefault(batch_id, {
                 "batch_id": batch_id,
@@ -420,8 +429,12 @@ class WorkerTaskConsumer:
                 "processed_scan_ids": {},
             })
             processed_ids = b.setdefault("processed_scan_ids", {})
-            if dedup_scan_id and dedup_scan_id in processed_ids:
+            prev_state = processed_ids.get(dedup_scan_id) if dedup_scan_id else None
+            can_promote_from_dlq = (prev_state == "failed" and not is_failure)
+            if dedup_scan_id and prev_state is not None and not can_promote_from_dlq:
                 return
+            if can_promote_from_dlq:
+                b["failed_modules"] = max(0, int(b.get("failed_modules", 0)) - 1)
             if dedup_scan_id:
                 processed_ids[dedup_scan_id] = "failed" if is_failure else "completed"
 
@@ -465,7 +478,7 @@ class WorkerTaskConsumer:
                     await client.set(
                         self.inflight_key(scan_id),
                         json.dumps(meta),
-                        ex=max(self.task_timeout_seconds * 2, 120),
+                        ex=86400,
                     )
                 except Exception as exc:
                     logger.debug(f"[{self.node_id}] Failed to write inflight metadata for '{scan_id}': {exc}")
@@ -935,10 +948,12 @@ class WorkerTaskConsumer:
                             continue
 
                         scan_id = str(task.get("scan_id") or "").strip()
+                        seen_key = f"{owner_node}:{scan_id or item_str[:32]}"
                         timed_out = False
                         if scan_id:
                             raw_inf = await client.get(self.inflight_key(scan_id))
                             if raw_inf:
+                                self._missing_inflight_seen.pop(seen_key, None)
                                 try:
                                     inf = json.loads(
                                         raw_inf.decode("utf-8") if isinstance(raw_inf, bytes) else raw_inf
@@ -946,12 +961,22 @@ class WorkerTaskConsumer:
                                     timed_out = current_ts >= float(inf.get("timeout_at", 0.0))
                                 except Exception:
                                     timed_out = False
-                            elif not owner_alive:
+                            elif owner_alive:
+                                # Guard against missing/expired inflight metadata even when worker restarted fast
+                                if seen_key in self._missing_inflight_seen:
+                                    timed_out = True
+                                else:
+                                    self._missing_inflight_seen[seen_key] = current_ts
+                        elif owner_alive:
+                            if seen_key in self._missing_inflight_seen:
                                 timed_out = True
+                            else:
+                                self._missing_inflight_seen[seen_key] = current_ts
 
                         if not owner_alive or timed_out:
                             removed = await client.lrem(proc_key, 1, raw_item)
                             if removed:
+                                self._missing_inflight_seen.pop(seen_key, None)
                                 if scan_id:
                                     await client.delete(self.inflight_key(scan_id))
                                 task_with_owner = {**task, "recovered_from_node": owner_node}
@@ -1069,9 +1094,56 @@ class WorkerTaskConsumer:
                 logger.warning(f"[{self.node_id}] Error in Orphan Task Reaper loop: {exc}")
                 await asyncio.sleep(self.reaper_interval)
 
+    async def recover_own_processing_queue(self) -> int:
+        """
+        Recovers tasks left in this worker's own processing list after a fast container
+        crash/restart before starting the consumer loop.
+        """
+        recovered = 0
+        client = await self.get_redis()
+        if client is not None:
+            try:
+                items = await client.lrange(self.processing_queue_key, 0, -1)
+                for raw_item in items or []:
+                    item_str = raw_item.decode("utf-8") if isinstance(raw_item, bytes) else str(raw_item)
+                    try:
+                        task = json.loads(item_str)
+                    except Exception:
+                        await client.lrem(self.processing_queue_key, 1, raw_item)
+                        continue
+                    removed = await client.lrem(self.processing_queue_key, 1, raw_item)
+                    if removed:
+                        scan_id = str(task.get("scan_id") or "").strip()
+                        if scan_id:
+                            await client.delete(self.inflight_key(scan_id))
+                        req_d, _ = await self._reap_single_orphan(
+                            {**task, "recovered_from_node": self.node_id},
+                            "worker_restart_recovery",
+                            client,
+                        )
+                        recovered += req_d
+                return recovered
+            except Exception as exc:
+                logger.debug(f"[{self.node_id}] Redis self-recovery fallback: {exc}")
+
+        orphans: List[Dict[str, Any]] = []
+        async with _SHARED_LOCK:
+            proc_list = _SHARED_LOCAL_PROCESSING_QUEUES.pop(self.node_id, [])
+            for task in proc_list:
+                scan_id = str(task.get("scan_id") or "").strip()
+                if scan_id:
+                    _SHARED_LOCAL_INFLIGHT_TASKS.pop(scan_id, None)
+                orphans.append({**task, "recovered_from_node": self.node_id})
+
+        for task in orphans:
+            req_d, _ = await self._reap_single_orphan(task, "worker_restart_recovery", client=None)
+            recovered += req_d
+        return recovered
+
     async def start(self) -> None:
         if self._running or (self._task is not None and not self._task.done()):
             return
+        await self.recover_own_processing_queue()
         self._running = True
         self._task = asyncio.create_task(self._consumer_loop())
         if self._reaper_task is None or self._reaper_task.done():
