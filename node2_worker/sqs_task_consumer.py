@@ -454,7 +454,15 @@ class WorkerTaskConsumer:
             except Exception:
                 task_data = None
 
-        if task_data is None:
+        if task_data is not None:
+            sid_claimed = task_data.get("scan_id")
+            if sid_claimed:
+                async with _SHARED_LOCK:
+                    _SHARED_LOCAL_TASK_QUEUE[:] = [
+                        t for t in _SHARED_LOCAL_TASK_QUEUE
+                        if t.get("scan_id") != sid_claimed
+                    ]
+        else:
             async with _SHARED_LOCK:
                 if _SHARED_LOCAL_TASK_QUEUE:
                     task_data = _SHARED_LOCAL_TASK_QUEUE.pop(0)
@@ -565,7 +573,8 @@ class WorkerTaskConsumer:
                             if sid:
                                 await client.delete(f"luminapv:task:inflight:{sid}")
                                 _SHARED_INFLIGHT_TASKS.pop(sid, None)
-                            _SHARED_LOCAL_TASK_QUEUE.append(task_obj)
+                            if not any(t.get("scan_id") == sid for t in _SHARED_LOCAL_TASK_QUEUE):
+                                _SHARED_LOCAL_TASK_QUEUE.append(task_obj)
                             reaped += 1
                             emit_event(
                                 logger,
