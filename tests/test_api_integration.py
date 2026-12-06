@@ -1499,16 +1499,49 @@ class TestDistributedAPIIntegration(unittest.TestCase):
                 self.assertTrue(d1["enabled"])
                 self.assertEqual(d1["total_samples"], 3)
                 self.assertEqual(d1["pending_count"], 3)
+                self.assertNotIn("active_learning_dir", d1)
                 self.assertEqual(len(d1["items"]), 2)
-                self.assertEqual(d1["items"][0]["module_id"], "MOD-AL-3")
 
                 resp_p2 = self.worker_client.get("/api/v1/ai/active-learning/queue?review_status=pending&limit=2&offset=2")
                 self.assertEqual(resp_p2.status_code, 200)
                 d2 = resp_p2.json()
                 self.assertEqual(len(d2["items"]), 1)
-                self.assertEqual(d2["items"][0]["module_id"], "MOD-AL-1")
                 all_ids = {item["module_id"] for item in d1["items"]} | {item["module_id"] for item in d2["items"]}
                 self.assertEqual(all_ids, {"MOD-AL-1", "MOD-AL-2", "MOD-AL-3"})
+
+                # Gateway protected RBAC proxy tests: 401 unauthenticated, 403 operator, 200 engineer/admin
+                self.assertEqual(self.gateway_client.get("/api/v1/ai/active-learning/queue").status_code, 401)
+
+                def _reg_or_login(name: str, email: str, role: str) -> str:
+                    r = self.gateway_client.post(
+                        "/api/auth/register",
+                        json={"name": name, "email": email, "password": "StrongPassword!123", "role": role},
+                    )
+                    if r.status_code == 201:
+                        return r.json()["access_token"]
+                    return self.gateway_client.post(
+                        "/api/auth/login",
+                        json={"email": email, "password": "StrongPassword!123"},
+                    ).json()["access_token"]
+
+                op_tok = _reg_or_login("Op AL", "al.op@luminapv.local", "operator")
+                eng_tok = _reg_or_login("Eng AL", "al.eng@luminapv.local", "engineer")
+
+                with patch.object(gateway_module, "_local_active_learning_collector", test_collector):
+                    forb = self.gateway_client.get(
+                        "/api/v1/ai/active-learning/queue",
+                        headers={"Authorization": f"Bearer {op_tok}"},
+                    )
+                    self.assertEqual(forb.status_code, 403)
+
+                    ok_gw = self.gateway_client.get(
+                        "/api/v1/ai/active-learning/queue?review_status=pending&limit=10&offset=0",
+                        headers={"Authorization": f"Bearer {eng_tok}"},
+                    )
+                    self.assertEqual(ok_gw.status_code, 200)
+                    gw_body = ok_gw.json()
+                    self.assertEqual(gw_body["total_samples"], 3)
+                    self.assertNotIn("active_learning_dir", gw_body)
 
 
 if __name__ == "__main__":

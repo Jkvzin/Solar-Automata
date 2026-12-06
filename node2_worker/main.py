@@ -652,7 +652,7 @@ async def lifespan(app: FastAPI):
     await task_consumer.start()
     yield
     await task_consumer.stop()
-    active_learning_collector.flush(timeout=3.0)
+    await asyncio.to_thread(active_learning_collector.shutdown, 3.0)
     await election_manager.stop()
     await registry.stop()
 
@@ -787,10 +787,12 @@ async def get_active_learning_queue(
     Lista amostras de células isoladas na zona cinzenta (0.50 <= P(defeituosa) <= 0.75)
     para curadoria humana (Human-in-the-Loop / Active Learning) e métricas da fila.
     """
-    return active_learning_collector.get_queue(
+    return await asyncio.to_thread(
+        active_learning_collector.get_queue,
         review_status=review_status,
         limit=limit,
         offset=offset,
+        flush_pending=False,
     )
 
 

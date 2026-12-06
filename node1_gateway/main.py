@@ -23,7 +23,7 @@ import socket
 from typing import Any, Dict, List, Optional, Annotated
 import uuid
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -32,13 +32,31 @@ from pydantic import BaseModel, Field
 import redis.asyncio as aioredis
 
 try:
-    from node1_gateway.auth import auth_router, verify_optional_or_enforced_auth, UserRecord
+    from node1_gateway.auth import (
+        auth_router,
+        get_current_active_user,
+        verify_optional_or_enforced_auth,
+        UserRecord,
+    )
     from node1_gateway.history import history_router, history_service
     from node1_gateway.sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
 except ImportError:
-    from auth import auth_router, verify_optional_or_enforced_auth, UserRecord
+    from auth import (
+        auth_router,
+        get_current_active_user,
+        verify_optional_or_enforced_auth,
+        UserRecord,
+    )
     from history import history_router, history_service
     from sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
+
+try:
+    from node2_worker.active_learning import active_learning_collector as _local_active_learning_collector
+except ImportError:
+    try:
+        from active_learning import active_learning_collector as _local_active_learning_collector
+    except ImportError:
+        _local_active_learning_collector = None
 
 try:
     from node2_worker.sqs_task_consumer import (
@@ -962,6 +980,53 @@ async def trigger_cluster_election(action: Optional[str] = "step_down"):
         "previous_leader": previous_leader,
         "message": "Leader lease relinquished, failover election triggered across active workers."
     }
+
+
+@app.get("/api/v1/ai/active-learning/queue", tags=["AI & Active Learning"])
+async def proxy_active_learning_queue(
+    review_status: Optional[str] = Query("pending", description="Filtrar por status: pending, reviewed, approved, curated ou all"),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    current_user: UserRecord = Depends(get_current_active_user),
+):
+    """
+    Proxy protegido por autenticação e RBAC (roles: engineer, auditor, admin) para
+    consultar a fila de curadoria Active Learning dos workers de visão.
+    """
+    role_norm = (current_user.role or "").strip().lower()
+    if role_norm not in {"engineer", "auditor", "admin"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permissão insuficiente (RBAC): acesso restrito aos papéis engineer, auditor ou admin.",
+        )
+
+    endpoints = await resolver.get_healthy_endpoints()
+    params = {"limit": limit, "offset": offset}
+    if review_status is not None:
+        params["review_status"] = review_status
+
+    for ep in endpoints:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as http_c:
+                resp = await http_c.get(f"{ep.rstrip('/')}/api/v1/ai/active-learning/queue", params=params)
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception:
+            continue
+
+    if _local_active_learning_collector is not None:
+        return await asyncio.to_thread(
+            _local_active_learning_collector.get_queue,
+            review_status=review_status,
+            limit=limit,
+            offset=offset,
+            flush_pending=False,
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Nenhum worker ativo disponível para consultar a fila de Active Learning.",
+    )
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any, Dict, List, Optional
 import uuid
 
@@ -67,6 +68,8 @@ class ActiveLearningCollector:
         bucket_name: Optional[str] = None,
         s3_client: Optional[Any] = None,
         max_workers: int = 1,
+        node_id: Optional[str] = None,
+        max_pending_tasks: int = 256,
     ) -> None:
         self._base_dir_override = base_dir
         self._min_conf_override = min_conf
@@ -75,14 +78,20 @@ class ActiveLearningCollector:
         self._aws_enabled_override = aws_ingestion_enabled
         self._bucket_override = bucket_name
         self._s3_client = s3_client
+        self._node_id_override = node_id
+        self._max_workers = max(1, int(max_workers))
+        self.max_pending_tasks = max(1, int(max_pending_tasks))
 
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="luminapv-al")
+        self._executor = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="luminapv-al")
+        self._executor_shutdown = False
         self._manifest_lock = threading.Lock()
         self._futures_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
         self._pending_futures: List[Future] = []
 
         self.samples_collected: int = 0
         self.samples_skipped: int = 0
+        self.samples_dropped: int = 0
         self.s3_uploads: int = 0
         self.io_errors: int = 0
 
@@ -110,7 +119,18 @@ class ActiveLearningCollector:
         return Path(raw_dir)
 
     @property
+    def node_id(self) -> str:
+        if self._node_id_override is not None:
+            return str(self._node_id_override).strip()
+        return os.getenv("NODE_ID", "").strip()
+
+    @property
     def manifest_path(self) -> Path:
+        nid = self.node_id
+        if nid:
+            safe_node = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in nid)
+            if safe_node:
+                return self.base_dir / f"manifest.{safe_node}.jsonl"
         return self.base_dir / "manifest.jsonl"
 
     @property
@@ -138,6 +158,12 @@ class ActiveLearningCollector:
         p = float(prob_defeituosa)
         return self.min_conf <= p <= self.max_conf
 
+    def _ensure_executor(self) -> ThreadPoolExecutor:
+        if self._executor_shutdown:
+            self._executor = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="luminapv-al")
+            self._executor_shutdown = False
+        return self._executor
+
     def _persist_single_sample(
         self,
         crop_copy: np.ndarray,
@@ -149,6 +175,7 @@ class ActiveLearningCollector:
         predicted_label: str,
         model_sha256: str,
         base_dir: Path,
+        manifest_file: Path,
         aws_enabled: bool,
         bucket_name: str,
         s3_client: Optional[Any],
@@ -172,23 +199,27 @@ class ActiveLearningCollector:
 
             s3_key: Optional[str] = None
             if aws_enabled and s3_client is not None and bucket_name:
-                s3_key = f"active_learning/uncertain_crops/{date_str}/{crop_filename}"
+                candidate_s3_key = f"active_learning/uncertain_crops/{date_str}/{crop_filename}"
                 try:
                     s3_client.put_object(
                         Bucket=bucket_name,
-                        Key=s3_key,
+                        Key=candidate_s3_key,
                         Body=png_bytes,
                         ContentType="image/png",
                         ServerSideEncryption="AES256",
                     )
-                    self.s3_uploads += 1
+                    s3_key = candidate_s3_key
+                    with self._stats_lock:
+                        self.s3_uploads += 1
                 except Exception as s3_exc:
+                    s3_key = None
                     logger.warning(
                         "ActiveLearning S3 upload skipped due to I/O error (%s): %s",
-                        s3_key,
+                        candidate_s3_key,
                         s3_exc,
                     )
-                    self.io_errors += 1
+                    with self._stats_lock:
+                        self.io_errors += 1
 
             record = {
                 "sample_id": sample_id,
@@ -205,16 +236,17 @@ class ActiveLearningCollector:
                 "timestamp": now_dt.isoformat(),
             }
 
-            manifest_file = base_dir / "manifest.jsonl"
             manifest_file.parent.mkdir(parents=True, exist_ok=True)
             with self._manifest_lock:
                 with manifest_file.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-            self.samples_collected += 1
+            with self._stats_lock:
+                self.samples_collected += 1
             return record
         except Exception as exc:
-            self.io_errors += 1
+            with self._stats_lock:
+                self.io_errors += 1
             logger.warning("ActiveLearning persistence failure (non-blocking): %s", exc)
             return None
 
@@ -236,35 +268,52 @@ class ActiveLearningCollector:
         if not self.enabled:
             return False
         if not self.is_uncertain_prob(prob_defeituosa):
-            self.samples_skipped += 1
+            with self._stats_lock:
+                self.samples_skipped += 1
             return False
         if raw_crop is None or raw_crop.size == 0:
-            self.samples_skipped += 1
+            with self._stats_lock:
+                self.samples_skipped += 1
             return False
 
         try:
             crop_copy = np.ascontiguousarray(raw_crop.copy(), dtype=np.uint8)
-            fut = self._executor.submit(
-                self._persist_single_sample,
-                crop_copy,
-                module_id,
-                filename,
-                row,
-                col,
-                float(prob_defeituosa),
-                predicted_label,
-                model_sha256,
-                self.base_dir,
-                self.aws_ingestion_enabled,
-                self.bucket_name,
-                self._s3_client,
-            )
             with self._futures_lock:
                 self._pending_futures = [f for f in self._pending_futures if not f.done()]
+                if len(self._pending_futures) >= self.max_pending_tasks:
+                    with self._stats_lock:
+                        self.samples_dropped += 1
+                    logger.warning(
+                        "ActiveLearning backlog full (%d pending); dropping uncertain cell %s (%d,%d).",
+                        len(self._pending_futures),
+                        module_id,
+                        row,
+                        col,
+                    )
+                    return False
+
+                executor = self._ensure_executor()
+                fut = executor.submit(
+                    self._persist_single_sample,
+                    crop_copy,
+                    module_id,
+                    filename,
+                    row,
+                    col,
+                    float(prob_defeituosa),
+                    predicted_label,
+                    model_sha256,
+                    self.base_dir,
+                    self.manifest_path,
+                    self.aws_ingestion_enabled,
+                    self.bucket_name,
+                    self._s3_client,
+                )
                 self._pending_futures.append(fut)
             return True
         except Exception as exc:
-            self.io_errors += 1
+            with self._stats_lock:
+                self.io_errors += 1
             logger.warning("ActiveLearning enqueue error (non-blocking): %s", exc)
             return False
 
@@ -308,30 +357,56 @@ class ActiveLearningCollector:
         return enqueued
 
     def flush(self, timeout: float = 5.0) -> None:
-        """Aguarda a conclusão das tarefas em background (útil no shutdown e em testes)."""
+        """Aguarda a conclusão das tarefas em background respeitando deadline global único."""
         with self._futures_lock:
             pending = list(self._pending_futures)
+        deadline = time.monotonic() + max(0.0, float(timeout))
         for fut in pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
             try:
-                fut.result(timeout=timeout)
+                fut.result(timeout=remaining)
             except Exception:
                 pass
         with self._futures_lock:
             self._pending_futures = [f for f in self._pending_futures if not f.done()]
+
+    def shutdown(self, timeout: float = 3.0) -> None:
+        """Drena tarefas pendentes dentro do timeout e encerra o executor de I/O."""
+        self.flush(timeout=timeout)
+        with self._futures_lock:
+            if not self._executor_shutdown:
+                self._executor.shutdown(wait=False)
+                self._executor_shutdown = True
+
+    def _collect_manifest_files(self) -> List[Path]:
+        files: List[Path] = []
+        default_manifest = self.base_dir / "manifest.jsonl"
+        if default_manifest.is_file():
+            files.append(default_manifest)
+        if self.base_dir.is_dir():
+            for shard in sorted(self.base_dir.glob("manifest.*.jsonl")):
+                if shard.is_file() and shard not in files:
+                    files.append(shard)
+        return files
 
     def get_queue(
         self,
         review_status: Optional[str] = "pending",
         limit: int = 50,
         offset: int = 0,
+        flush_pending: bool = True,
     ) -> Dict[str, Any]:
         """
-        Retorna estatísticas consolidadas e lista paginada do manifesto JSONL.
+        Retorna estatísticas consolidadas e lista paginada dos manifestos JSONL (incluindo shards por NODE_ID).
         """
-        self.flush(timeout=2.0)
-        manifest_file = self.manifest_path
+        if flush_pending:
+            self.flush(timeout=0.5)
+
         all_records: List[Dict[str, Any]] = []
-        if manifest_file.is_file():
+        seen_ids: set = set()
+        for manifest_file in self._collect_manifest_files():
             try:
                 with self._manifest_lock:
                     lines = manifest_file.read_text(encoding="utf-8").splitlines()
@@ -340,28 +415,47 @@ class ActiveLearningCollector:
                     if not s:
                         continue
                     try:
-                        all_records.append(json.loads(s))
+                        rec = json.loads(s)
                     except Exception:
                         continue
+                    sid = str(rec.get("sample_id") or "")
+                    if sid:
+                        if sid in seen_ids:
+                            continue
+                        seen_ids.add(sid)
+                    all_records.append(rec)
             except Exception as exc:
-                logger.warning("Failed to read ActiveLearning manifest: %s", exc)
+                logger.warning("Failed to read ActiveLearning manifest (%s): %s", manifest_file, exc)
 
-        pending_count = sum(1 for r in all_records if r.get("review_status", "pending") == "pending")
-        reviewed_count = sum(1 for r in all_records if r.get("review_status") in ("reviewed", "approved", "curated"))
+        pending_count = sum(
+            1 for r in all_records
+            if str(r.get("review_status") or "pending").strip().lower() == "pending"
+        )
+        reviewed_count = sum(
+            1 for r in all_records
+            if str(r.get("review_status") or "").strip().lower() in ("reviewed", "approved", "curated")
+        )
 
-        if review_status and review_status.lower() != "all":
-            filtered = [r for r in all_records if str(r.get("review_status", "")).lower() == review_status.lower()]
+        status_filter = (review_status or "").strip().lower()
+        if status_filter and status_filter != "all":
+            filtered = [
+                r for r in all_records
+                if str(r.get("review_status") or "pending").strip().lower() == status_filter
+            ]
         else:
             filtered = all_records
 
-        # Mais recentes primeiro
-        ordered = list(reversed(filtered))
+        # Mais recentes primeiro (ordenação determinística mesmo agregando múltiplos shards)
+        ordered = sorted(
+            filtered,
+            key=lambda r: (str(r.get("timestamp", "")), str(r.get("sample_id", ""))),
+            reverse=True,
+        )
         paginated = ordered[offset:offset + limit]
 
         return {
             "enabled": self.enabled,
             "gray_zone": {"min_conf": self.min_conf, "max_conf": self.max_conf},
-            "active_learning_dir": str(self.base_dir),
             "total_samples": len(all_records),
             "pending_count": pending_count,
             "reviewed_count": reviewed_count,
@@ -372,14 +466,21 @@ class ActiveLearningCollector:
         }
 
     def get_stats(self) -> Dict[str, Any]:
+        with self._stats_lock:
+            collected = self.samples_collected
+            skipped = self.samples_skipped
+            dropped = self.samples_dropped
+            uploads = self.s3_uploads
+            errors = self.io_errors
         return {
             "enabled": self.enabled,
             "min_conf": self.min_conf,
             "max_conf": self.max_conf,
-            "samples_collected": self.samples_collected,
-            "samples_skipped": self.samples_skipped,
-            "s3_uploads": self.s3_uploads,
-            "io_errors": self.io_errors,
+            "samples_collected": collected,
+            "samples_skipped": skipped,
+            "samples_dropped": dropped,
+            "s3_uploads": uploads,
+            "io_errors": errors,
         }
 
 

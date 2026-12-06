@@ -150,22 +150,23 @@ def augment_el_cell_sample(
     else:
         raise ValueError(f"Unsupported cell image shape: {arr.shape}")
 
-    # 1. Padronização geométrica isotrópica alinhada à produção
-    sample = letterbox_square_pad(bgr, target_size=target_size)
-
-    # 2. Flips geométricos compatíveis com invariância de células EL
+    # 1. Flips geométricos compatíveis com invariância de células EL (antes do letterbox)
+    sample = bgr
     if float(generator.random()) < p_hflip:
         sample = cv2.flip(sample, 1)
     if float(generator.random()) < p_vflip:
         sample = cv2.flip(sample, 0)
 
-    # 3. Variações radiométricas (CLAHE, gama e ruído gaussiano NIR)
+    # 2. Variações radiométricas na célula real (evita ruído/halos de CLAHE nas barras de padding)
     if float(generator.random()) < p_clahe:
         sample = apply_radiometric_clahe(sample, clip_limit_range=clip_limit_range, rng=generator)
     if float(generator.random()) < p_gamma:
         sample = apply_gamma_exposure_jitter(sample, rng=generator)
     if float(generator.random()) < p_noise:
         sample = apply_sensor_gaussian_noise(sample, sigma_range=sigma_range, rng=generator)
+
+    # 3. Padronização geométrica isotrópica alinhada à produção por último
+    sample = letterbox_square_pad(sample, target_size=target_size)
 
     return np.ascontiguousarray(sample, dtype=np.uint8)
 
@@ -175,7 +176,12 @@ def _collect_labeled_images(
     active_learning_manifest: Optional[Path] = None,
 ) -> Tuple[Dict[str, List[Path]], Dict[str, int]]:
     grouped: Dict[str, List[Path]] = {"boa": [], "defeituosa": []}
-    al_stats = {"curated_ingested": 0, "pending_skipped": 0, "missing_crops": 0}
+    al_stats = {
+        "curated_ingested": 0,
+        "pending_skipped": 0,
+        "missing_crops": 0,
+        "rejected_unsafe_paths": 0,
+    }
 
     for src_root in source_dirs:
         root_path = Path(src_root)
@@ -193,9 +199,19 @@ def _collect_labeled_images(
 
     if active_learning_manifest is not None:
         manifest_path = Path(active_learning_manifest)
+        base_dir = manifest_path.parent
+        manifest_files: List[Path] = []
         if manifest_path.is_file():
-            base_dir = manifest_path.parent
-            for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
+            manifest_files.append(manifest_path)
+        if manifest_path.name == "manifest.jsonl" and base_dir.is_dir():
+            for shard in sorted(base_dir.glob("manifest.*.jsonl")):
+                if shard.is_file() and shard not in manifest_files:
+                    manifest_files.append(shard)
+
+        resolved_base = base_dir.resolve()
+        seen_ids: set = set()
+        for mf in manifest_files:
+            for raw_line in mf.read_text(encoding="utf-8").splitlines():
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -203,6 +219,11 @@ def _collect_labeled_images(
                     rec = json.loads(line)
                 except Exception:
                     continue
+                sid = str(rec.get("sample_id") or "")
+                if sid:
+                    if sid in seen_ids:
+                        continue
+                    seen_ids.add(sid)
                 status_val = str(rec.get("review_status", "pending")).strip().lower()
                 if status_val not in _CURATED_STATUSES:
                     al_stats["pending_skipped"] += 1
@@ -215,11 +236,17 @@ def _collect_labeled_images(
                 if not raw_crop_path:
                     continue
                 candidate = Path(raw_crop_path)
-                if not candidate.is_absolute():
-                    rel_candidate = (base_dir / candidate)
-                    candidate = rel_candidate if rel_candidate.is_file() else candidate
-                if candidate.is_file():
-                    grouped[cls_name].append(candidate)
+                if candidate.is_absolute() or bool(candidate.drive):
+                    al_stats["rejected_unsafe_paths"] += 1
+                    logger.warning("Rejected absolute crop_path in ActiveLearning manifest: %r", raw_crop_path)
+                    continue
+                resolved_candidate = (resolved_base / candidate).resolve()
+                if not resolved_candidate.is_relative_to(resolved_base):
+                    al_stats["rejected_unsafe_paths"] += 1
+                    logger.warning("Rejected path-traversal crop_path in ActiveLearning manifest: %r", raw_crop_path)
+                    continue
+                if resolved_candidate.is_file():
+                    grouped[cls_name].append(resolved_candidate)
                     al_stats["curated_ingested"] += 1
                 else:
                     al_stats["missing_crops"] += 1
@@ -399,36 +426,52 @@ def evaluate_weights_on_val_dir(
     val_dir: Path,
     report_path: Optional[Path] = None,
     active_threshold: Optional[float] = None,
+    imgsz: int = 224,
+    batch_size: int = 32,
 ) -> Dict[str, Any]:
     """
     Avalia pesos YOLOv8-cls sobre um diretório `val/{boa,defeituosa}` já padronizado
-    com letterbox 224x224 e gera relatório quantitativo JSON pós-treino.
+    com letterbox `imgsz x imgsz` em lotes (`batch_size`) e gera relatório quantitativo JSON.
     """
     from ultralytics import YOLO
 
     model = YOLO(weights_path)
     threshold = get_yolo_defect_threshold(active_threshold)
-    y_true: List[int] = []
-    images: List[np.ndarray] = []
+    target_size = max(32, int(imgsz))
+    chunk_size = max(1, int(batch_size))
 
+    labeled_paths: List[Tuple[Path, int]] = []
     for folder_name, gt in (("boa", 0), ("defeituosa", 1)):
         cls_dir = Path(val_dir) / folder_name
         if not cls_dir.is_dir():
             continue
         for img_path in sorted(cls_dir.glob("*")):
-            if img_path.suffix.lower() not in _IMAGE_EXTENSIONS:
-                continue
-            img = cv2.imread(str(img_path))
-            if img is None:
-                continue
-            images.append(letterbox_square_pad(img, target_size=224))
-            y_true.append(gt)
+            if img_path.suffix.lower() in _IMAGE_EXTENSIONS:
+                labeled_paths.append((img_path, gt))
 
-    if not images:
+    y_true: List[int] = []
+    probs: List[float] = []
+    batch_imgs: List[np.ndarray] = []
+
+    def _flush_batch() -> None:
+        if not batch_imgs:
+            return
+        results = model(batch_imgs, verbose=False)
+        probs.extend(_extract_defect_probability(r) for r in results)
+        batch_imgs.clear()
+
+    for img_path, gt in labeled_paths:
+        img = cv2.imread(str(img_path))
+        if img is None:
+            continue
+        batch_imgs.append(letterbox_square_pad(img, target_size=target_size))
+        y_true.append(gt)
+        if len(batch_imgs) >= chunk_size:
+            _flush_batch()
+    _flush_batch()
+
+    if not y_true:
         raise ValueError(f"No validation images found under '{val_dir}'.")
-
-    results = model(images, verbose=False)
-    probs = [_extract_defect_probability(r) for r in results]
 
     active_metrics = compute_classification_metrics(y_true, probs, threshold=threshold)
     sweep = suggest_optimal_threshold(y_true, probs)
@@ -436,6 +479,7 @@ def evaluate_weights_on_val_dir(
     report = {
         "weights_path": str(weights_path),
         "val_dir": str(val_dir),
+        "imgsz": target_size,
         "active_threshold_metrics": active_metrics,
         **sweep,
     }
@@ -497,6 +541,7 @@ def run_yolo_cls_finetuning(
         from ultralytics import YOLO
 
         model = YOLO(resolved_weights)
+        runs_project = (out_root / "runs").resolve()
         train_res = model.train(
             data=str(dataset_dir),
             epochs=epochs,
@@ -504,21 +549,45 @@ def run_yolo_cls_finetuning(
             batch=batch_size,
             lr0=lr0,
             seed=seed,
-            project=str(out_root / "runs"),
+            project=str(runs_project),
             name="luminapv_cls",
             exist_ok=True,
             verbose=False,
+            # Desabilita augmentations geométricas/cor padrão do Ultralytics para preservar letterbox 224x224
+            scale=0.0,
+            translate=0.0,
+            degrees=0.0,
+            shear=0.0,
+            perspective=0.0,
+            fliplr=0.0,
+            flipud=0.0,
+            hsv_h=0.0,
+            hsv_s=0.0,
+            hsv_v=0.0,
+            erasing=0.0,
+            auto_augment=None,
         )
-        candidate_best = Path(getattr(train_res, "save_dir", out_root / "runs" / "luminapv_cls")) / "weights" / "best.pt"
+        save_dir = Path(getattr(train_res, "save_dir", runs_project / "luminapv_cls"))
+        candidate_best = save_dir / "weights" / "best.pt"
+        candidate_last = save_dir / "weights" / "last.pt"
         if candidate_best.is_file():
             eval_weights = str(candidate_best)
-            report["trained_weights"] = eval_weights
+        elif candidate_last.is_file():
+            logger.warning("best.pt não encontrado em %s; usando last.pt para avaliação.", save_dir)
+            eval_weights = str(candidate_last)
+        else:
+            raise FileNotFoundError(
+                f"Treinamento finalizado sem gerar checkpoint em '{save_dir / 'weights'}'."
+            )
+        report["trained_weights"] = eval_weights
 
     report_path = out_root / "training_metrics_report.json"
     eval_summary = evaluate_weights_on_val_dir(
         weights_path=eval_weights,
         val_dir=dataset_dir / "val",
         report_path=None,
+        imgsz=imgsz,
+        batch_size=batch_size,
     )
     report["evaluation"] = eval_summary
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")

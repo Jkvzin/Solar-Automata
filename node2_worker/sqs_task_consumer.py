@@ -91,11 +91,11 @@ class WorkerTaskConsumer:
         self.active_learning_collector = active_learning_collector
 
         self._init_aws_clients()
-        if self._s3_client is not None and aws_ingestion_enabled:
-            self.active_learning_collector.set_s3_client(
-                self._s3_client,
-                bucket_name=self.bucket_name,
-            )
+        self.active_learning_collector.set_s3_client(
+            self._s3_client if self.aws_ingestion_enabled else None,
+            bucket_name=self.bucket_name,
+            aws_enabled=self.aws_ingestion_enabled,
+        )
 
     def _init_aws_clients(self) -> None:
         if self.aws_ingestion_enabled:

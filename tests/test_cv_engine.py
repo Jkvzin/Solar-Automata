@@ -1160,11 +1160,12 @@ class TestCVEngine(unittest.TestCase):
                 loaded = cv2.imread(str(saved_png), cv2.IMREAD_UNCHANGED)
                 self.assertEqual(loaded.shape[:2], (32, 64))
 
-            # I/O resilience: failing S3 client or unwritable disk path never breaks inference
+            # Check S3 failure resets s3_key=None in manifest, no internal path leaked, and real disk failure is non-blocking
             bad_s3 = MagicMock()
             bad_s3.put_object.side_effect = OSError("Simulated S3 timeout")
+            s3_fail_dir = Path(tmp) / "s3_fail_case"
             resilient_collector = ActiveLearningCollector(
-                base_dir=tmp,
+                base_dir=str(s3_fail_dir),
                 min_conf=0.50,
                 max_conf=0.75,
                 enabled=True,
@@ -1175,12 +1176,268 @@ class TestCVEngine(unittest.TestCase):
             self.assertTrue(resilient_collector.enqueue_if_uncertain(crop, "MOD-ERR", "err.png", 0, 0, 0.62, "boa", "sha"))
             resilient_collector.flush(timeout=5.0)
             self.assertGreaterEqual(resilient_collector.io_errors, 1)
+            q_s3_fail = resilient_collector.get_queue(review_status="all", limit=10, offset=0)
+            self.assertNotIn("active_learning_dir", q_s3_fail)
+            self.assertEqual(len(q_s3_fail["items"]), 1)
+            self.assertIsNone(q_s3_fail["items"][0]["s3_key"])
+
+            # Real disk write failure (base_dir points to an existing regular file so mkdir fails)
+            blocked_file = Path(tmp) / "blocked_file"
+            blocked_file.write_text("not-a-directory", encoding="utf-8")
+            disk_fail_collector = ActiveLearningCollector(
+                base_dir=str(blocked_file),
+                min_conf=0.50,
+                max_conf=0.75,
+                enabled=True,
+                aws_ingestion_enabled=False,
+            )
+            self.assertTrue(disk_fail_collector.enqueue_if_uncertain(crop, "MOD-DISK", "d.png", 0, 0, 0.60, "boa", "sha"))
+            disk_fail_collector.flush(timeout=5.0)
+            self.assertGreaterEqual(disk_fail_collector.io_errors, 1)
+
+            # Backpressure limit drops excess tasks cleanly without raising
+            bp_collector = ActiveLearningCollector(
+                base_dir=str(Path(tmp) / "bp_case"),
+                min_conf=0.50,
+                max_conf=0.75,
+                enabled=True,
+                aws_ingestion_enabled=False,
+                max_pending_tasks=1,
+            )
+            with bp_collector._futures_lock:
+                pending_f = unittest.mock.MagicMock()
+                pending_f.done.return_value = False
+                bp_collector._pending_futures = [pending_f]
+            self.assertFalse(bp_collector.enqueue_if_uncertain(crop, "MOD-BP", "bp.png", 0, 0, 0.60, "boa", "sha"))
+            self.assertEqual(bp_collector.get_stats()["samples_dropped"], 1)
+
+            # Multi-shard NODE_ID manifests aggregated transparently
+            shard_base = Path(tmp) / "sharded"
+            c_w1 = ActiveLearningCollector(base_dir=str(shard_base), enabled=True, aws_ingestion_enabled=False, node_id="worker-1")
+            c_w2 = ActiveLearningCollector(base_dir=str(shard_base), enabled=True, aws_ingestion_enabled=False, node_id="worker-2")
+            self.assertTrue(c_w1.enqueue_if_uncertain(crop, "MOD-W1", "w1.png", 0, 0, 0.58, "boa", "sha"))
+            self.assertTrue(c_w2.enqueue_if_uncertain(crop, "MOD-W2", "w2.png", 0, 1, 0.66, "boa", "sha"))
+            c_w1.flush(timeout=5.0)
+            c_w2.flush(timeout=5.0)
+            self.assertTrue((shard_base / "manifest.worker-1.jsonl").is_file())
+            self.assertTrue((shard_base / "manifest.worker-2.jsonl").is_file())
+            agg = c_w1.get_queue(review_status="pending", limit=10, offset=0)
+            self.assertEqual(agg["total_samples"], 2)
+            self.assertEqual({it["module_id"] for it in agg["items"]}, {"MOD-W1", "MOD-W2"})
 
             # Hook inside evaluate_module must also remain non-blocking even if collector fails
             with unittest.mock.patch("cv_engine.active_learning_collector.collect_module_uncertain_cells", side_effect=RuntimeError("Disk full")):
                 panel_bytes = (self.fixtures_dir / "scan_module_6x10_pass.png").read_bytes()
                 res = evaluate_module(panel_bytes, filename="scan_module_6x10_pass.png", use_yolo=True)
                 self.assertEqual(res.status, "PASS")
+
+    def test_evaluate_module_end_to_end_real_active_learning_collection(self):
+        """
+        End-to-end test (without mocking collect_module_uncertain_cells):
+        evaluate_module triggers ActiveLearningCollector for gray-zone cells [0.50, 0.75]
+        and ignores cells outside the band, writing PNG crops and manifest.jsonl.
+        """
+        from active_learning import ActiveLearningCollector
+
+        class _FakeProbs:
+            def __init__(self, p_def: float):
+                self.data = np.array([1.0 - p_def, p_def], dtype=np.float32)
+                self.top1 = 1 if p_def >= 0.5 else 0
+                self.top1conf = p_def if p_def >= 0.5 else (1.0 - p_def)
+
+        class _FakeResult:
+            def __init__(self, p_def: float):
+                self.names = {0: "boa", 1: "defeituosa"}
+                self.probs = _FakeProbs(p_def)
+
+        class _FakeGrayZoneModel:
+            def __call__(self, inputs, verbose=False):
+                # 60 cells: assign cell 0 -> 0.55 (gray), cell 1 -> 0.72 (gray), rest -> 0.10 (healthy)
+                res = []
+                for idx in range(len(inputs)):
+                    if idx == 0:
+                        res.append(_FakeResult(0.55))
+                    elif idx == 1:
+                        res.append(_FakeResult(0.72))
+                    else:
+                        res.append(_FakeResult(0.10))
+                return res
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real_collector = ActiveLearningCollector(
+                base_dir=tmp,
+                min_conf=0.50,
+                max_conf=0.75,
+                enabled=True,
+                aws_ingestion_enabled=False,
+                node_id="worker-e2e",
+            )
+            panel_bytes = (self.fixtures_dir / "scan_module_6x10_pass.png").read_bytes()
+            with unittest.mock.patch("cv_engine.active_learning_collector", real_collector):
+                res = evaluate_module(
+                    panel_bytes,
+                    filename="scan_module_6x10_pass.png",
+                    use_yolo=True,
+                    model=_FakeGrayZoneModel(),
+                )
+            self.assertEqual(res.rows, 6)
+            self.assertEqual(res.cols, 10)
+            real_collector.flush(timeout=5.0)
+            q = real_collector.get_queue(review_status="pending", limit=20, offset=0)
+            self.assertEqual(q["total_samples"], 2)
+            self.assertEqual(sorted(it["prob_defeituosa"] for it in q["items"]), [0.55, 0.72])
+            for it in q["items"]:
+                self.assertTrue((Path(tmp) / it["crop_path"]).is_file())
+
+    def test_training_path_traversal_augmentation_order_gamma_eval_and_finetune_mocks(self):
+        """
+        Verify:
+        - _collect_labeled_images rejects path-traversal and absolute crop_path entries;
+        - augment_el_cell_sample applies radiometric noise/CLAHE BEFORE letterbox_square_pad
+          (keeping constant padding bars clean on rectangular Half-Cut crops);
+        - apply_gamma_exposure_jitter, evaluate_weights_on_val_dir (custom imgsz + batching),
+          and run_yolo_cls_finetuning (--prepare-only & mocked train/eval) work cleanly.
+        """
+        from training.train_yolo_cls import (
+            _collect_labeled_images,
+            apply_gamma_exposure_jitter,
+            augment_el_cell_sample,
+            evaluate_weights_on_val_dir,
+            run_yolo_cls_finetuning,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside_img = root / "outside_secret.png"
+            cv2.imwrite(str(outside_img), create_synthetic_el_cell(64, 64, defect_type="dead"))
+
+            al_dir = root / "al"
+            (al_dir / "crops").mkdir(parents=True)
+            valid_img = al_dir / "crops" / "ok.png"
+            cv2.imwrite(str(valid_img), create_synthetic_el_cell(64, 64, defect_type="none"))
+
+            manifest_path = al_dir / "manifest.jsonl"
+            records = [
+                {
+                    "sample_id": "s-abs",
+                    "crop_path": str(outside_img.resolve()),
+                    "review_status": "reviewed",
+                    "reviewed_label": "defeituosa",
+                },
+                {
+                    "sample_id": "s-rel-escape",
+                    "crop_path": "../outside_secret.png",
+                    "review_status": "reviewed",
+                    "reviewed_label": "defeituosa",
+                },
+                {
+                    "sample_id": "s-ok",
+                    "crop_path": "crops/ok.png",
+                    "review_status": "approved",
+                    "reviewed_label": "boa",
+                },
+            ]
+            manifest_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            grouped, stats = _collect_labeled_images(source_dirs=[], active_learning_manifest=manifest_path)
+            self.assertEqual(stats["rejected_unsafe_paths"], 2)
+            self.assertEqual(stats["curated_ingested"], 1)
+            self.assertEqual(len(grouped["boa"]), 1)
+            self.assertEqual(len(grouped["defeituosa"]), 0)
+
+            # Radiometric noise must run BEFORE letterbox_square_pad so padding bars stay uniform
+            rect = np.full((40, 120, 3), 180, dtype=np.uint8)
+            aug = augment_el_cell_sample(
+                rect,
+                target_size=224,
+                p_clahe=0.0,
+                p_gamma=0.0,
+                p_noise=1.0,
+                p_hflip=0.0,
+                p_vflip=0.0,
+                seed=99,
+            )
+            self.assertEqual(aug.shape, (224, 224, 3))
+            # Top padding region (rows 0..60) must be uniform (std == 0) because padding is added last
+            self.assertEqual(float(np.std(aug[:60, :, :])), 0.0)
+
+            # Gamma exposure jitter preserves shape and dtype
+            gamma_out = apply_gamma_exposure_jitter(rect, rng=np.random.default_rng(5))
+            self.assertEqual(gamma_out.shape, rect.shape)
+            self.assertEqual(gamma_out.dtype, np.uint8)
+
+            # Prepare-only + mocked YOLO train/eval with custom imgsz & batch_size
+            src_dir = root / "ds"
+            (src_dir / "boa").mkdir(parents=True)
+            (src_dir / "defeituosa").mkdir(parents=True)
+            for i in range(3):
+                cv2.imwrite(str(src_dir / "boa" / f"b{i}.png"), create_synthetic_el_cell(64, 64, defect_type="none"))
+                cv2.imwrite(str(src_dir / "defeituosa" / f"d{i}.png"), create_synthetic_el_cell(64, 64, defect_type="dead"))
+
+            out_run = root / "run_out"
+            prep_rep = run_yolo_cls_finetuning(
+                source_dirs=[src_dir],
+                output_dir=out_run,
+                augment_multiplier=1,
+                imgsz=160,
+                prepare_only=True,
+            )
+            self.assertTrue((out_run / "training_metrics_report.json").is_file())
+            self.assertIsNone(prep_rep["evaluation"])
+
+            class _FakeProbs:
+                def __init__(self, p: float):
+                    self.data = np.array([1.0 - p, p], dtype=np.float32)
+                    self.top1 = 1 if p >= 0.5 else 0
+                    self.top1conf = p if p >= 0.5 else (1.0 - p)
+
+            class _FakeRes:
+                def __init__(self, p: float):
+                    self.names = {0: "boa", 1: "defeituosa"}
+                    self.probs = _FakeProbs(p)
+
+            batch_calls = []
+
+            class _FakeYOLO:
+                def __init__(self, _weights: str):
+                    pass
+
+                def __call__(self, imgs, verbose=False):
+                    batch_calls.append([arr.shape for arr in imgs])
+                    return [_FakeRes(0.80) for _ in imgs]
+
+                def train(self, **kwargs):
+                    save_dir = Path(kwargs["project"]) / kwargs["name"]
+                    (save_dir / "weights").mkdir(parents=True, exist_ok=True)
+                    (save_dir / "weights" / "best.pt").write_bytes(b"fake-weights")
+                    res_obj = type("_TrainRes", (), {"save_dir": str(save_dir)})()
+                    return res_obj
+
+            with unittest.mock.patch("ultralytics.YOLO", _FakeYOLO):
+                val_eval = evaluate_weights_on_val_dir(
+                    weights_path="best.pt",
+                    val_dir=out_run / "dataset" / "val",
+                    imgsz=160,
+                    batch_size=1,
+                )
+                self.assertEqual(val_eval["imgsz"], 160)
+                self.assertEqual(len(batch_calls), 2)
+                self.assertTrue(all(shapes == [(160, 160, 3)] for shapes in batch_calls))
+
+                ft_rep = run_yolo_cls_finetuning(
+                    source_dirs=[src_dir],
+                    output_dir=root / "ft_out",
+                    weights_path="best.pt",
+                    epochs=1,
+                    batch_size=2,
+                    imgsz=160,
+                    augment_multiplier=0,
+                    eval_only=False,
+                )
+                self.assertIsNotNone(ft_rep["trained_weights"])
+                self.assertTrue(ft_rep["trained_weights"].endswith("best.pt"))
+                self.assertIsNotNone(ft_rep["evaluation"])
+
 
 
 if __name__ == "__main__":
