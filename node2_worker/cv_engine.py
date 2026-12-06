@@ -1223,12 +1223,26 @@ def get_yolo_defect_threshold(override: Optional[float] = None) -> float:
     via variável de ambiente YOLO_DEFECT_THRESHOLD ou parâmetro explícito).
     """
     if override is not None:
-        return float(max(0.05, min(0.99, float(override))))
+        try:
+            val = float(override)
+            if not math.isfinite(val):
+                raise ValueError("Non-finite threshold override")
+            return float(max(0.05, min(0.99, val)))
+        except (TypeError, ValueError):
+            logger.warning(
+                "Valor inválido para override de YOLO_DEFECT_THRESHOLD=%r; utilizando padrão %.2f.",
+                override,
+                DEFAULT_YOLO_DEFECT_THRESHOLD,
+            )
+            return DEFAULT_YOLO_DEFECT_THRESHOLD
+
     raw_val = os.getenv("YOLO_DEFECT_THRESHOLD")
     if raw_val is None or not str(raw_val).strip():
         return DEFAULT_YOLO_DEFECT_THRESHOLD
     try:
         parsed = float(raw_val)
+        if not math.isfinite(parsed):
+            raise ValueError("Non-finite threshold env value")
         return float(max(0.05, min(0.99, parsed)))
     except (TypeError, ValueError):
         logger.warning(
@@ -1295,7 +1309,7 @@ def get_model_sha256(weights_path: Optional[str] = None) -> str:
         except Exception:
             pass
         sha.update(
-            f"|threshold={threshold:.4f}|letterbox=224|spatial=v1".encode("utf-8")
+            f"|threshold={threshold:.4f}|letterbox=224|spatial=v2".encode("utf-8")
         )
         digest = sha.hexdigest()
         if weights_path is None:
@@ -1358,17 +1372,25 @@ def letterbox_square_pad(
     """
     Redimensiona um recorte de célula mantendo a razão de aspecto original (escala
     isotrópica s = target_size / max(h, w)) e aplica padding simétrico até
-    target_size x target_size sem distorção geométrica (stretch), preservando
-    ângulos de microfissuras em meias-células Half-Cut (6x24 e 12x10).
+    target_size x target_size x 3 (uint8) sem distorção geométrica (stretch),
+    preservando ângulos de microfissuras em meias-células Half-Cut (6x24 e 12x10).
     """
     if cell_crop is None or cell_crop.size == 0:
         raise ValueError("Cannot apply letterbox_square_pad to an empty cell crop.")
     if target_size <= 0:
         raise ValueError("target_size must be a positive integer.")
+    if border_mode not in (cv2.BORDER_CONSTANT, cv2.BORDER_REFLECT_101, cv2.BORDER_REPLICATE):
+        raise ValueError(f"Unsupported border_mode: {border_mode}")
 
     img = cell_crop
     if img.dtype != np.uint8:
         img = np.clip(img, 0, 255).astype(np.uint8)
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    elif img.ndim == 3 and img.shape[2] == 4:
+        img = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    elif img.ndim != 3 or img.shape[2] != 3:
+        raise ValueError(f"Unsupported image shape for letterbox_square_pad: {img.shape}")
 
     h, w = img.shape[:2]
     scale = float(target_size) / float(max(h, w))
@@ -1475,20 +1497,21 @@ def _extract_defect_probability(res: Any) -> float:
     names = getattr(res, "names", {}) or {}
     def_idx = next(
         (
-            k for k, v in names.items()
+            int(k) for k, v in names.items()
             if str(v).strip().lower() in _DEFECTIVE_CLASS_LABELS
         ),
         None
     )
     if def_idx is not None and getattr(probs, "data", None) is not None:
-        raw_prob = probs.data[def_idx]
+        raw_prob = probs.data[int(def_idx)]
         prob_val = float(raw_prob.item() if hasattr(raw_prob, "item") else raw_prob)
         return float(max(0.0, min(1.0, prob_val)))
 
-    top1_idx = probs.top1
-    pred_label = str(names.get(top1_idx, "")).strip().lower()
-    conf = float(probs.top1conf)
-    return conf if pred_label in _DEFECTIVE_CLASS_LABELS else (1.0 - conf)
+    top1_idx = int(probs.top1)
+    pred_label = str(names.get(top1_idx, names.get(str(top1_idx), ""))).strip().lower()
+    conf = float(max(0.0, min(1.0, float(probs.top1conf))))
+    raw_fallback = conf if pred_label in _DEFECTIVE_CLASS_LABELS else (1.0 - conf)
+    return float(max(0.0, min(1.0, raw_fallback)))
 
 
 def _decision_from_defect_prob(
@@ -1653,14 +1676,22 @@ def classify_single_cell_tta_yolo(
 def _resolve_spatial_partitions(rows: int, cols: int) -> List[Tuple[int, int, int, int]]:
     """
     Retorna sub-grades independentes (r0, r1, c0, c1) respeitando a divisão física
-    do barramento central em painéis Half-Cut (6x24 paisagem ou 12x10/12x12 retrato).
+    do barramento central em painéis Half-Cut (>= 108 células: 6x18/6x24 paisagem ou
+    12x10/18x6 retrato), mantendo painéis Full-Cell (< 108 células) como grade única.
     """
-    if cols >= 20 and cols % 2 == 0:
-        mid_c = cols // 2
-        return [(0, rows, 0, mid_c), (0, rows, mid_c, cols)]
-    if rows >= 12 and rows % 2 == 0 and cols <= 12:
-        mid_r = rows // 2
-        return [(0, mid_r, 0, cols), (mid_r, rows, 0, cols)]
+    if (rows * cols) >= 108:
+        if cols >= 18 and cols % 2 == 0 and cols > rows:
+            mid_c = cols // 2
+            return [(0, rows, 0, mid_c), (0, rows, mid_c, cols)]
+        if rows >= 18 and rows % 2 == 0 and rows > cols:
+            mid_r = rows // 2
+            return [(0, mid_r, 0, cols), (mid_r, rows, 0, cols)]
+        if rows >= 12 and rows % 2 == 0 and rows >= cols:
+            mid_r = rows // 2
+            return [(0, mid_r, 0, cols), (mid_r, rows, 0, cols)]
+        if cols >= 12 and cols % 2 == 0 and cols > rows:
+            mid_c = cols // 2
+            return [(0, rows, 0, mid_c), (0, rows, mid_c, cols)]
     return [(0, rows, 0, cols)]
 
 
@@ -1670,12 +1701,14 @@ def apply_spatial_grid_consistency(
     cols: int,
     raw_defect_probs: Optional[Dict[Tuple[int, int], float]] = None,
     radiometric_support: Optional[Dict[Tuple[int, int], bool]] = None,
-    defect_threshold: Optional[float] = None
+    defect_threshold: Optional[float] = None,
+    radiometric_veto: Optional[Dict[Tuple[int, int], bool]] = None,
 ) -> List[CellInspection]:
     """
     Valida consistência morfológica e topológica de vizinhança (4/8-vizinhos) sobre
-    a grade reconstruída R x C, respeitando a barreira física do barramento central
-    em painéis Half-Cut (cols // 2 em 6x24 ou rows // 2 em 12x10):
+    a grade reconstruída R x C em 2 passos (1: supressão de FPs isolados; 2: recálculo
+    morfológico + reforço de vizinhos contíguos), respeitando a barreira física do
+    barramento central em painéis Half-Cut:
     - Filtra falsos positivos isolados limítrofes sem suporte radiométrico ou espacial;
     - Reforça células adjacentes com score limítrofe alinhadas a fissuras/strings contíguas;
     - Preserva integralmente células DEAD, hot-spots, grid-faults e detecções de alta confiança.
@@ -1684,9 +1717,10 @@ def apply_spatial_grid_consistency(
         return cells
 
     threshold = get_yolo_defect_threshold(defect_threshold)
-    strong_conf_floor = max(threshold + 0.10, 0.78)
+    strong_conf_floor = min(0.95, max(threshold + 0.10, 0.78))
     borderline_reinforce_floor = max(0.52, threshold - 0.14)
     rad_support = radiometric_support or {}
+    rad_veto = radiometric_veto or {}
     probs_map = raw_defect_probs or {}
 
     grid: List[List[Optional[CellInspection]]] = [[None for _ in range(cols)] for _ in range(rows)]
@@ -1732,6 +1766,34 @@ def apply_spatial_grid_consistency(
                     if has_physical_type or has_rad or p_val >= strong_conf_floor:
                         anchor_mat[lr, lc] = 1
 
+        # Passo 1: suprimir falsos positivos isolados antes de computar conectividade de reforço
+        neighbors_8_init = cv2.filter2D(
+            binary_mat.astype(np.float32),
+            cv2.CV_32F,
+            kernel_8,
+            borderType=cv2.BORDER_CONSTANT,
+        )
+        for lr in range(sub_h):
+            gr = r0 + lr
+            for lc in range(sub_w):
+                gc = c0 + lc
+                cell = grid[gr][gc]
+                if cell is None or binary_mat[lr, lc] != 1:
+                    continue
+                n8_init = int(round(float(neighbors_8_init[lr, lc])))
+                if n8_init == 0 and anchor_mat[lr, lc] == 0:
+                    p_val = float(prob_mat[lr, lc])
+                    binary_mat[lr, lc] = 0
+                    new_conf = round(max(0.50, 1.0 - p_val), 4)
+                    updated_map[(gr, gc)] = cell.model_copy(
+                        update={
+                            "is_defective": False,
+                            "defect_type": DefectType.NONE,
+                            "confidence": new_conf,
+                        }
+                    )
+
+        # Passo 2: recalcular vizinhança e fechamentos morfológicos sobre binary_mat já limpo
         neighbors_8 = cv2.filter2D(
             binary_mat.astype(np.float32),
             cv2.CV_32F,
@@ -1764,46 +1826,29 @@ def apply_spatial_grid_consistency(
             for lc in range(sub_w):
                 gc = c0 + lc
                 cell = grid[gr][gc]
-                if cell is None:
+                if cell is None or cell.is_defective:
                     continue
 
                 p_val = float(prob_mat[lr, lc])
                 n8 = int(round(float(neighbors_8[lr, lc])))
                 n4_anc = int(round(float(neighbors_4_anchor[lr, lc])))
-                is_anchor = bool(anchor_mat[lr, lc] == 1)
+                is_vetoed = bool(rad_veto.get((gr, gc), False))
+                has_pos_rad = bool(rad_support.get((gr, gc), False))
 
-                if binary_mat[lr, lc] == 1:
-                    # Suprimir apenas falso positivo isolado limítrofe sem suporte radiométrico/espacial
-                    if n8 == 0 and not is_anchor:
-                        new_conf = round(max(0.50, 1.0 - p_val), 4)
+                if not is_vetoed and p_val >= borderline_reinforce_floor:
+                    bridged = (closed_h[lr, lc] == 1) or (closed_v[lr, lc] == 1)
+                    adjacent_to_anchor = n4_anc >= 1 and (
+                        p_val >= (threshold - 0.08) or has_pos_rad
+                    )
+                    if bridged or n8 >= 2 or adjacent_to_anchor:
+                        new_conf = round(max(p_val, 0.65), 4)
                         updated_map[(gr, gc)] = cell.model_copy(
                             update={
-                                "is_defective": False,
-                                "defect_type": DefectType.NONE,
+                                "is_defective": True,
+                                "defect_type": DefectType.DEFEITUOSA,
                                 "confidence": new_conf,
                             }
                         )
-                else:
-                    # Reforçar célula limítrofe contígua alinhada a trinca/string dentro da mesma metade
-                    # (não sobrescrever células explicitamente validadas como limpas pela radiometria)
-                    rad_vetoed = (
-                        radiometric_support is not None
-                        and radiometric_support.get((gr, gc)) is False
-                    )
-                    if not rad_vetoed and p_val >= borderline_reinforce_floor:
-                        bridged = (closed_h[lr, lc] == 1) or (closed_v[lr, lc] == 1)
-                        adjacent_to_anchor = n4_anc >= 1 and (
-                            p_val >= (threshold - 0.08) or bool(rad_support.get((gr, gc), False))
-                        )
-                        if bridged or n8 >= 2 or adjacent_to_anchor:
-                            new_conf = round(max(p_val, 0.65), 4)
-                            updated_map[(gr, gc)] = cell.model_copy(
-                                update={
-                                    "is_defective": True,
-                                    "defect_type": DefectType.DEFEITUOSA,
-                                    "confidence": new_conf,
-                                }
-                            )
 
     return [updated_map[(cell.row, cell.col)] for cell in cells]
 
@@ -1974,6 +2019,7 @@ def evaluate_module(
     cells: List[CellInspection] = []
     raw_defect_probs: Dict[Tuple[int, int], float] = {}
     radiometric_support: Dict[Tuple[int, int], bool] = {}
+    radiometric_veto: Dict[Tuple[int, int], bool] = {}
     yolo_model: Optional[YOLO] = model
 
     if use_yolo and yolo_model is None:
@@ -2027,23 +2073,27 @@ def evaluate_module(
                 else:
                     drop_p2 = 0.0
 
-                has_rad_support = bool(h_def or drop_p2 >= 0.29 or rel_b < 0.84 or rel_b > 1.15)
+                has_rad_support = bool(h_def or drop_p2 >= 0.29 or rel_b < 0.85 or rel_b > 1.15)
+                is_rad_clean_veto = bool(
+                    not h_def and c_std < std_clean_limit and drop_p2 < 0.29 and (0.85 <= rel_b <= 1.15)
+                )
                 radiometric_support[(r_idx, c_idx)] = has_rad_support
+                radiometric_veto[(r_idx, c_idx)] = is_rad_clean_veto
 
                 if y_def:
                     # Cross-validate with radiometric & gradient consistency to suppress false alarms
                     # caused by perspective warp interpolation, half-cut aspect ratios, or borderline scores
-                    if not h_def and c_std < std_clean_limit and drop_p2 < 0.29 and (0.85 <= rel_b <= 1.15):
-                        batch_preds.append((False, DefectType.NONE, h_conf))
-                    elif not h_def and y_conf < 0.72 and (0.90 <= rel_b <= 1.10):
+                    if is_rad_clean_veto:
                         batch_preds.append((False, DefectType.NONE, h_conf))
                     else:
+                        # Delega filtragem de falsos positivos isolados limítrofes em [active_threshold, strong_conf_floor)
+                        # para apply_spatial_grid_consistency, preservando active_threshold em defeitos contíguos.
                         batch_preds.append((True, y_type, y_conf))
                 else:
                     # Recover subtle & severe physical defects (dead cells, grid-faults, delamination, micro-cracks)
                     if h_def and (
                         h_type in (DefectType.DEAD, DefectType.GRID_FAULT, DefectType.DELAMINATION)
-                        or rel_b < 0.84
+                        or rel_b < 0.85
                         or (median_cell_std < 13.5 and h_conf >= 0.65)
                         or (c_std < 17.5 and h_conf >= 0.65)
                     ):
@@ -2097,6 +2147,7 @@ def evaluate_module(
         raw_defect_probs=raw_defect_probs,
         radiometric_support=radiometric_support,
         defect_threshold=active_threshold,
+        radiometric_veto=radiometric_veto,
     )
     defective_count = sum(1 for cell in cells if cell.is_defective)
 
