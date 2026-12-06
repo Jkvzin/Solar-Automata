@@ -16,9 +16,10 @@ import json
 import logging
 import os
 import socket
+import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 import redis.asyncio as aioredis
 
@@ -29,14 +30,32 @@ try:
         WorkerTaskConsumer,
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
-        _SHARED_LOCAL_BATCH_STORE
+        _SHARED_LOCAL_BATCH_STORE,
+    )
+    from node2_worker.observability import (
+        configure_structured_logging,
+        correlation_context,
+        emit_event,
+        metrics_collector,
+        new_correlation_id,
+        ring_buffer_handler,
+        sanitize_correlation_id,
     )
 except ImportError:
     from sqs_task_consumer import (
         WorkerTaskConsumer,
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
-        _SHARED_LOCAL_BATCH_STORE
+        _SHARED_LOCAL_BATCH_STORE,
+    )
+    from observability import (
+        configure_structured_logging,
+        correlation_context,
+        emit_event,
+        metrics_collector,
+        new_correlation_id,
+        ring_buffer_handler,
+        sanitize_correlation_id,
     )
 
 logging.basicConfig(
@@ -520,9 +539,13 @@ class LeaderElectionManager:
                         self.role = "LEADER"
                         self.leader_id = self.node_id
                         self.elected_at = now_iso
-                        logger.info(
-                            f"[{self.node_id}] ELEITO LÍDER do cluster LuminaPV! "
-                            f"(Termo={self.term}, Lease={self.lease_ttl}s)"
+                        emit_event(
+                            logger,
+                            "INFO",
+                            "LEADER_ELECTED",
+                            f"[{self.node_id}] ELEITO LÍDER do cluster LuminaPV! (Termo={self.term}, Lease={self.lease_ttl}s)",
+                            service="node2_worker",
+                            node_id=self.node_id,
                         )
                     else:
                         self.role = "FOLLOWER"
@@ -584,7 +607,14 @@ class LeaderElectionManager:
         _LOCAL_LEADER_STATE["lease_expires_at"] = 0.0
         self.role = "FOLLOWER"
         self.leader_id = None
-        logger.info(f"[{self.node_id}] Renunciou voluntariamente à liderança.")
+        emit_event(
+            logger,
+            "WARN" if was_leader else "INFO",
+            "LEADER_STEP_DOWN",
+            f"[{self.node_id}] Renunciou voluntariamente à liderança.",
+            service="node2_worker",
+            node_id=self.node_id,
+        )
         return {
             "status": "election_triggered",
             "substatus": "stepped_down",
@@ -631,6 +661,8 @@ task_consumer = WorkerTaskConsumer(
     aws_ingestion_enabled=AWS_INGESTION_ENABLED,
     replicator=replicator
 )
+configure_structured_logging("node2_worker", NODE_ID)
+ring_buffer_handler.set_redis_provider(lambda: registry.redis_client)
 
 
 @asynccontextmanager
@@ -658,6 +690,42 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def worker_correlation_middleware(request: Request, call_next):
+    cid = (
+        getattr(request.state, "correlation_id", None)
+        or sanitize_correlation_id(request.headers.get("X-Correlation-ID"))
+        or new_correlation_id()
+    )
+    request.state.correlation_id = cid
+    t0 = time.perf_counter()
+    status_code = 500
+    response = None
+    with correlation_context(correlation_id=cid, service="node2_worker"):
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            metrics_collector.record_http_request(500, latency_ms)
+            emit_event(
+                logger,
+                "ERROR",
+                "HTTP_500",
+                f"[{registry.node_id}] Unhandled error in {request.method} {request.url.path}: {type(exc).__name__}",
+                latency_ms=latency_ms,
+                correlation_id=cid,
+                service="node2_worker",
+                node_id=registry.node_id,
+            )
+            raise
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    metrics_collector.record_http_request(status_code, latency_ms)
+    if response is not None:
+        response.headers.setdefault("X-Correlation-ID", cid)
+    return response
 
 
 @app.get("/", tags=["Telemetry"])
@@ -809,10 +877,20 @@ async def process_module(
                 use_yolo=use_yolo
             )
             if cached is not None:
-                logger.info(
-                    f"[{registry.node_id}] Distributed cache HIT for '{filename}' "
-                    f"(sha256={cached.content_sha256[:12]}..., originally processed by {cached.processed_by_node})"
+                metrics_collector.record_cache_hit()
+                emit_event(
+                    logger,
+                    "INFO",
+                    "MODULE_CACHE_HIT",
+                    (
+                        f"[{registry.node_id}] Distributed cache HIT for '{filename}' "
+                        f"(sha256={cached.content_sha256[:12]}..., originally processed by {cached.processed_by_node})"
+                    ),
+                    module_id=cached.module_id,
+                    service="node2_worker",
+                    node_id=registry.node_id,
                 )
+                await metrics_collector.publish_worker_metrics(registry.redis_client, registry.node_id)
                 return cached
 
         # Run computer vision evaluation pipeline tagged with current worker node_id
@@ -823,6 +901,7 @@ async def process_module(
             node_id=registry.node_id
         )
         result = await replicator.replicate_result(result, use_yolo=use_yolo)
+        await metrics_collector.publish_worker_metrics(registry.redis_client, registry.node_id)
         logger.info(
             f"[{registry.node_id}] Successfully processed & replicated '{filename}': Grid={result.rows}x{result.cols}, "
             f"TotalCells={result.total_cells}, Defective={result.defective_cells_count}, "

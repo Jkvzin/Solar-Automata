@@ -527,6 +527,33 @@ function initEvents() {
     });
   }
 
+  $$("[data-obs-level]").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      if (!state.obs) return;
+      state.obs.levelFilter = btn.getAttribute("data-obs-level") || "ALL";
+      $$("[data-obs-level]").forEach(function(b) {
+        b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+      });
+      if (typeof fetchObservabilityData === "function") fetchObservabilityData();
+    });
+  });
+
+  var obsSearchInput = $("#obsSearchInput");
+  if (obsSearchInput) {
+    obsSearchInput.addEventListener("input", debounce(function() {
+      if (!state.obs) return;
+      state.obs.query = obsSearchInput.value || "";
+      if (typeof fetchObservabilityData === "function") fetchObservabilityData();
+    }, 220));
+  }
+
+  var obsRefreshBtn = $("#obsRefreshBtn");
+  if (obsRefreshBtn) {
+    obsRefreshBtn.addEventListener("click", function() {
+      if (typeof fetchObservabilityData === "function") fetchObservabilityData();
+    });
+  }
+
   var historyGrid = $("#historyGrid");
   if (historyGrid) {
     historyGrid.addEventListener("click", function(e) {
@@ -606,7 +633,7 @@ function boot() {
     try { if (history.replaceState) history.replaceState(null, "", "#history"); } catch (e) {}
     rawHash = "history";
   }
-  setDockTab(["payload", "dist", "topology", "history", "log"].indexOf(rawHash) >= 0 ? rawHash : "payload");
+  setDockTab(["payload", "dist", "topology", "obs", "history", "log"].indexOf(rawHash) >= 0 ? rawHash : "payload");
 
   try {
     var savedFilter = localStorage.getItem("luminapv.filter");

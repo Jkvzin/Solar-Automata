@@ -20,12 +20,13 @@ import logging
 import os
 from pathlib import Path
 import socket
+import time
 from typing import Any, Dict, List, Optional, Annotated
 import uuid
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
@@ -42,6 +43,21 @@ try:
     )
     from node1_gateway.history import history_router, history_service, sanitize_filename
     from node1_gateway.sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
+    from node1_gateway.observability import (
+        LOGS_REDIS_KEY,
+        LOGS_RING_BUFFER_SIZE,
+        METRICS_WORKERS_HASH_KEY,
+        configure_structured_logging,
+        correlation_context,
+        emit_event,
+        filter_log_entries,
+        format_prometheus_metrics,
+        get_correlation_id,
+        metrics_collector,
+        new_correlation_id,
+        ring_buffer_handler,
+        sanitize_correlation_id,
+    )
 except ImportError:
     from auth import (
         SSE_S3_ENCRYPTION_PARAMS,
@@ -53,6 +69,21 @@ except ImportError:
     )
     from history import history_router, history_service, sanitize_filename
     from sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
+    from observability import (
+        LOGS_REDIS_KEY,
+        LOGS_RING_BUFFER_SIZE,
+        METRICS_WORKERS_HASH_KEY,
+        configure_structured_logging,
+        correlation_context,
+        emit_event,
+        filter_log_entries,
+        format_prometheus_metrics,
+        get_correlation_id,
+        metrics_collector,
+        new_correlation_id,
+        ring_buffer_handler,
+        sanitize_correlation_id,
+    )
 
 try:
     from node2_worker.sqs_task_consumer import (
@@ -77,6 +108,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] [node1-gateway] %(message)s"
 )
 logger = logging.getLogger("node1_gateway")
+configure_structured_logging("node1_gateway", "gateway-1")
 
 # -----------------------------------------------------------------------------
 # Configuration: Service Discovery, Routing, AWS and Distributed Locks
@@ -378,10 +410,12 @@ class ServiceCatalogResolver:
 lock_manager = DistributedLockManager(REDIS_URL)
 resolver = ServiceCatalogResolver(REDIS_URL, WORKER_SERVICE_URL, WORKER_SERVICE_NAME)
 history_service._redis_client_provider = resolver.get_client
+ring_buffer_handler.set_redis_provider(lambda: resolver.redis_client)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    ring_buffer_handler.bind_event_loop(asyncio.get_running_loop())
     await resolver.get_client()
     await lock_manager.get_client()
     await sqs_consumer.start()
@@ -413,6 +447,53 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _build_internal_headers() -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    cid = get_correlation_id()
+    if cid:
+        headers["X-Correlation-ID"] = cid
+    internal_tok = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
+    if internal_tok:
+        headers["X-Internal-Service-Token"] = internal_tok
+    return headers
+
+
+@app.middleware("http")
+async def correlation_id_and_metrics_middleware(request: Request, call_next):
+    incoming_cid = (
+        getattr(request.state, "correlation_id", None)
+        or sanitize_correlation_id(request.headers.get("X-Correlation-ID"))
+        or new_correlation_id()
+    )
+    request.state.correlation_id = incoming_cid
+    t0 = time.perf_counter()
+    status_code = 500
+    response = None
+    with correlation_context(correlation_id=incoming_cid, service="node1_gateway"):
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            metrics_collector.record_http_request(500, latency_ms)
+            emit_event(
+                logger,
+                "ERROR",
+                "HTTP_500",
+                f"Unhandled exception on {request.method} {request.url.path}: {type(exc).__name__}",
+                latency_ms=latency_ms,
+                correlation_id=incoming_cid,
+                service="node1_gateway",
+                node_id="gateway-1",
+            )
+            raise
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    metrics_collector.record_http_request(status_code, latency_ms)
+    if response is not None:
+        response.headers.setdefault("X-Correlation-ID", incoming_cid)
+    return response
 
 app.include_router(auth_router)
 app.include_router(history_router)
@@ -558,7 +639,7 @@ async def health_check():
     worker_status = "unknown"
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(f"{WORKER_SERVICE_URL}/health")
+            resp = await client.get(f"{WORKER_SERVICE_URL}/health", headers=_build_internal_headers())
             worker_status = "connected" if resp.status_code == 200 else f"status_{resp.status_code}"
     except Exception as e:
         worker_status = f"unreachable ({type(e).__name__})"
@@ -609,7 +690,14 @@ async def dispatch_module_to_worker(
                 f"Dispatching '{filename}' to worker at {url} "
                 f"(attempt {attempt_idx + 1}/{len(candidates)})"
             )
-            response = await client.post(url, files=files)
+            internal_headers = _build_internal_headers()
+            if internal_headers:
+                try:
+                    response = await client.post(url, files=files, headers=internal_headers)
+                except TypeError:
+                    response = await client.post(url, files=files)
+            else:
+                response = await client.post(url, files=files)
 
             if response.status_code == 422:
                 err_body = response.json() if response.headers.get("content-type", "").startswith("application/json") else response.text
@@ -678,8 +766,20 @@ async def analyze_bulk(
     total_modules = len(files)
     user_id = current_user.user_id if current_user else "anonymous"
     is_authenticated = bool(current_user and user_id != "anonymous")
+    cid = get_correlation_id() or new_correlation_id()
 
-    logger.info(f"Ingesting asynchronous batch '{batch_id}' with {total_modules} module scans...")
+    metrics_collector.record_batch_queued()
+    emit_event(
+        logger,
+        "INFO",
+        "BATCH_INGESTED",
+        f"Ingesting asynchronous batch '{batch_id}' with {total_modules} module scans...",
+        batch_id=batch_id,
+        user_id=user_id,
+        correlation_id=cid,
+        service="node1_gateway",
+        node_id="gateway-1",
+    )
 
     client = await resolver.get_client()
 
@@ -687,6 +787,7 @@ async def analyze_bulk(
     initial_tracker = {
         "batch_id": batch_id,
         "user_id": user_id,
+        "correlation_id": cid,
         "total_modules": total_modules,
         "completed_modules": 0,
         "failed_modules": 0,
@@ -767,7 +868,8 @@ async def analyze_bulk(
             "s3_image_key": s3_image_key,
             "user_image_key": user_image_key,
             "content_sha256": content_sha256,
-            "user_id": user_id
+            "user_id": user_id,
+            "correlation_id": cid,
         }
 
         # Publish to AWS SQS if client is active
@@ -954,7 +1056,10 @@ async def get_cluster_status():
         if nodes and nodes[0].get("endpoint"):
             try:
                 async with httpx.AsyncClient(timeout=2.0) as http_c:
-                    worker_stat_resp = await http_c.get(f"{nodes[0]['endpoint']}/api/v1/replicas/stats")
+                    worker_stat_resp = await http_c.get(
+                        f"{nodes[0]['endpoint']}/api/v1/replicas/stats",
+                        headers=_build_internal_headers(),
+                    )
                     if worker_stat_resp.status_code == 200:
                         replication_stats = worker_stat_resp.json()
             except Exception:
@@ -1010,7 +1115,10 @@ async def trigger_cluster_election(
         if n.get("endpoint"):
             try:
                 async with httpx.AsyncClient(timeout=2.0) as http_c:
-                    await http_c.post(f"{n['endpoint']}/api/v1/cluster/election?action={action}")
+                    await http_c.post(
+                        f"{n['endpoint']}/api/v1/cluster/election?action={action}",
+                        headers=_build_internal_headers(),
+                    )
             except Exception:
                 pass
 
@@ -1020,6 +1128,145 @@ async def trigger_cluster_election(
         "previous_leader": previous_leader,
         "message": "Leader lease relinquished, failover election triggered across active workers."
     }
+
+
+@app.get("/api/v1/health/detailed", tags=["Observability"])
+async def get_detailed_health():
+    """Detailed healthcheck of Gateway, Redis (PING latency), active Workers, S3 and SQS."""
+    redis_info: Dict[str, Any] = {"connected": False, "status": "FALLBACK_MEMORY", "latency_ms": None}
+    client = await resolver.get_client()
+    if client is not None:
+        t0 = time.perf_counter()
+        try:
+            pong = await client.ping()
+            lat = round((time.perf_counter() - t0) * 1000.0, 2)
+            redis_info = {
+                "connected": bool(pong),
+                "status": "UP" if pong else "DEGRADED",
+                "latency_ms": lat,
+            }
+        except Exception as exc:
+            redis_info = {"connected": False, "status": "DOWN", "latency_ms": None, "error": type(exc).__name__}
+
+    nodes = await resolver.resolve_instances()
+    overall = "healthy" if nodes else "degraded"
+    return {
+        "status": overall,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "correlation_id": get_correlation_id(),
+        "gateway": {"status": "UP", "service": "node1_gateway"},
+        "redis": redis_info,
+        "workers": {"count": len(nodes), "nodes": nodes},
+        "storage_s3": {
+            "enabled": bool(s3_client is not None),
+            "region": AWS_REGION,
+        },
+        "sqs_queue": {
+            "enabled": AWS_INGESTION_ENABLED,
+            "audit_consumer": sqs_consumer.get_stats(),
+        },
+    }
+
+
+@app.get("/api/v1/metrics", tags=["Observability"])
+async def get_system_metrics(format: Optional[str] = Query(default="json")):
+    """Consolidated runtime metrics (batches, inference stage latencies, queues, remote workers, cache hit rate)."""
+    pending = len(_SHARED_LOCAL_TASK_QUEUE)
+    inflight = 0
+    dlq = 0
+    remote_workers: List[Dict[str, Any]] = []
+    client = await resolver.get_client()
+    if client is not None:
+        try:
+            pending = int(await client.llen("luminapv:queue:tasks") or 0)
+            dlq = int(await client.llen("luminapv:queue:dlq") or 0)
+            if hasattr(client, "keys"):
+                inf_keys = await client.keys("luminapv:task:inflight:*")
+                inflight = len(inf_keys or [])
+            if inflight == 0 and hasattr(client, "smembers"):
+                worker_ids = await client.smembers("luminapv:queue:processing:workers")
+                for wid in worker_ids or []:
+                    wid_str = wid.decode("utf-8") if isinstance(wid, (bytes, bytearray)) else str(wid)
+                    inflight += int(await client.llen(f"luminapv:queue:processing:{wid_str}") or 0)
+            if hasattr(client, "hgetall"):
+                raw_workers = await client.hgetall(METRICS_WORKERS_HASH_KEY) or {}
+                for raw_val in raw_workers.values():
+                    try:
+                        s_val = raw_val.decode("utf-8") if isinstance(raw_val, (bytes, bytearray)) else raw_val
+                        parsed = json.loads(s_val)
+                        if isinstance(parsed, dict):
+                            remote_workers.append(parsed)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    snap = metrics_collector.snapshot(
+        queue_pending=pending,
+        queue_inflight=inflight,
+        queue_dlq=dlq,
+        remote_workers=remote_workers,
+    )
+    if (format or "").strip().lower() == "prometheus":
+        return PlainTextResponse(content=format_prometheus_metrics(snap), media_type="text/plain; version=0.0.4")
+    return snap
+
+
+@app.get("/api/v1/logs/recent", tags=["Observability"])
+async def get_recent_logs(
+    limit: int = Query(default=100, ge=1, le=200),
+    level: Optional[str] = Query(default=None),
+    correlation_id: Optional[str] = Query(default=None),
+    batch_id: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None),
+    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+):
+    """Returns recent structured JSON logs from Redis ring buffer + local ring buffer."""
+    if current_user is not None and (current_user.role or "").strip().lower() == "viewer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permissão insuficiente: perfil somente leitura não tem acesso aos logs operacionais.",
+        )
+    include_pii = bool(current_user is not None and has_scope(current_user, "telemetry:read"))
+
+    combined: List[Dict[str, Any]] = []
+    client = await resolver.get_client()
+    if client is not None:
+        try:
+            raw_list = await client.lrange(LOGS_REDIS_KEY, 0, LOGS_RING_BUFFER_SIZE - 1) if hasattr(client, "lrange") else []
+            for raw in raw_list or []:
+                try:
+                    entry = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+                    if isinstance(entry, dict):
+                        combined.append(entry)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    local_entries = ring_buffer_handler.get_recent(limit=LOGS_RING_BUFFER_SIZE)
+    seen = set()
+    merged: List[Dict[str, Any]] = []
+    for item in local_entries + combined:
+        key = (item.get("timestamp"), item.get("correlation_id"), item.get("event"), item.get("message"))
+        if key not in seen:
+            seen.add(key)
+            if not include_pii and item.get("user_id") not in (None, "", "anonymous"):
+                sanitized = dict(item)
+                sanitized["user_id"] = "***"
+                merged.append(sanitized)
+            else:
+                merged.append(item)
+    merged.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
+    filtered = filter_log_entries(
+        merged,
+        limit=limit,
+        level=level,
+        correlation_id=correlation_id,
+        batch_id=batch_id,
+        q=q,
+    )
+    return {"total": len(filtered), "items": filtered}
 
 
 if __name__ == "__main__":

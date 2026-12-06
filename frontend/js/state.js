@@ -44,6 +44,14 @@ var state = {
     error: null,
     selectedItem: null
   },
+  obs: {
+    health: null,
+    metrics: null,
+    logs: [],
+    levelFilter: "ALL",
+    query: "",
+    loading: false
+  },
   data: null
 };
 

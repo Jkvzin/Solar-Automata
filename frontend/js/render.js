@@ -570,11 +570,12 @@ function setDockTab(name) {
     var on = b.dataset.tab === name;
     b.setAttribute("aria-selected", on ? "true" : "false");
   });
-  var dp = $("#dockPayload"), dd = $("#dockDist"), dl = $("#dockLog"), dt = $("#dockTopology"), dh = $("#dockHistory"), cb = $("#copyBtn");
+  var dp = $("#dockPayload"), dd = $("#dockDist"), dl = $("#dockLog"), dt = $("#dockTopology"), dobs = $("#dockObs"), dh = $("#dockHistory"), cb = $("#copyBtn");
   if (dp) dp.hidden = name !== "payload";
   if (dd) dd.hidden = name !== "dist";
   if (dl) dl.hidden = name !== "log";
   if (dt) dt.hidden = name !== "topology";
+  if (dobs) dobs.hidden = name !== "obs";
   if (dh) dh.hidden = name !== "history";
   if (cb) cb.style.visibility = name === "payload" ? "visible" : "hidden";
 
@@ -589,8 +590,72 @@ function setDockTab(name) {
     }
   } else if (name === "topology") {
     renderTopology();
+  } else if (name === "obs") {
+    if (typeof fetchObservabilityData === "function") fetchObservabilityData();
+    if (typeof renderObservability === "function") renderObservability();
   } else if (name === "history") {
     renderHistory();
+  }
+}
+
+/* ---------- render: observability & monitoring ---------- */
+function renderObservability() {
+  var obs = state.obs || { health: null, metrics: null, logs: [] };
+  var subHost = $("#obsSubsystems");
+  var metHost = $("#obsMetricsRow");
+  var logBody = $("#obsLogsBody");
+
+  var h = obs.health || {};
+  if (subHost) {
+    var gwStatus = (h.gateway && h.gateway.status) || "--";
+    var rInfo = h.redis || {};
+    var rStatus = rInfo.status || (rInfo.connected === true ? "UP" : (rInfo.connected === false ? "FALLBACK" : "--"));
+    var rLat = rInfo.latency_ms !== null && rInfo.latency_ms !== undefined ? (rInfo.latency_ms + " ms") : "fallback";
+    var workers = Array.isArray(h.workers) ? h.workers : ((h.workers && Array.isArray(h.workers.nodes)) ? h.workers.nodes : []);
+    var workerCount = (h.workers && typeof h.workers.count === "number") ? h.workers.count : workers.length;
+    var s3On = h.storage_s3 && h.storage_s3.enabled ? "S3 ATIVO" : "FALLBACK";
+    var sqsOn = h.sqs_queue && h.sqs_queue.enabled ? "SQS ATIVO" : "FILA LOCAL";
+    subHost.innerHTML =
+      '<div class="obs-card"><span class="topo-card-title">Gateway</span><strong class="tag tag-pass">' + esc(gwStatus) + '</strong></div>' +
+      '<div class="obs-card"><span class="topo-card-title">Redis</span><span><strong>' + esc(rStatus) + '</strong> · ' + esc(rLat) + '</span></div>' +
+      '<div class="obs-card"><span class="topo-card-title">Workers</span><span><strong>' + workerCount + '</strong> ativo(s)</span></div>' +
+      '<div class="obs-card"><span class="topo-card-title">Storage S3</span><span>' + esc(s3On) + '</span></div>' +
+      '<div class="obs-card"><span class="topo-card-title">Fila / SQS</span><span>' + esc(sqsOn) + '</span></div>';
+  }
+
+  var m = obs.metrics || {};
+  if (metHost) {
+    var inf = m.inference_latency_ms || {};
+    var st = inf.stages_avg_ms || {};
+    var q = m.queues || {};
+    var mods = m.modules || {};
+    var hitRate = mods.cache_hit_rate !== undefined ? pct(mods.cache_hit_rate * 100, 1) : "--";
+    metHost.innerHTML =
+      '<div class="obs-card"><span class="topo-card-title">Latência Inferência (Avg / P95)</span><strong>' + esc(inf.avg_ms || 0) + ' / ' + esc(inf.p95_ms || 0) + ' ms</strong><span class="topo-card-sub">' + esc(inf.avg_per_cell_ms || 0) + ' ms/cél.</span></div>' +
+      '<div class="obs-card"><span class="topo-card-title">Estágios CV (H / G / Y)</span><span>' + esc(st.homography_ms || 0) + ' / ' + esc(st.grid_segmentation_ms || 0) + ' / ' + esc(st.yolo_inference_ms || 0) + ' ms</span></div>' +
+      '<div class="obs-card"><span class="topo-card-title">Filas (Pend / Voo / DLQ)</span><span><strong>' + (+q.pending || 0) + '</strong> / ' + (+q.inflight || 0) + ' / ' + (+q.dlq || 0) + '</span></div>' +
+      '<div class="obs-card"><span class="topo-card-title">Cache Hits</span><strong>' + (+mods.cache_hits || 0) + ' (' + esc(hitRate) + ')</strong><span class="topo-card-sub">módulos: ' + (+mods.processed_total || 0) + '</span></div>';
+  }
+
+  if (logBody) {
+    var logs = Array.isArray(obs.logs) ? obs.logs : [];
+    if (!logs.length) {
+      logBody.innerHTML = '<tr><td colspan="6" class="empty-mini">Nenhum log estruturado encontrado para o filtro atual.</td></tr>';
+    } else {
+      logBody.innerHTML = logs.map(function(entry) {
+        var lvl = String(entry.level || "INFO").toUpperCase();
+        var tagCls = lvl === "ERROR" ? "tag-fail" : (lvl === "WARN" ? "tag-leader" : "tag-pass");
+        var lat = (entry.latency_ms !== null && entry.latency_ms !== undefined) ? (entry.latency_ms + " ms") : "--";
+        return '<tr>' +
+          '<td>' + esc(formatHistoryTimestamp(entry.timestamp)) + '</td>' +
+          '<td><span class="tag ' + tagCls + '">' + esc(lvl) + '</span></td>' +
+          '<td>' + esc(entry.service || "--") + '</td>' +
+          '<td>' + esc(entry.correlation_id || "--") + '</td>' +
+          '<td>' + esc(lat) + '</td>' +
+          '<td class="obs-msg"><strong>' + esc(entry.event || "") + '</strong> ' + esc(entry.message || "") + '</td>' +
+        '</tr>';
+      }).join("");
+    }
   }
 }
 

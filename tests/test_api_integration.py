@@ -51,6 +51,8 @@ class TestDistributedAPIIntegration(unittest.TestCase):
     def setUp(self):
         self.gateway_client.cookies.clear()
         self.worker_client.cookies.clear()
+        from node1_gateway.observability import metrics_collector
+        metrics_collector.reset()
         worker_module._SHARED_LOCAL_TASK_QUEUE.clear()
         worker_module._SHARED_LOCAL_RAW_STORAGE.clear()
         worker_module._SHARED_LOCAL_BATCH_STORE.clear()
@@ -1788,6 +1790,224 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(rep_json.get("s3_annotated_key"), f"users/{uid_a}/scans/scan-cache-1_annotated.png")
         self.assertIn(f"users/{uid_a}/scans/scan-cache-1_annotated.png", worker_s3_store)
         self.mock_s3.generate_presigned_url.side_effect = None
+
+    # -------------------------------------------------------------------------
+    # Issue #35: Structured JSON Logs, Correlation ID & Observability Metrics
+    # -------------------------------------------------------------------------
+    def test_observability_correlation_id_propagation_json_logs_and_metrics(self):
+        """
+        Issue #35: Valida propagacao de X-Correlation-ID (e sanitizacao), zero duplicacao em loggers filhos,
+        leitura Redis de luminapv:logs:recent, agregacao multi-container luminapv:metrics:workers,
+        fallback standalone do worker e contrato unificado de /api/v1/health/detailed e /api/v1/metrics.
+        """
+        from node1_gateway.observability import (
+            LOGS_REDIS_KEY,
+            METRICS_WORKERS_HASH_KEY,
+            json_formatter,
+            metrics_collector,
+            ring_buffer_handler,
+        )
+        import logging
+
+        ring_buffer_handler.clear()
+        metrics_collector.reset()
+
+        img_path = self.fixtures_dir / "scan_module_6x10_pass.png"
+        with open(img_path, "rb") as f:
+            valid_bytes = f.read()
+
+        # Malicious CRLF correlation ID must be sanitized / replaced safely
+        bad_cid_resp = self.gateway_client.get(
+            "/api/v1/health/detailed",
+            headers={"X-Correlation-ID": "bad\r\nInjected: yes"},
+        )
+        self.assertEqual(bad_cid_resp.status_code, 200)
+        self.assertNotIn("\r", bad_cid_resp.headers.get("X-Correlation-ID", ""))
+        self.assertTrue(bad_cid_resp.headers.get("X-Correlation-ID", "").startswith("corr-"))
+
+        custom_cid = "corr-obs-issue35-abc"
+        up_resp = self.gateway_client.post(
+            "/api/v1/analyze/bulk",
+            files=[("files", ("obs_panel.png", valid_bytes, "image/png"))],
+            headers={"X-Correlation-ID": custom_cid},
+        )
+        self.assertEqual(up_resp.status_code, 202)
+        self.assertEqual(up_resp.headers.get("X-Correlation-ID"), custom_cid)
+        batch_id = up_resp.json()["batch_id"]
+
+        # Execute worker task consumer and ensure logs carry same correlation_id
+        did_work = asyncio.run(worker_module.task_consumer.poll_and_process_one())
+        self.assertTrue(did_work)
+
+        # Verify child logger does NOT emit 2x duplicate entries into ring_buffer_handler
+        ring_buffer_handler.clear()
+        logging.getLogger("node2_worker.task_consumer").info("unique child logger probe")
+        child_hits = [e for e in ring_buffer_handler.get_recent(limit=20) if "unique child logger probe" in e.get("message", "")]
+        self.assertEqual(len(child_hits), 1)
+
+        # Failed module inference must NOT pollute avg latency or cache_misses
+        metrics_collector.record_module_inference(total_ms=9999.0, failed=True)
+        snap_after_fail = metrics_collector.snapshot()
+        self.assertEqual(snap_after_fail["modules"]["failed_total"], 1)
+        self.assertLess(snap_after_fail["inference_latency_ms"]["avg_ms"], 5000.0)
+
+        # Verify StructuredJsonFormatter produces valid JSON with required keys
+        sample_rec = logging.LogRecord(
+            name="node1_gateway",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="teste estruturado",
+            args=(),
+            exc_info=None,
+        )
+        sample_rec.correlation_id = custom_cid
+        sample_rec.latency_ms = 12.34
+        parsed_json = json.loads(json_formatter.format(sample_rec))
+        self.assertEqual(parsed_json["level"], "WARN")
+        self.assertEqual(parsed_json["correlation_id"], custom_cid)
+        self.assertEqual(parsed_json["latency_ms"], 12.34)
+        self.assertEqual(parsed_json["message"], "teste estruturado")
+        self.assertIn("timestamp", parsed_json)
+
+        # Query /api/v1/logs/recent via local buffer + verify Redis log fetch & remote worker metrics
+        logs_resp = self.gateway_client.get(
+            "/api/v1/logs/recent",
+            params={"correlation_id": custom_cid, "limit": 50},
+        )
+        self.assertEqual(logs_resp.status_code, 200)
+
+        mock_obs_redis = unittest.mock.AsyncMock()
+        mock_obs_redis.ping.return_value = True
+        mock_obs_redis.llen.return_value = 0
+        mock_obs_redis.keys.return_value = []
+        mock_obs_redis.smembers.return_value = set()
+        redis_log_item = json.dumps({
+            "timestamp": "2026-12-06T20:00:00+00:00",
+            "level": "INFO",
+            "service": "node2_worker",
+            "node_id": "worker-2",
+            "correlation_id": custom_cid,
+            "batch_id": batch_id,
+            "module_id": "MOD-REDIS-OBS",
+            "user_id": "usr-secret-999",
+            "event": "TASK_COMPLETED",
+            "latency_ms": 42.5,
+            "message": "log vindo direto do Redis",
+        })
+        mock_obs_redis.lrange.return_value = [redis_log_item]
+        mock_obs_redis.hgetall.return_value = {
+            "worker-2": json.dumps({
+                "node_id": "worker-2",
+                "instance_id": "remote-container-worker-2",
+                "updated_at": 9999999999.0,
+                "batches_completed_total": 1,
+                "modules_processed_total": 4,
+                "modules_failed_total": 0,
+                "cache_hits_total": 2,
+                "cache_misses_total": 2,
+                "total_module_ms": [80.0, 120.0],
+                "per_cell_ms": [1.5, 2.0],
+                "homography_ms": [10.0, 20.0],
+                "grid_segmentation_ms": [15.0, 25.0],
+                "yolo_inference_ms": [55.0, 75.0],
+            })
+        }
+
+        ring_buffer_handler.clear()
+        orig_res = gateway_module.resolver.redis_client
+        gateway_module.resolver.redis_client = mock_obs_redis
+        try:
+            # Unauthenticated / operator without telemetry:read sees masked user_id "***"
+            redis_logs_resp = self.gateway_client.get(
+                "/api/v1/logs/recent",
+                params={"correlation_id": custom_cid, "limit": 50},
+            )
+            self.assertEqual(redis_logs_resp.status_code, 200)
+            redis_items = redis_logs_resp.json()["items"]
+            self.assertTrue(any(it.get("message") == "log vindo direto do Redis" for it in redis_items))
+            self.assertEqual(redis_items[0].get("user_id"), "***")
+
+            # Unified detailed health schema (workers: {count, nodes}) without sensitive bucket/queue_url
+            health_resp = self.gateway_client.get("/api/v1/health/detailed")
+            self.assertEqual(health_resp.status_code, 200)
+            h_data = health_resp.json()
+            self.assertIn("gateway", h_data)
+            self.assertTrue(h_data["redis"]["connected"])
+            self.assertIn("count", h_data["workers"])
+            self.assertIsInstance(h_data["workers"]["nodes"], list)
+            self.assertNotIn("bucket", h_data["storage_s3"])
+            self.assertNotIn("queue_url", h_data["sqs_queue"])
+
+            # Verify multi-container remote worker metrics aggregation + Prometheus format
+            metrics_resp = self.gateway_client.get("/api/v1/metrics")
+            self.assertEqual(metrics_resp.status_code, 200)
+            m_data = metrics_resp.json()
+            self.assertGreaterEqual(m_data["modules"]["processed_total"], 5)
+            self.assertGreaterEqual(m_data["modules"]["cache_hits"], 2)
+            self.assertIn("stages_avg_ms", m_data["inference_latency_ms"])
+            self.assertIn("queues", m_data)
+
+            prom_resp = self.gateway_client.get("/api/v1/metrics", params={"format": "prometheus"})
+            self.assertEqual(prom_resp.status_code, 200)
+            self.assertIn("luminapv_modules_processed_total", prom_resp.text)
+            self.assertIn("luminapv_inference_latency_avg_ms", prom_resp.text)
+        finally:
+            gateway_module.resolver.redis_client = orig_res
+
+        # Viewer RBAC must be denied (403) on /api/v1/logs/recent
+        with patch.dict(os.environ, {"OAUTH_MOCK_ENABLED": "true"}):
+            v_auth = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/authorize",
+                params={"mock_email": "obs.viewer@luminapv.local", "mock_role": "viewer"},
+            ).json()
+            v_tok = self.gateway_client.get(v_auth["mock_callback_url"]).json()["access_token"]
+            self.gateway_client.cookies.clear()
+            self.assertEqual(
+                self.gateway_client.get("/api/v1/logs/recent", headers={"Authorization": f"Bearer {v_tok}"}).status_code,
+                403,
+            )
+
+        # Verify standalone fallback of node2_worker/observability.py (isolated container behavior)
+        import importlib.util
+        worker_obs_path = ROOT_DIR / "node2_worker" / "observability.py"
+        spec = importlib.util.spec_from_file_location("_test_standalone_worker_obs", worker_obs_path)
+        standalone_obs = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"node1_gateway.observability": None}):
+            assert spec and spec.loader
+            spec.loader.exec_module(standalone_obs)
+            sc = standalone_obs.MetricsCollector()
+            sc.record_http_request(200, 10.0)
+            sc.record_http_request(500, 20.0)
+            sc.record_cache_hit()
+            sc.record_module_inference(50.0, cell_count=60, stages={"homography_ms": 5.0}, cache_hit=False)
+            ss = sc.snapshot()
+            self.assertEqual(ss["modules"]["cache_hit_rate"], 0.5)
+            self.assertEqual(ss["http"]["error_rate"], 0.5)
+            filtered = standalone_obs.filter_log_entries(
+                [{"level": "INFO", "correlation_id": "a", "message": "hello"}, {"level": "WARN", "correlation_id": "b", "message": "alert"}],
+                level="WARN",
+                correlation_id="b",
+            )
+            self.assertEqual(len(filtered), 1)
+            prom_txt = standalone_obs.format_prometheus_metrics(ss)
+            self.assertIn("luminapv_inference_latency_p95_ms", prom_txt)
+            orig_root_fmts = [(h, h.formatter) for h in logging.getLogger().handlers]
+            try:
+                standalone_obs.configure_structured_logging("node2_worker", "worker-iso-1")
+                self.assertTrue(any(
+                    isinstance(h.formatter, standalone_obs.StructuredJsonFormatter)
+                    for h in logging.getLogger().handlers
+                ))
+            finally:
+                for h, fmt in orig_root_fmts:
+                    h.setFormatter(fmt)
+
+        # Verify batch completed cleanly
+        b_poll = self.gateway_client.get(f"/api/v1/batches/{batch_id}")
+        self.assertEqual(b_poll.status_code, 200)
+        self.assertEqual(b_poll.json()["status"], "COMPLETED")
+        self.assertEqual(b_poll.json()["modules"][0].get("correlation_id"), custom_cid)
 
 
 if __name__ == "__main__":

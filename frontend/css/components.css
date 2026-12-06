@@ -1486,12 +1486,81 @@ canvas.dist {
   flex-wrap: wrap;
 }
 
+/* ---------- observability & monitoring dock panel ---------- */
+.obs-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.obs-subsystems {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.obs-metrics-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.obs-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  padding: 5px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.obs-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.obs-search {
+  flex: 1 1 200px;
+  min-width: 160px;
+  height: 24px;
+  font-size: 11px;
+}
+
+.obs-logs-wrap {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  max-height: 150px;
+  overflow: auto;
+}
+
+.obs-logs-tbl td {
+  vertical-align: top;
+}
+
+.obs-msg {
+  white-space: normal;
+  word-break: break-word;
+  max-width: 440px;
+}
+
 @media (max-width: 820px) {
   .oauth-grid {
     grid-template-columns: 1fr;
   }
   .oauth-btn,
-  .batch-load-btn {
+  .batch-load-btn,
+  .obs-levels button,
+  #obsRefreshBtn {
     min-height: 44px;
+  }
+  .obs-subsystems,
+  .obs-metrics-row {
+    grid-template-columns: 1fr 1fr;
   }
 }
