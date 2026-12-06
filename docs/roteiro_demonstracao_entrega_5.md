@@ -26,7 +26,7 @@ docker compose ps
 - `luminapv-node2-worker-1` (`worker-1.luminapv.local:8001`)
 - `luminapv-node2-worker-2` (`worker-2.luminapv.local:8002`)
 - `luminapv-node1-gateway` (`gateway.luminapv.local:8080`)
-- `luminapv-tls-proxy` (Nginx TLS 1.2/1.3 em `https://localhost:443` com redirect `80 -> 443`, após merge da PR #32)
+- `luminapv-tls-proxy` (Nginx TLS 1.2/1.3 em `https://localhost:443` com redirect `80 -> 443`, após merge da PR #44 (Issue #32))
 
 ---
 
@@ -61,22 +61,37 @@ curl -ks -H "X-Correlation-ID: $CORR" https://localhost/api/v1/cluster/status | 
 1. No Console Web (`https://localhost`), realize login via **OAuth 2.0** (GitHub/Google, PR #40) ou com o operador padrão (`operador@luminapv.local` / `LuminaPV@2026`).
 2. Via CLI, registre um operador comum (`role: operator`), valide `/api/auth/me` e demonstre o bloqueio **RBAC `403 Forbidden`** ao tentar acionar eleição administrativa (`/api/v1/cluster/election`):
 
-**PowerShell:**
+**PowerShell (compatível com Windows PowerShell 5.1):**
 ```powershell
-$opReg = Invoke-RestMethod -SkipCertificateCheck -Method Post -Uri "https://localhost/api/auth/register" -ContentType "application/json" -Body '{"name":"Operador Campo","email":"op.campo@luminapv.local","password":"OperatorDemo!2026","role":"operator"}'
-$OP_TOKEN = $opReg.access_token
+$opAuth = curl.exe -k -s -X POST https://localhost/api/auth/register `
+  -H "Content-Type: application/json" `
+  -d '{"name":"Operador Campo","email":"op.campo@luminapv.local","password":"OperatorDemo!2026","role":"operator"}' | ConvertFrom-Json
+if (-not $opAuth.access_token) {
+  # Fallback caso a conta já exista (HTTP 409 Conflict em reexecuções)
+  $opAuth = curl.exe -k -s -X POST https://localhost/api/auth/login `
+    -H "Content-Type: application/json" `
+    -d '{"email":"op.campo@luminapv.local","password":"OperatorDemo!2026"}' | ConvertFrom-Json
+}
+$OP_TOKEN = $opAuth.access_token
 
 curl.exe -k -s -H "Authorization: Bearer $OP_TOKEN" https://localhost/api/auth/me
-# Esperado após merge da PR #32: HTTP 403 Forbidden (RBAC cluster:admin exigido)
+# Esperado após merge da PR #44 (Issue #32): HTTP 403 Forbidden (RBAC cluster:admin exigido)
 curl.exe -k -i -X POST -H "Authorization: Bearer $OP_TOKEN" "https://localhost/api/v1/cluster/election?action=step_down"
 ```
 
 **Linux / macOS:**
 ```bash
-OP_TOKEN=$(curl -ks -X POST https://localhost/api/auth/register \
+REG_RESP=$(curl -ks -X POST https://localhost/api/auth/register \
   -H "Content-Type: application/json" \
-  -d '{"name":"Operador Campo","email":"op.campo@luminapv.local","password":"OperatorDemo!2026","role":"operator"}' \
-  | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+  -d '{"name":"Operador Campo","email":"op.campo@luminapv.local","password":"OperatorDemo!2026","role":"operator"}')
+OP_TOKEN=$(printf '%s' "$REG_RESP" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('access_token',''))")
+if [ -z "$OP_TOKEN" ]; then
+  # Fallback caso HTTP 409 Conflict em reexecuções
+  OP_TOKEN=$(curl -ks -X POST https://localhost/api/auth/login \
+    -H "Content-Type: application/json" \
+    -d '{"email":"op.campo@luminapv.local","password":"OperatorDemo!2026"}' \
+    | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+fi
 
 curl -ks -H "Authorization: Bearer $OP_TOKEN" https://localhost/api/auth/me
 curl -k -i -X POST -H "Authorization: Bearer $OP_TOKEN" "https://localhost/api/v1/cluster/election?action=step_down"
@@ -141,8 +156,8 @@ $batchResp = curl.exe -k -s -H "Authorization: Bearer $OP_TOKEN" -H "X-Correlati
 # 2. Simular falha abrupta (SIGKILL) no worker-1
 docker kill luminapv-node2-worker-1
 
-# 3. Acompanhar reeleição, logs pelo correlation_id e conclusão do lote
-docker compose logs --since 60s luminapv-node1-gateway luminapv-node2-worker-2 | Select-String $CORR
+# 3. Acompanhar reeleição, logs pelo correlation_id (usando nomes de serviço do Compose) e conclusão do lote
+docker compose logs --since 60s node1_gateway node2-worker-2 | Select-String $CORR
 curl.exe -k -s -H "Authorization: Bearer $OP_TOKEN" "https://localhost/api/v1/batches/$($batchResp.batch_id)"
 ```
 
@@ -158,7 +173,7 @@ BATCH_ID=$(curl -ks -H "Authorization: Bearer $OP_TOKEN" -H "X-Correlation-ID: $
   https://localhost/api/v1/analyze/bulk | python3 -c "import sys,json; print(json.load(sys.stdin)['batch_id'])")
 
 docker kill luminapv-node2-worker-1
-docker compose logs --since 60s luminapv-node1-gateway luminapv-node2-worker-2 | grep "$CORR"
+docker compose logs --since 60s node1_gateway node2-worker-2 | grep "$CORR"
 curl -ks -H "Authorization: Bearer $OP_TOKEN" "https://localhost/api/v1/batches/$BATCH_ID" | jq .
 ```
 
@@ -171,17 +186,28 @@ curl -ks -H "Authorization: Bearer $OP_TOKEN" "https://localhost/api/v1/batches/
 
 ## Ato 5 — Persistência por Usuário (9:30 – 11:00)
 
-1. Execute logout, novo login e consulte o histórico restaurado do operador em `GET /api/v1/user/history`:
+1. Sincronize os resultados concluídos do lote para o histórico do usuário via `POST /api/v1/user/history/sync`, execute logout, novo login e consulte o histórico restaurado em `GET /api/v1/user/history` *(nota: `scripts/demo_entrega_5.py` realiza esse sync automaticamente)*:
 
-**PowerShell:**
+**PowerShell (compatível com Windows PowerShell 5.1):**
 ```powershell
+$batchFinal = curl.exe -k -s -H "Authorization: Bearer $OP_TOKEN" "https://localhost/api/v1/batches/$($batchResp.batch_id)" | ConvertFrom-Json
+$syncBody = @{ modules = $batchFinal.modules } | ConvertTo-Json -Depth 8 -Compress
+$syncBody | curl.exe -k -s -X POST -H "Authorization: Bearer $OP_TOKEN" -H "Content-Type: application/json" --data-binary "@-" https://localhost/api/v1/user/history/sync
+
 curl.exe -k -s -X POST -H "Authorization: Bearer $OP_TOKEN" https://localhost/api/auth/logout
-$relogin = Invoke-RestMethod -SkipCertificateCheck -Method Post -Uri "https://localhost/api/auth/login" -ContentType "application/json" -Body '{"email":"op.campo@luminapv.local","password":"OperatorDemo!2026"}'
+$relogin = curl.exe -k -s -X POST https://localhost/api/auth/login `
+  -H "Content-Type: application/json" `
+  -d '{"email":"op.campo@luminapv.local","password":"OperatorDemo!2026"}' | ConvertFrom-Json
 curl.exe -k -s -H "Authorization: Bearer $($relogin.access_token)" "https://localhost/api/v1/user/history?limit=20"
 ```
 
 **Linux / macOS:**
 ```bash
+curl -ks -H "Authorization: Bearer $OP_TOKEN" "https://localhost/api/v1/batches/$BATCH_ID" \
+  | python3 -c "import sys,json; print(json.dumps({'modules': json.load(sys.stdin).get('modules', [])}))" \
+  | curl -ks -X POST -H "Authorization: Bearer $OP_TOKEN" -H "Content-Type: application/json" -d @- \
+    https://localhost/api/v1/user/history/sync
+
 curl -ks -X POST -H "Authorization: Bearer $OP_TOKEN" https://localhost/api/auth/logout
 NEW_TOKEN=$(curl -ks -X POST https://localhost/api/auth/login \
   -H "Content-Type: application/json" \

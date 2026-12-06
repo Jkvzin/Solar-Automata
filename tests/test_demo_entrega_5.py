@@ -7,12 +7,16 @@ Verifies:
 - Zero lost modules (completed_modules == total_modules) across leader failover and report generation
 """
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+
+import cv2
+import numpy as np
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
@@ -91,6 +95,29 @@ class TestDelivery5Demo(unittest.TestCase):
             self.assertEqual(act4["completed_modules"], act4["total_modules"])
             self.assertEqual(act4["lost_modules"], 0)
             self.assertEqual(act4["new_leader"], "worker-2")
+            act5 = report["acts"]["act_5_persistence"]
+            self.assertGreaterEqual(int(act5["restored_history_total"]), 5)
+
+    def test_make_unique_png_bytes_preserves_pixels_with_distinct_hash(self):
+        from scripts.demo_entrega_5 import _make_unique_png_bytes
+
+        raw = (self.pack_dir / "01_module_6x10_pass.png").read_bytes()
+        u1 = _make_unique_png_bytes(raw, "run-1")
+        u2 = _make_unique_png_bytes(raw, "run-2")
+
+        h0 = hashlib.sha256(raw).hexdigest()
+        h1 = hashlib.sha256(u1).hexdigest()
+        h2 = hashlib.sha256(u2).hexdigest()
+        self.assertNotEqual(h0, h1)
+        self.assertNotEqual(h1, h2)
+
+        img0 = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
+        img1 = cv2.imdecode(np.frombuffer(u1, np.uint8), cv2.IMREAD_UNCHANGED)
+        img2 = cv2.imdecode(np.frombuffer(u2, np.uint8), cv2.IMREAD_UNCHANGED)
+        self.assertIsNotNone(img1)
+        self.assertIsNotNone(img2)
+        self.assertTrue(np.array_equal(img0, img1))
+        self.assertTrue(np.array_equal(img0, img2))
 
 
 if __name__ == "__main__":

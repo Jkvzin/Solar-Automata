@@ -17,14 +17,17 @@ Uso:
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
+import zlib
 
 import httpx
 
@@ -73,6 +76,30 @@ def _discover_leader_container(cluster_status: Dict[str, Any]) -> Tuple[str, str
     return leader_id, "luminapv-node2-worker-1"
 
 
+async def _offline_redis(*_args: Any, **_kwargs: Any) -> None:
+    """Forces Redis lookups to return None in --no-docker in-process mode."""
+    return None
+
+
+def _make_unique_png_bytes(raw_bytes: bytes, salt: str) -> bytes:
+    """
+    Inserts a valid PNG tEXt metadata chunk immediately before IEND so decoded pixels
+    remain identical while content_sha256 differs per batch item/run (bypassing cache).
+    """
+    png_sig = b"\x89PNG\r\n\x1a\n"
+    if not raw_bytes.startswith(png_sig):
+        return raw_bytes + f"\n# {salt}".encode("utf-8")
+
+    iend_idx = raw_bytes.rfind(b"IEND")
+    if iend_idx < 8:
+        return raw_bytes
+    chunk_start = iend_idx - 4
+    text_data = b"lumina_salt\x00" + salt.encode("utf-8")
+    crc = zlib.crc32(b"tEXt" + text_data) & 0xFFFFFFFF
+    text_chunk = struct.pack(">I", len(text_data)) + b"tEXt" + text_data + struct.pack(">I", crc)
+    return raw_bytes[:chunk_start] + text_chunk + raw_bytes[chunk_start:]
+
+
 class HttpClusterClient:
     """Thin wrapper unifying live httpx.Client (Docker) and FastAPI TestClient (--no-docker)."""
 
@@ -84,6 +111,7 @@ class HttpClusterClient:
         self._gateway_module: Any = None
 
         if no_docker:
+            os.environ["REDIS_URL"] = "redis://127.0.0.1:1/0"
             sys.path.insert(0, str(ROOT_DIR))
             sys.path.insert(0, str(ROOT_DIR / "node1_gateway"))
             sys.path.insert(0, str(ROOT_DIR / "node2_worker"))
@@ -91,13 +119,26 @@ class HttpClusterClient:
             import node1_gateway.main as gw_mod  # noqa: E402
             import node2_worker.main as wk_mod  # noqa: E402
 
-            # Disable live AWS calls in offline local demo mode
+            # Disable live AWS calls and host Redis interference in offline local demo mode
             gw_mod.AWS_INGESTION_ENABLED = False
             gw_mod.s3_client = None
             gw_mod.sqs_client = None
+            gw_mod.REDIS_URL = "redis://127.0.0.1:1/0"
+            for obj in (gw_mod.resolver, gw_mod.lock_manager):
+                obj.redis_url = "redis://127.0.0.1:1/0"
+                obj.redis_client = None
+                if hasattr(obj, "get_client"):
+                    obj.get_client = _offline_redis
+
+            wk_mod.REDIS_URL = "redis://127.0.0.1:1/0"
             wk_mod.task_consumer.aws_ingestion_enabled = False
             wk_mod.task_consumer._s3_client = None
             wk_mod.task_consumer._sqs_client = None
+            for obj in (wk_mod.task_consumer, wk_mod.election_manager):
+                obj.redis_url = "redis://127.0.0.1:1/0"
+                obj.redis_client = None
+                if hasattr(obj, "get_redis"):
+                    obj.get_redis = _offline_redis
 
             self._gateway_module = gw_mod
             self._worker_module = wk_mod
@@ -147,15 +188,25 @@ def _simulate_inprocess_batch_drain_with_failover(
     simulate_failover: bool,
 ) -> Dict[str, Any]:
     """
-    In --no-docker mode, executes worker-1 and worker-2 consumers against the queued batch,
-    simulating an abrupt worker-1 crash mid-batch, leader failover to worker-2, and orphan
-    task recovery with zero lost modules.
+    In --no-docker mode, executes worker-1 and worker-2 consumers against the queued batch
+    inside a single event loop, simulating an abrupt worker-1 crash mid-batch, leader
+    failover to worker-2, and orphan task recovery with zero lost modules.
     """
     wk_mod = client._worker_module
     from node2_worker.sqs_task_consumer import WorkerTaskConsumer  # noqa: E402
 
-    worker_1 = WorkerTaskConsumer(node_id="worker-1", aws_ingestion_enabled=False)
-    worker_2 = WorkerTaskConsumer(node_id="worker-2", aws_ingestion_enabled=False)
+    worker_1 = WorkerTaskConsumer(
+        node_id="worker-1",
+        redis_url="redis://127.0.0.1:1/0",
+        aws_ingestion_enabled=False,
+    )
+    worker_2 = WorkerTaskConsumer(
+        node_id="worker-2",
+        redis_url="redis://127.0.0.1:1/0",
+        aws_ingestion_enabled=False,
+    )
+    worker_1.get_redis = _offline_redis  # type: ignore[method-assign]
+    worker_2.get_redis = _offline_redis  # type: ignore[method-assign]
 
     failover_info: Dict[str, Any] = {
         "mode": "in-process-simulation",
@@ -165,53 +216,56 @@ def _simulate_inprocess_batch_drain_with_failover(
         "recovered_tasks": 0,
     }
 
-    if not simulate_failover:
-        while asyncio.run(worker_1.poll_and_process_one()):
-            pass
-        return failover_info
+    async def _drain() -> None:
+        if not simulate_failover:
+            while wk_mod._SHARED_LOCAL_TASK_QUEUE:
+                if not await worker_1.poll_and_process_one():
+                    break
+            return
 
-    # 1. Worker-1 processes the first task normally
-    asyncio.run(worker_1.poll_and_process_one())
+        # 1. Worker-1 processes the first task normally
+        await worker_1.poll_and_process_one()
 
-    # 2. Worker-1 dequeues task 2 into processing (or crashes mid-flight) before crashing
-    t_failover_start = time.perf_counter()
-    crashed_task = None
-    if wk_mod._SHARED_LOCAL_TASK_QUEUE:
-        crashed_task = wk_mod._SHARED_LOCAL_TASK_QUEUE.pop(0)
-        if hasattr(wk_mod, "_SHARED_LOCAL_PROCESSING_QUEUES"):
-            wk_mod._SHARED_LOCAL_PROCESSING_QUEUES.setdefault("worker-1", []).append(crashed_task)
-            wk_mod._SHARED_LOCAL_INFLIGHT_TASKS[crashed_task["scan_id"]] = {
-                "scan_id": crashed_task["scan_id"],
-                "batch_id": batch_id,
-                "node_id": "worker-1",
-                "attempt": int(crashed_task.get("attempt", 1)),
-                "started_at": time.time(),
-                "timeout_at": time.time() + 60.0,
-            }
+        # 2. Worker-1 dequeues task 2 into processing (or crashes mid-flight) before crashing
+        t_failover_start = time.perf_counter()
+        crashed_task = None
+        if wk_mod._SHARED_LOCAL_TASK_QUEUE:
+            crashed_task = wk_mod._SHARED_LOCAL_TASK_QUEUE.pop(0)
+            if hasattr(wk_mod, "_SHARED_LOCAL_PROCESSING_QUEUES"):
+                wk_mod._SHARED_LOCAL_PROCESSING_QUEUES.setdefault("worker-1", []).append(crashed_task)
+                wk_mod._SHARED_LOCAL_INFLIGHT_TASKS[crashed_task["scan_id"]] = {
+                    "scan_id": crashed_task["scan_id"],
+                    "batch_id": batch_id,
+                    "node_id": "worker-1",
+                    "attempt": int(crashed_task.get("attempt", 1)),
+                    "started_at": time.time(),
+                    "timeout_at": time.time() + 60.0,
+                }
 
-    # 3. Leader failover: worker-1 steps down / dies; worker-2 takes over as LEADER
-    asyncio.run(wk_mod.election_manager.step_down())
-    wk_mod.election_manager.role = "LEADER"
-    wk_mod.election_manager.leader_id = "worker-2"
-    wk_mod.election_manager.term += 1
+        # 3. Leader failover: worker-1 steps down / dies; worker-2 takes over as LEADER
+        await wk_mod.election_manager.step_down()
+        wk_mod.election_manager.role = "LEADER"
+        wk_mod.election_manager.leader_id = "worker-2"
+        wk_mod.election_manager.term += 1
 
-    # 4. Orphan recovery: use Leader Reaper if PR #31 is merged, otherwise re-enqueue orphan task
-    if crashed_task is not None:
-        if hasattr(worker_2, "reap_orphaned_tasks"):
-            reap_res = asyncio.run(worker_2.reap_orphaned_tasks(active_node_ids={"worker-2"}))
-            failover_info["recovered_tasks"] = int(reap_res.get("requeued", 0))
-        else:
-            # Compatible fallback when running against base main before PR #31 merge
-            recovered_copy = {**crashed_task, "attempt": int(crashed_task.get("attempt", 1)) + 1}
-            wk_mod._SHARED_LOCAL_TASK_QUEUE.append(recovered_copy)
-            failover_info["recovered_tasks"] = 1
+        # 4. Orphan recovery: use Leader Reaper if PR #43 is merged, otherwise re-enqueue orphan task
+        if crashed_task is not None:
+            if hasattr(worker_2, "reap_orphaned_tasks"):
+                reap_res = await worker_2.reap_orphaned_tasks(active_node_ids={"worker-2"})
+                failover_info["recovered_tasks"] = int(reap_res.get("requeued", 0))
+            else:
+                recovered_copy = {**crashed_task, "attempt": int(crashed_task.get("attempt", 1)) + 1}
+                wk_mod._SHARED_LOCAL_TASK_QUEUE.append(recovered_copy)
+                failover_info["recovered_tasks"] = 1
 
-    failover_info["failover_duration_ms"] = round((time.perf_counter() - t_failover_start) * 1000.0, 2)
+        failover_info["failover_duration_ms"] = round((time.perf_counter() - t_failover_start) * 1000.0, 2)
 
-    # 5. Surviving worker-2 drains all remaining + recovered tasks
-    while asyncio.run(worker_2.poll_and_process_one()):
-        pass
+        # 5. Surviving worker-2 drains all remaining + recovered tasks
+        while wk_mod._SHARED_LOCAL_TASK_QUEUE:
+            if not await worker_2.poll_and_process_one():
+                break
 
+    asyncio.run(_drain())
     return failover_info
 
 
@@ -379,7 +433,14 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
         # ------------------------------------------------------------------
         _banner("ATO 4 — Simulação de Queda de Worker & Recuperação Zero-Loss")
         failover_batch_files = [
-            ("files", (f"failover_{i:02d}_{name}", data, "image/png"))
+            (
+                "files",
+                (
+                    f"failover_{i:02d}_{name}",
+                    _make_unique_png_bytes(data, f"{correlation_id}-act4-{i}"),
+                    "image/png",
+                ),
+            )
             for i, (name, data) in enumerate([samples[0], samples[1], samples[2], samples[0], samples[1], samples[3]], start=1)
         ]
         t_act4 = time.perf_counter()
@@ -404,7 +465,17 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
                 "failover_duration_ms": 0.0,
             }
             if args.simulate_failover:
-                time.sleep(0.4)
+                inflight_deadline = time.perf_counter() + 3.0
+                while time.perf_counter() < inflight_deadline:
+                    c_probe = client.request("GET", "/api/v1/cluster/status", headers=corr_headers)
+                    if c_probe.status_code == 200:
+                        c_json = c_probe.json()
+                        if "inflight_tasks" in c_json:
+                            if int(c_json.get("inflight_tasks", 0)) >= 1:
+                                break
+                        elif time.perf_counter() >= (inflight_deadline - 2.6):
+                            break
+                    time.sleep(0.1)
                 t_kill = time.perf_counter()
                 rc, _, stderr = _run_docker_command(["kill", leader_container])
                 if rc != 0:
@@ -462,9 +533,19 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
         }
 
         # ------------------------------------------------------------------
-        # ATO 5: Persistência por Usuário (Logout + Novo Login + Histórico)
+        # ATO 5: Persistência por Usuário (Sync + Logout + Novo Login + Histórico)
         # ------------------------------------------------------------------
-        _banner("ATO 5 — Persistência por Usuário (Logout, Relogin & Histórico)")
+        _banner("ATO 5 — Persistência por Usuário (Sync, Logout, Relogin & Histórico)")
+        sync_modules = list(act3_result.get("modules", [])) + list(act4_result.get("modules", []))
+        sync_resp = client.request(
+            "POST",
+            "/api/v1/user/history/sync",
+            json={"modules": sync_modules},
+            headers=auth_headers,
+        )
+        if sync_resp.status_code != 200:
+            raise RuntimeError(f"POST /api/v1/user/history/sync failed ({sync_resp.status_code}): {sync_resp.text}")
+
         logout_resp = client.request("POST", "/api/auth/logout", headers=auth_headers)
         if logout_resp.status_code != 200:
             raise RuntimeError(f"Logout failed ({logout_resp.status_code}): {logout_resp.text}")
@@ -484,11 +565,17 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
         if hist_resp.status_code != 200:
             raise RuntimeError(f"GET /api/v1/user/history failed ({hist_resp.status_code}): {hist_resp.text}")
         hist_data = hist_resp.json()
-        print(f"  Logout + Relogin OK | Itens no histórico restaurado: {hist_data.get('total', 0)}")
+        hist_total = int(hist_data.get("total", 0))
+        if hist_total < len(samples):
+            raise RuntimeError(
+                f"Expected at least {len(samples)} persisted history items after re-login, got {hist_total}"
+            )
+        print(f"  Sync + Logout + Relogin OK | Itens no histórico restaurado: {hist_total}")
         report["acts"]["act_5_persistence"] = {
+            "sync_status": sync_resp.status_code,
             "logout_status": logout_resp.status_code,
             "relogin_status": relogin_resp.status_code,
-            "restored_history_total": hist_data.get("total", 0),
+            "restored_history_total": hist_total,
         }
 
     finally:
