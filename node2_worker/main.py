@@ -31,7 +31,6 @@ try:
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
         _SHARED_LOCAL_BATCH_STORE,
-        get_active_learning_queue_items,
     )
     from node2_worker.observability import (
         configure_structured_logging,
@@ -40,6 +39,7 @@ try:
         metrics_collector,
         new_correlation_id,
         ring_buffer_handler,
+        sanitize_correlation_id,
     )
 except ImportError:
     from sqs_task_consumer import (
@@ -47,7 +47,6 @@ except ImportError:
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
         _SHARED_LOCAL_BATCH_STORE,
-        get_active_learning_queue_items,
     )
     from observability import (
         configure_structured_logging,
@@ -56,6 +55,7 @@ except ImportError:
         metrics_collector,
         new_correlation_id,
         ring_buffer_handler,
+        sanitize_correlation_id,
     )
 
 logging.basicConfig(
@@ -627,8 +627,6 @@ class LeaderElectionManager:
         while True:
             try:
                 await self.elect_or_renew()
-                if self.role == "LEADER" and "task_consumer" in globals() and task_consumer is not None:
-                    await task_consumer.reap_orphan_tasks(self.registry)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -696,13 +694,37 @@ app.add_middleware(
 
 @app.middleware("http")
 async def worker_correlation_middleware(request: Request, call_next):
-    cid = request.headers.get("X-Correlation-ID") or new_correlation_id()
+    cid = (
+        getattr(request.state, "correlation_id", None)
+        or sanitize_correlation_id(request.headers.get("X-Correlation-ID"))
+        or new_correlation_id()
+    )
+    request.state.correlation_id = cid
     t0 = time.perf_counter()
+    status_code = 500
+    response = None
     with correlation_context(correlation_id=cid, service="node2_worker"):
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            metrics_collector.record_http_request(500, latency_ms)
+            emit_event(
+                logger,
+                "ERROR",
+                "HTTP_500",
+                f"[{registry.node_id}] Unhandled error in {request.method} {request.url.path}: {type(exc).__name__}",
+                latency_ms=latency_ms,
+                correlation_id=cid,
+                service="node2_worker",
+                node_id=registry.node_id,
+            )
+            raise
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    metrics_collector.record_http_request(response.status_code, latency_ms)
-    response.headers["X-Correlation-ID"] = cid
+    metrics_collector.record_http_request(status_code, latency_ms)
+    if response is not None:
+        response.headers.setdefault("X-Correlation-ID", cid)
     return response
 
 
@@ -793,15 +815,6 @@ async def get_replicas_stats():
     return await replicator.get_replication_stats()
 
 
-@app.get("/api/v1/ai/active-learning/queue", tags=["AI & Active Learning"])
-async def list_active_learning_queue(
-    limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
-):
-    """Returns pending uncertain EL cell crops collected in the Active Learning grey zone."""
-    return get_active_learning_queue_items(limit=limit, offset=offset)
-
-
 @app.get("/api/v1/replicas/{content_sha256}", tags=["Replication & Consistency"])
 async def get_replicated_module(content_sha256: str):
     """
@@ -864,10 +877,20 @@ async def process_module(
                 use_yolo=use_yolo
             )
             if cached is not None:
-                logger.info(
-                    f"[{registry.node_id}] Distributed cache HIT for '{filename}' "
-                    f"(sha256={cached.content_sha256[:12]}..., originally processed by {cached.processed_by_node})"
+                metrics_collector.record_cache_hit()
+                emit_event(
+                    logger,
+                    "INFO",
+                    "MODULE_CACHE_HIT",
+                    (
+                        f"[{registry.node_id}] Distributed cache HIT for '{filename}' "
+                        f"(sha256={cached.content_sha256[:12]}..., originally processed by {cached.processed_by_node})"
+                    ),
+                    module_id=cached.module_id,
+                    service="node2_worker",
+                    node_id=registry.node_id,
                 )
+                await metrics_collector.publish_worker_metrics(registry.redis_client, registry.node_id)
                 return cached
 
         # Run computer vision evaluation pipeline tagged with current worker node_id
@@ -878,6 +901,7 @@ async def process_module(
             node_id=registry.node_id
         )
         result = await replicator.replicate_result(result, use_yolo=use_yolo)
+        await metrics_collector.publish_worker_metrics(registry.redis_client, registry.node_id)
         logger.info(
             f"[{registry.node_id}] Successfully processed & replicated '{filename}': Grid={result.rows}x{result.cols}, "
             f"TotalCells={result.total_cells}, Defective={result.defective_cells_count}, "

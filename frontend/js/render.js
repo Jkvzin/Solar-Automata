@@ -609,15 +609,16 @@ function renderObservability() {
   if (subHost) {
     var gwStatus = (h.gateway && h.gateway.status) || "--";
     var rInfo = h.redis || {};
-    var rStatus = rInfo.status || "--";
+    var rStatus = rInfo.status || (rInfo.connected === true ? "UP" : (rInfo.connected === false ? "FALLBACK" : "--"));
     var rLat = rInfo.latency_ms !== null && rInfo.latency_ms !== undefined ? (rInfo.latency_ms + " ms") : "fallback";
-    var workers = Array.isArray(h.workers) ? h.workers : [];
+    var workers = Array.isArray(h.workers) ? h.workers : ((h.workers && Array.isArray(h.workers.nodes)) ? h.workers.nodes : []);
+    var workerCount = (h.workers && typeof h.workers.count === "number") ? h.workers.count : workers.length;
     var s3On = h.storage_s3 && h.storage_s3.enabled ? "S3 ATIVO" : "FALLBACK";
     var sqsOn = h.sqs_queue && h.sqs_queue.enabled ? "SQS ATIVO" : "FILA LOCAL";
     subHost.innerHTML =
       '<div class="obs-card"><span class="topo-card-title">Gateway</span><strong class="tag tag-pass">' + esc(gwStatus) + '</strong></div>' +
       '<div class="obs-card"><span class="topo-card-title">Redis</span><span><strong>' + esc(rStatus) + '</strong> · ' + esc(rLat) + '</span></div>' +
-      '<div class="obs-card"><span class="topo-card-title">Workers</span><span><strong>' + workers.length + '</strong> ativo(s)</span></div>' +
+      '<div class="obs-card"><span class="topo-card-title">Workers</span><span><strong>' + workerCount + '</strong> ativo(s)</span></div>' +
       '<div class="obs-card"><span class="topo-card-title">Storage S3</span><span>' + esc(s3On) + '</span></div>' +
       '<div class="obs-card"><span class="topo-card-title">Fila / SQS</span><span>' + esc(sqsOn) + '</span></div>';
   }
@@ -991,18 +992,29 @@ function renderAuthUI() {
     if (a.authenticated && a.user) {
       var prov = a.user.auth_provider ? String(a.user.auth_provider).toUpperCase() : "CONTA";
       var labelPrefix = (prov === "GITHUB" || prov === "GOOGLE") ? prov : "CONTA";
-      var avatarHtml = a.user.avatar_url
-        ? '<img class="auth-avatar" width="16" height="16" src="' + esc(a.user.avatar_url) + '" alt="Avatar de ' + esc(a.user.name || a.user.email) + '" />'
+      var rawAvatar = a.user.avatar_url ? String(a.user.avatar_url).trim() : "";
+      var safeAvatar = /^https?:\/\//i.test(rawAvatar) ? rawAvatar : "";
+      var avatarHtml = safeAvatar
+        ? '<img class="auth-avatar" width="16" height="16" src="' + esc(safeAvatar) + '" alt="Avatar de ' + esc(a.user.name || a.user.email) + '" />'
         : "";
       badge.className = "tag-auth-ok";
       badge.innerHTML = avatarHtml + '<span>' + esc(labelPrefix + ": " + (a.user.name || a.user.email)) + '</span>';
       badge.title = "Autenticado como " + a.user.email + " (" + labelPrefix + ") · Sincronização S3 ativa";
+      var avEl = badge.querySelector("img.auth-avatar");
+      if (avEl) {
+        avEl.addEventListener("error", function() { avEl.hidden = true; });
+      }
     } else {
       badge.className = "tag-replica";
       badge.textContent = "MODO LOCAL · NÃO LOGADO";
       badge.title = "Imagens salvas apenas localmente. Faça login para salvar no Amazon S3.";
     }
   }
+
+  var oauthGhBtn = $("#oauthGithubBtn");
+  var oauthGgBtn = $("#oauthGoogleBtn");
+  if (oauthGhBtn) oauthGhBtn.disabled = !!a.loading;
+  if (oauthGgBtn) oauthGgBtn.disabled = !!a.loading;
 
   if (btnLabel) {
     btnLabel.textContent = (a.authenticated && a.user) ? "Sair" : "Entrar";

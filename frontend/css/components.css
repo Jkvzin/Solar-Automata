@@ -1486,22 +1486,6 @@ canvas.dist {
   flex-wrap: wrap;
 }
 
-@media (max-width: 820px) {
-  .oauth-grid {
-    grid-template-columns: 1fr;
-  }
-  .oauth-btn,
-  .batch-load-btn,
-  .obs-levels button,
-  #obsRefreshBtn {
-    min-height: 44px;
-  }
-  .obs-subsystems,
-  .obs-metrics-row {
-    grid-template-columns: 1fr 1fr;
-  }
-}
-
 /* ---------- observability & monitoring dock panel ---------- */
 .obs-panel {
   display: flex;
@@ -1563,4 +1547,20 @@ canvas.dist {
   white-space: normal;
   word-break: break-word;
   max-width: 440px;
+}
+
+@media (max-width: 820px) {
+  .oauth-grid {
+    grid-template-columns: 1fr;
+  }
+  .oauth-btn,
+  .batch-load-btn,
+  .obs-levels button,
+  #obsRefreshBtn {
+    min-height: 44px;
+  }
+  .obs-subsystems,
+  .obs-metrics-row {
+    grid-template-columns: 1fr 1fr;
+  }
 }
