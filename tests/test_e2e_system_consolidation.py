@@ -40,6 +40,10 @@ import node2_worker.main as worker_module
 from node2_worker.sqs_task_consumer import (
     WorkerTaskConsumer,
     _SHARED_LOCAL_BATCH_STORE,
+    _SHARED_LOCAL_DLQ,
+    _SHARED_LOCAL_INFLIGHT_TASKS,
+    _SHARED_LOCAL_PROCESSING_QUEUES,
+    _SHARED_LOCAL_QUEUE_METRICS,
     _SHARED_LOCAL_RAW_STORAGE,
     _SHARED_LOCAL_TASK_QUEUE,
 )
@@ -122,16 +126,47 @@ class FakeCoordinatorRedis:
             return True
         return key in self.sets
 
+    async def exists(self, *keys: str) -> int:
+        count = 0
+        for k in keys:
+            self._purge_if_expired(k)
+            if (
+                k in self.kv
+                or bool(self.lists.get(k))
+                or bool(self.sets.get(k))
+                or bool(self.hashes.get(k))
+            ):
+                count += 1
+        return count
+
     async def keys(self, pattern: str = "*") -> list[str]:
         for k in list(self.kv.keys()):
             self._purge_if_expired(k)
-        return [k for k in self.kv.keys() if fnmatch.fnmatch(k, pattern)]
+        all_keys = (
+            set(self.kv.keys())
+            | {k for k, lst in self.lists.items() if lst}
+            | {k for k, s in self.sets.items() if s}
+            | {k for k, h in self.hashes.items() if h}
+        )
+        return [k for k in all_keys if fnmatch.fnmatch(k, pattern)]
 
     async def delete(self, *keys: str) -> int:
         count = 0
         for k in keys:
+            removed = False
             if k in self.kv:
                 self.kv.pop(k, None)
+                removed = True
+            if k in self.lists:
+                self.lists.pop(k, None)
+                removed = True
+            if k in self.sets:
+                self.sets.pop(k, None)
+                removed = True
+            if k in self.hashes:
+                self.hashes.pop(k, None)
+                removed = True
+            if removed:
                 count += 1
         return count
 
@@ -193,7 +228,41 @@ class FakeCoordinatorRedis:
         lst = self.lists.get(key)
         if not lst:
             return None
-        return lst.pop(0)
+        item = lst.pop(0)
+        if not lst:
+            self.lists.pop(key, None)
+        return item
+
+    async def lmove(
+        self,
+        first_list: str,
+        second_list: str,
+        src: str = "LEFT",
+        dest: str = "RIGHT",
+    ) -> Any:
+        src_lst = self.lists.get(first_list)
+        if not src_lst:
+            return None
+        src_side = (src or "LEFT").upper()
+        dest_side = (dest or "RIGHT").upper()
+        item = src_lst.pop() if src_side == "RIGHT" else src_lst.pop(0)
+        if not src_lst:
+            self.lists.pop(first_list, None)
+        dst_lst = self.lists.setdefault(second_list, [])
+        if dest_side == "LEFT":
+            dst_lst.insert(0, item)
+        else:
+            dst_lst.append(item)
+        return item
+
+    async def rpoplpush(self, src: str, dst: str) -> Any:
+        return await self.lmove(src, dst, "RIGHT", "LEFT")
+
+    async def lindex(self, key: str, index: int) -> Any:
+        lst = self.lists.get(key, [])
+        if -len(lst) <= index < len(lst):
+            return lst[index]
+        return None
 
     async def lrange(self, key: str, start: int, stop: int) -> list[Any]:
         lst = self.lists.get(key, [])
@@ -203,7 +272,11 @@ class FakeCoordinatorRedis:
 
     async def ltrim(self, key: str, start: int, stop: int) -> bool:
         lst = self.lists.get(key, [])
-        self.lists[key] = lst[start:] if stop == -1 else lst[start: stop + 1]
+        trimmed = lst[start:] if stop == -1 else lst[start: stop + 1]
+        if trimmed:
+            self.lists[key] = trimmed
+        else:
+            self.lists.pop(key, None)
         return True
 
     async def llen(self, key: str) -> int:
@@ -213,12 +286,19 @@ class FakeCoordinatorRedis:
         lst = self.lists.get(key, [])
         removed = 0
         new_lst = []
-        for item in lst:
-            if item == value and (count == 0 or removed < count):
+        target_limit = abs(count)
+        iter_items = reversed(lst) if count < 0 else lst
+        for item in iter_items:
+            if item == value and (count == 0 or removed < target_limit):
                 removed += 1
             else:
                 new_lst.append(item)
-        self.lists[key] = new_lst
+        if count < 0:
+            new_lst.reverse()
+        if new_lst:
+            self.lists[key] = new_lst
+        else:
+            self.lists.pop(key, None)
         return removed
 
     async def eval(self, script: str, numkeys: int, *args: Any) -> Any:
@@ -249,28 +329,32 @@ class FakeCoordinatorRedis:
                 batch["user_id"] = uid
             processed_map = batch.setdefault("processed_scan_ids", {})
             results_list = batch.setdefault("results", [])
-            if scan_id and scan_id in processed_map:
-                if not is_fail and res_json:
-                    dec = json.loads(res_json)
-                    for idx, prev in enumerate(results_list):
-                        if isinstance(prev, dict) and prev.get("scan_id") == scan_id:
-                            results_list[idx] = dec
-                            break
+            prev_state = processed_map.get(scan_id) if scan_id else None
+            if scan_id and prev_state is not None:
+                if not (prev_state == "failed" and not is_fail):
+                    return (
+                        raw.decode("utf-8")
+                        if isinstance(raw, (bytes, bytearray))
+                        else (raw if isinstance(raw, str) else json.dumps(batch))
+                    )
+                batch["failed_modules"] = max(0, int(batch.get("failed_modules", 0)) - 1)
+
+            if scan_id:
+                processed_map[scan_id] = "failed" if is_fail else "completed"
+            if is_fail:
+                batch["failed_modules"] = int(batch.get("failed_modules", 0)) + 1
+                if err_msg:
+                    batch.setdefault("errors", []).append(err_msg)
             else:
-                if scan_id:
-                    processed_map[scan_id] = "failed" if is_fail else "completed"
-                if is_fail:
-                    batch["failed_modules"] = int(batch.get("failed_modules", 0)) + 1
-                    if err_msg:
-                        batch.setdefault("errors", []).append(err_msg)
-                else:
-                    batch["completed_modules"] = int(batch.get("completed_modules", 0)) + 1
-                    if res_json:
-                        results_list.append(json.loads(res_json))
+                batch["completed_modules"] = int(batch.get("completed_modules", 0)) + 1
+                if res_json:
+                    results_list.append(json.loads(res_json))
             batch["updated_at"] = now_iso
             total = int(batch.get("total_modules", 1))
-            if (int(batch.get("completed_modules", 0)) + int(batch.get("failed_modules", 0))) >= total and total > 0:
-                batch["status"] = "COMPLETED"
+            completed = int(batch.get("completed_modules", 0))
+            failed = int(batch.get("failed_modules", 0))
+            if (completed + failed) >= total and total > 0:
+                batch["status"] = "COMPLETED_WITH_ERRORS" if failed > 0 else "COMPLETED"
             encoded = json.dumps(batch)
             await self.set(batch_key, encoded, ex=int(ttl_str or 86400))
             return encoded
@@ -349,6 +433,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         self._orig_res_redis = gateway_module.resolver.redis_client
         self._orig_lock_redis = gateway_module.lock_manager.redis_client
         self._orig_oauth_redis = auth_module._OAUTH_REDIS_CLIENT
+        self._orig_auth_redis = auth_module._AUTH_REDIS_CLIENT
         self._orig_worker_reg_redis = worker_module.registry.redis_client
         self._orig_ring_redis = ring_buffer_handler._redis_provider
 
@@ -362,6 +447,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         gateway_module.resolver.redis_client = self._orig_res_redis
         gateway_module.lock_manager.redis_client = self._orig_lock_redis
         auth_module._OAUTH_REDIS_CLIENT = self._orig_oauth_redis
+        auth_module.set_auth_redis_client(self._orig_auth_redis)
         worker_module.registry.redis_client = self._orig_worker_reg_redis
         ring_buffer_handler.set_redis_provider(self._orig_ring_redis)
         self._reset_shared_state()
@@ -371,8 +457,14 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         _SHARED_LOCAL_TASK_QUEUE.clear()
         _SHARED_LOCAL_RAW_STORAGE.clear()
         _SHARED_LOCAL_BATCH_STORE.clear()
+        _SHARED_LOCAL_PROCESSING_QUEUES.clear()
+        _SHARED_LOCAL_INFLIGHT_TASKS.clear()
+        _SHARED_LOCAL_DLQ.clear()
+        _SHARED_LOCAL_QUEUE_METRICS.clear()
+        _SHARED_LOCAL_QUEUE_METRICS["recovered_tasks_count"] = 0
         auth_module._OAUTH_STATES.clear()
         auth_module._REVOKED_TOKENS.clear()
+        auth_module._LOCAL_OAUTH_TOKEN_STORE.clear()
         auth_module._memory_repo._users_by_id.clear()
         auth_module._memory_repo._email_to_id.clear()
         auth_module._memory_repo._seed_default_operator()
@@ -459,6 +551,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
 
         coord_redis = FakeCoordinatorRedis()
         auth_module._OAUTH_REDIS_CLIENT = coord_redis
+        auth_module.set_auth_redis_client(coord_redis)
         gateway_module.resolver.redis_client = coord_redis
 
         # 0. OAuth mock MUST be disabled by default (bypass attempt fails with 503)
@@ -682,6 +775,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
                 return
 
         coord_redis = FakeCoordinatorRedis()
+        auth_module.set_auth_redis_client(coord_redis)
         gateway_module.resolver.redis_client = coord_redis
         worker_module.registry.redis_client = coord_redis
 
@@ -817,6 +911,7 @@ class TestE2ESystemConsolidation(unittest.TestCase):
                 return
 
         coord_redis = FakeCoordinatorRedis()
+        auth_module.set_auth_redis_client(coord_redis)
         gateway_module.resolver.redis_client = coord_redis
         ring_buffer_handler.set_redis_provider(lambda: coord_redis)
         ring_buffer_handler.clear()
@@ -835,6 +930,9 @@ class TestE2ESystemConsolidation(unittest.TestCase):
 
         el1 = worker_module.LeaderElectionManager(reg1)
         el2 = worker_module.LeaderElectionManager(reg2)
+        c1 = WorkerTaskConsumer(node_id="worker-1", aws_ingestion_enabled=False, bucket_name=gateway_module.BUCKET_NAME)
+        c1.redis_client = coord_redis
+        c1._s3_client = self.fake_s3
         c2 = WorkerTaskConsumer(node_id="worker-2", aws_ingestion_enabled=False, bucket_name=gateway_module.BUCKET_NAME)
         c2.redis_client = coord_redis
         c2._s3_client = self.fake_s3
@@ -886,27 +984,66 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         self.assertEqual(up.status_code, 202)
         batch_id = up.json()["batch_id"]
 
-        # Worker-1 pops task 1 and crashes before processing it; task 2 remains for Worker-2
-        in_flight_raw = asyncio.run(coord_redis.lpop("luminapv:queue:tasks"))
+        # Worker-1 atomically claims task 1 via LMOVE -> processing:worker-1 and crashes before processing it;
+        # Worker-2 drains task 2 normally while task 1 stays orphaned with inflight metadata
+        in_flight_raw = asyncio.run(c1._atomic_move_redis_task(coord_redis))
         self.assertIsNotNone(in_flight_raw)
+        crashed_task = json.loads(in_flight_raw.decode("utf-8") if isinstance(in_flight_raw, (bytes, bytearray)) else in_flight_raw)
+        asyncio.run(c1._register_inflight_task(crashed_task, use_redis=True))
+        self.assertEqual(asyncio.run(coord_redis.llen("luminapv:queue:processing:worker-1")), 1)
+        self.assertEqual(asyncio.run(coord_redis.exists(c1.inflight_key(crashed_task["scan_id"]))), 1)
+
         self.assertTrue(asyncio.run(c2.poll_and_process_one()))
 
         # Abrupt crash of worker-1: expire heartbeat and leader lease in Redis
         coord_redis.force_expire("luminapv:services:vision-worker:worker-1")
         coord_redis.force_expire("luminapv:leader")
 
-        # Worker-2 detects lost leader, assumes leadership (term > term1), and completes recovered task 1
+        # Worker-2 detects lost leader, assumes leadership (term > term1), and reaps worker-1's orphaned task
         new_el = asyncio.run(el2.elect_or_renew())
         self.assertEqual(new_el["role"], "LEADER")
         self.assertEqual(new_el["leader_id"], "worker-2")
         self.assertGreater(new_el["term"], term1)
 
-        crashed_task = json.loads(in_flight_raw)
-        asyncio.run(coord_redis.rpush("luminapv:queue:tasks", in_flight_raw))
+        reap_res = asyncio.run(c2.reap_orphaned_tasks())
+        self.assertEqual(reap_res, {"inspected": 1, "requeued": 1, "moved_to_dlq": 0})
+        self.assertEqual(asyncio.run(coord_redis.llen("luminapv:queue:processing:worker-1")), 0)
+        self.assertEqual(asyncio.run(coord_redis.exists(c1.inflight_key(crashed_task["scan_id"]))), 0)
+        self.assertEqual(asyncio.run(coord_redis.llen("luminapv:queue:tasks")), 1)
+        recovered_raw = asyncio.run(coord_redis.lrange("luminapv:queue:tasks", 0, 0))[0]
+        recovered_task = json.loads(recovered_raw.decode("utf-8") if isinstance(recovered_raw, (bytes, bytearray)) else recovered_raw)
+        self.assertEqual(recovered_task["attempt"], 2)
+        self.assertEqual(recovered_task["recovered_from_node"], "worker-1")
+        self.assertEqual(recovered_task["recovered_by_leader"], "worker-2")
+
+        # Worker-2 consumes the re-enqueued task via LMOVE and completes it
         self.assertTrue(asyncio.run(c2.poll_and_process_one()))
 
         # Simulate duplicate redelivery of same scan_id: Lua script MUST deduplicate and keep completed_modules == 2
-        self.assertTrue(asyncio.run(c2.process_task_payload(crashed_task)))
+        self.assertTrue(asyncio.run(c2.process_task_payload(recovered_task)))
+
+        # Verify FakeCoordinatorRedis.eval mirrors COMPLETED_WITH_ERRORS + DLQ promotion ("failed" -> "completed")
+        promo_bid = "batch-e2e-dlq-promo"
+        asyncio.run(coord_redis.set(f"luminapv:batch:{promo_bid}", json.dumps({
+            "batch_id": promo_bid,
+            "user_id": "anonymous",
+            "total_modules": 1,
+            "completed_modules": 0,
+            "failed_modules": 0,
+            "status": "PROCESSING",
+            "results": [],
+            "errors": [],
+            "processed_scan_ids": {},
+        })))
+        asyncio.run(c2.update_batch_tracker(promo_bid, None, is_failure=True, error_msg="dlq test", scan_id="scan-promo-1"))
+        b_err = json.loads(asyncio.run(coord_redis.get(f"luminapv:batch:{promo_bid}")))
+        self.assertEqual(b_err["status"], "COMPLETED_WITH_ERRORS")
+        self.assertEqual(b_err["failed_modules"], 1)
+        asyncio.run(c2.update_batch_tracker(promo_bid, {"scan_id": "scan-promo-1", "status": "PASS"}, is_failure=False, scan_id="scan-promo-1"))
+        b_ok = json.loads(asyncio.run(coord_redis.get(f"luminapv:batch:{promo_bid}")))
+        self.assertEqual(b_ok["status"], "COMPLETED")
+        self.assertEqual(b_ok["failed_modules"], 0)
+        self.assertEqual(b_ok["completed_modules"], 1)
 
         poll = self.gateway_client.get(f"/api/v1/batches/{batch_id}")
         self.assertEqual(poll.status_code, 200)
