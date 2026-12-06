@@ -771,17 +771,33 @@ function formatHistoryTimestamp(isoStr) {
 }
 
 function renderHistory() {
-  var h = state.history || { items: [], loading: false, error: null, selectedItem: null };
+  var h = state.history || { items: [], batches: [], loading: false, error: null, selectedItem: null };
   var a = state.auth || {};
   var grid = $("#historyGrid");
+  var batchesHost = $("#historyBatchesList");
   var tabCount = $("#historyTabCount");
   var prefixBadge = $("#historyPrefixBadge");
   var statusLabel = $("#historyStatusLabel");
   var refreshBtn = $("#historyRefreshBtn");
 
   var items = Array.isArray(h.items) ? h.items : [];
+  var batches = Array.isArray(h.batches) ? h.batches : [];
   if (tabCount) {
     tabCount.textContent = String(items.length);
+  }
+
+  if (batchesHost) {
+    if (!a.authenticated || !batches.length) {
+      batchesHost.innerHTML = "";
+    } else {
+      batchesHost.innerHTML = batches.map(function(b) {
+        var modCount = Array.isArray(b.modules) ? b.modules.length : (+b.total_modules || 0);
+        return '<div class="batch-row">' +
+          '<div class="batch-row-meta"><strong>' + esc(b.batch_id) + '</strong><span>' + esc(b.status || "PROCESSING") + '</span><span>' + modCount + ' módulo(s)</span><span>' + esc(formatHistoryTimestamp(b.updated_at || b.created_at)) + '</span></div>' +
+          '<button type="button" class="btn batch-load-btn" data-load-batch="' + esc(b.batch_id) + '">Recarregar Lote</button>' +
+        '</div>';
+      }).join("");
+    }
   }
 
   if (prefixBadge) {
@@ -909,15 +925,31 @@ function renderAuthUI() {
 
   if (badge) {
     if (a.authenticated && a.user) {
+      var prov = a.user.auth_provider ? String(a.user.auth_provider).toUpperCase() : "CONTA";
+      var labelPrefix = (prov === "GITHUB" || prov === "GOOGLE") ? prov : "CONTA";
+      var rawAvatar = a.user.avatar_url ? String(a.user.avatar_url).trim() : "";
+      var safeAvatar = /^https?:\/\//i.test(rawAvatar) ? rawAvatar : "";
+      var avatarHtml = safeAvatar
+        ? '<img class="auth-avatar" width="16" height="16" src="' + esc(safeAvatar) + '" alt="Avatar de ' + esc(a.user.name || a.user.email) + '" />'
+        : "";
       badge.className = "tag-auth-ok";
-      badge.textContent = "CONTA: " + (a.user.name || a.user.email);
-      badge.title = "Autenticado como " + a.user.email + " · Sincronização S3 ativa";
+      badge.innerHTML = avatarHtml + '<span>' + esc(labelPrefix + ": " + (a.user.name || a.user.email)) + '</span>';
+      badge.title = "Autenticado como " + a.user.email + " (" + labelPrefix + ") · Sincronização S3 ativa";
+      var avEl = badge.querySelector("img.auth-avatar");
+      if (avEl) {
+        avEl.addEventListener("error", function() { avEl.hidden = true; });
+      }
     } else {
       badge.className = "tag-replica";
       badge.textContent = "MODO LOCAL · NÃO LOGADO";
       badge.title = "Imagens salvas apenas localmente. Faça login para salvar no Amazon S3.";
     }
   }
+
+  var oauthGhBtn = $("#oauthGithubBtn");
+  var oauthGgBtn = $("#oauthGoogleBtn");
+  if (oauthGhBtn) oauthGhBtn.disabled = !!a.loading;
+  if (oauthGgBtn) oauthGgBtn.disabled = !!a.loading;
 
   if (btnLabel) {
     btnLabel.textContent = (a.authenticated && a.user) ? "Sair" : "Entrar";

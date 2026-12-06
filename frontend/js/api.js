@@ -376,7 +376,11 @@ function pollBatchAsync(batchId, pollUrl, t0) {
 
     function doPoll() {
       attempts++;
-      fetch(pollUrl)
+      var pollHeaders = {};
+      if (state.auth && state.auth.token) {
+        pollHeaders["Authorization"] = "Bearer " + state.auth.token;
+      }
+      fetch(pollUrl, { headers: pollHeaders })
         .then(function(r) {
           if (!r.ok) {
             throw new Error("HTTP " + r.status + " ao consultar lote " + batchId);
@@ -406,6 +410,7 @@ function pollBatchAsync(batchId, pollUrl, t0) {
             pollClusterStatus();
             if (state.auth && state.auth.authenticated && typeof fetchUserHistory === "function") {
               fetchUserHistory();
+              if (typeof fetchUserBatches === "function") fetchUserBatches();
             }
             resolve(bData);
           } else {
@@ -694,6 +699,7 @@ function clearAuthSession() {
   state.auth.error = null;
   if (state.history) {
     state.history.items = [];
+    state.history.batches = [];
     state.history.loading = false;
     state.history.error = null;
     state.history.selectedItem = null;
@@ -785,6 +791,64 @@ function authRegister(name, email, password, passwordConfirm) {
     });
 }
 
+function authOAuthLogin(provider) {
+  var prov = String(provider || "").toLowerCase();
+  var prefix = (typeof OAUTH_ENDPOINT_PREFIX !== "undefined") ? OAUTH_ENDPOINT_PREFIX : "/api/v1/auth/oauth";
+  state.auth.loading = true;
+  state.auth.error = null;
+  if (typeof renderAuthUI === "function") renderAuthUI();
+
+  log("req", "GET " + prefix + "/" + prov + "/authorize · Iniciando fluxo OAuth 2.0 + PKCE");
+  return fetch(prefix + "/" + encodeURIComponent(prov) + "/authorize?ui_redirect=true", {
+    method: "GET",
+    credentials: "same-origin",
+    cache: "no-store"
+  })
+    .then(function(res) {
+      return res.json().catch(function() { return {}; }).then(function(body) {
+        if (!res.ok) {
+          throw new Error((body && body.detail) ? String(body.detail) : ("Falha OAuth (" + prov + " HTTP " + res.status + ")"));
+        }
+        return body;
+      });
+    })
+    .then(function(authData) {
+      if (authData && authData.mock_enabled && authData.mock_callback_url) {
+        return fetch(authData.mock_callback_url, {
+          method: "GET",
+          headers: { "Accept": "application/json" },
+          credentials: "same-origin",
+          cache: "no-store"
+        }).then(function(cbRes) {
+          return cbRes.json().catch(function() { return {}; }).then(function(cbBody) {
+            if (!cbRes.ok) {
+              throw new Error((cbBody && cbBody.detail) ? String(cbBody.detail) : ("Falha no callback OAuth HTTP " + cbRes.status));
+            }
+            state.auth.loading = false;
+            saveAuthSession(cbBody.access_token, cbBody.user);
+            log("ok", "Login federado OAuth 2.0 (" + prov.toUpperCase() + ") concluído: " + cbBody.user.email);
+            live("Sessão OAuth iniciada como " + cbBody.user.name);
+            if (typeof closeAuthModal === "function") closeAuthModal();
+            syncAndLoadUserHistory();
+            return cbBody;
+          });
+        });
+      }
+      if (authData && authData.authorization_url) {
+        window.location.href = authData.authorization_url;
+        return authData;
+      }
+      throw new Error("URL de autorização OAuth não retornada pelo gateway.");
+    })
+    .catch(function(err) {
+      state.auth.loading = false;
+      state.auth.error = (err && err.message) ? err.message : "Erro ao autenticar via OAuth 2.0.";
+      log("error", "Falha OAuth 2.0 (" + prov + "): " + state.auth.error);
+      if (typeof renderAuthUI === "function") renderAuthUI();
+      throw err;
+    });
+}
+
 function authLogout() {
   var tok = state.auth.token;
   var prevEmail = state.auth.user ? state.auth.user.email : "usuário";
@@ -806,7 +870,8 @@ function authLogout() {
   if (!tok) return Promise.resolve();
   return fetch(AUTH_LOGOUT_ENDPOINT, {
     method: "POST",
-    headers: { "Authorization": "Bearer " + tok }
+    headers: { "Authorization": "Bearer " + tok },
+    credentials: "same-origin"
   }).catch(function() {
     // Graceful cleanup even if backend is offline
     return null;
@@ -822,9 +887,36 @@ function authVerifySession() {
     if (rawUser) savedUser = JSON.parse(rawUser);
   } catch (e) {}
 
-  if (!savedToken) {
-    clearAuthSession();
-    return Promise.resolve(null);
+  var pendingOAuth = !!(state.auth && state.auth.oauthCallbackPending);
+  if (state.auth) state.auth.oauthCallbackPending = false;
+
+  if (pendingOAuth || !savedToken) {
+    var sessionUrl = (typeof AUTH_SESSION_ENDPOINT !== "undefined") ? AUTH_SESSION_ENDPOINT : "/api/v1/auth/session";
+    return fetch(sessionUrl, {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store"
+    })
+      .then(function(res) {
+        if (!res.ok) {
+          clearAuthSession();
+          return null;
+        }
+        return res.json();
+      })
+      .then(function(sessionBody) {
+        if (sessionBody && sessionBody.access_token && sessionBody.user && sessionBody.user.email) {
+          saveAuthSession(sessionBody.access_token, sessionBody.user);
+          syncAndLoadUserHistory();
+          return sessionBody.user;
+        }
+        clearAuthSession();
+        return null;
+      })
+      .catch(function() {
+        clearAuthSession();
+        return null;
+      });
   }
 
   state.auth.token = savedToken;
@@ -835,6 +927,7 @@ function authVerifySession() {
   return fetch(AUTH_ME_ENDPOINT, {
     method: "GET",
     headers: { "Authorization": "Bearer " + savedToken },
+    credentials: "same-origin",
     cache: "no-store"
   })
     .then(function(res) {
@@ -902,6 +995,7 @@ function syncAndLoadUserHistory() {
     state.history.items = list;
     state.history.loading = false;
     state.history.error = null;
+    if (typeof fetchUserBatches === "function") fetchUserBatches();
     if (typeof renderHistory === "function") renderHistory();
 
     // Populate the main client interface (Explorer, Optical Viewport, Inspector, JSON Payload)
@@ -915,6 +1009,65 @@ function syncAndLoadUserHistory() {
     }
     return list;
   });
+}
+
+function fetchUserBatches(limit) {
+  if (!state.auth || !state.auth.authenticated || !state.auth.token) {
+    if (state.history) state.history.batches = [];
+    if (typeof renderHistory === "function") renderHistory();
+    return Promise.resolve([]);
+  }
+  var endpoint = (typeof USER_BATCHES_ENDPOINT !== "undefined") ? USER_BATCHES_ENDPOINT : "/api/v1/user/batches";
+  return fetch(endpoint + "?limit=" + encodeURIComponent(limit || 25), {
+    method: "GET",
+    headers: { "Authorization": "Bearer " + state.auth.token },
+    cache: "no-store"
+  })
+    .then(function(res) {
+      if (!res.ok) return { batches: [] };
+      return res.json();
+    })
+    .then(function(body) {
+      var list = (body && Array.isArray(body.batches)) ? body.batches : [];
+      if (state.history) state.history.batches = list;
+      if (typeof renderHistory === "function") renderHistory();
+      return list;
+    })
+    .catch(function() {
+      return [];
+    });
+}
+
+function loadPersistedBatch(batchId) {
+  if (!batchId || !state.auth || !state.auth.token) return Promise.resolve(null);
+  var endpoint = (typeof USER_BATCHES_ENDPOINT !== "undefined") ? USER_BATCHES_ENDPOINT : "/api/v1/user/batches";
+  return fetch(endpoint + "/" + encodeURIComponent(batchId), {
+    method: "GET",
+    headers: { "Authorization": "Bearer " + state.auth.token },
+    cache: "no-store"
+  })
+    .then(function(res) {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    })
+    .then(function(batch) {
+      var mods = Array.isArray(batch.modules) ? batch.modules : [];
+      if (!mods.length) {
+        log("warn", "Lote " + batchId + " ainda não possui módulos concluídos para carregar no inspetor.");
+        return batch;
+      }
+      ingestPayload(
+        { modules: mods, batch_summary: batch.batch_summary },
+        "Lote S3 " + batchId,
+        { replace: true }
+      );
+      log("ok", "Lote persistido " + batchId + " restaurado com " + mods.length + " módulo(s) sem reprocessamento.");
+      return batch;
+    })
+    .catch(function(err) {
+      log("error", "Falha ao recarregar lote " + batchId + ": " + (err && err.message ? err.message : "erro"));
+      return null;
+    });
 }
 
 function fetchUserHistory(limit) {

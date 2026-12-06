@@ -1419,3 +1419,79 @@ canvas.dist {
   color: var(--defect-ink);
   border-color: var(--defect);
 }
+
+.auth-avatar {
+  width: 16px;
+  height: 16px;
+  border-radius: 2px;
+  border: 1px solid var(--border-strong);
+  object-fit: cover;
+  display: inline-block;
+}
+
+.oauth-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.oauth-sep {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.oauth-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.oauth-btn {
+  justify-content: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.batches-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.batches-strip:empty {
+  display: none;
+}
+
+.batch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  flex-wrap: wrap;
+}
+
+.batch-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted2);
+  flex-wrap: wrap;
+}
+
+@media (max-width: 820px) {
+  .oauth-grid {
+    grid-template-columns: 1fr;
+  }
+  .oauth-btn,
+  .batch-load-btn {
+    min-height: 44px;
+  }
+}

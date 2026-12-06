@@ -33,11 +33,13 @@ var state = {
     user: null,
     authenticated: false,
     loading: false,
+    oauthCallbackPending: false,
     mode: "login",
     error: null
   },
   history: {
     items: [],
+    batches: [],
     loading: false,
     error: null,
     selectedItem: null
