@@ -20,12 +20,13 @@ import logging
 import os
 from pathlib import Path
 import socket
+import time
 from typing import Any, Dict, List, Optional, Annotated
 import uuid
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
@@ -35,16 +36,43 @@ try:
     from node1_gateway.auth import auth_router, verify_optional_or_enforced_auth, has_scope, UserRecord
     from node1_gateway.history import history_router, history_service
     from node1_gateway.sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
+    from node1_gateway.observability import (
+        LOGS_REDIS_KEY,
+        configure_structured_logging,
+        correlation_context,
+        emit_event,
+        filter_log_entries,
+        format_prometheus_metrics,
+        get_correlation_id,
+        metrics_collector,
+        new_correlation_id,
+        ring_buffer_handler,
+    )
 except ImportError:
     from auth import auth_router, verify_optional_or_enforced_auth, has_scope, UserRecord
     from history import history_router, history_service
     from sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
+    from observability import (
+        LOGS_REDIS_KEY,
+        configure_structured_logging,
+        correlation_context,
+        emit_event,
+        filter_log_entries,
+        format_prometheus_metrics,
+        get_correlation_id,
+        metrics_collector,
+        new_correlation_id,
+        ring_buffer_handler,
+    )
 
 try:
     from node2_worker.sqs_task_consumer import (
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
         _SHARED_LOCAL_BATCH_STORE,
+        _SHARED_INFLIGHT_TASKS,
+        _SHARED_DLQ_TASKS,
+        get_active_learning_queue_items,
     )
 except ImportError:
     try:
@@ -52,17 +80,25 @@ except ImportError:
             _SHARED_LOCAL_RAW_STORAGE,
             _SHARED_LOCAL_TASK_QUEUE,
             _SHARED_LOCAL_BATCH_STORE,
+            _SHARED_INFLIGHT_TASKS,
+            _SHARED_DLQ_TASKS,
+            get_active_learning_queue_items,
         )
     except ImportError:
         _SHARED_LOCAL_RAW_STORAGE = {}
         _SHARED_LOCAL_TASK_QUEUE = []
         _SHARED_LOCAL_BATCH_STORE = {}
+        _SHARED_INFLIGHT_TASKS = {}
+        _SHARED_DLQ_TASKS = []
+        def get_active_learning_queue_items(limit: int = 100, offset: int = 0) -> Dict[str, Any]:
+            return {"total": 0, "limit": limit, "offset": offset, "items": []}
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] [node1-gateway] %(message)s"
 )
 logger = logging.getLogger("node1_gateway")
+configure_structured_logging("node1_gateway", "gateway-1")
 
 # -----------------------------------------------------------------------------
 # Configuration: Service Discovery, Routing, AWS and Distributed Locks
@@ -363,6 +399,7 @@ class ServiceCatalogResolver:
 
 lock_manager = DistributedLockManager(REDIS_URL)
 resolver = ServiceCatalogResolver(REDIS_URL, WORKER_SERVICE_URL, WORKER_SERVICE_NAME)
+ring_buffer_handler.set_redis_provider(lambda: resolver.redis_client)
 
 
 @asynccontextmanager
@@ -398,6 +435,18 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def correlation_id_and_metrics_middleware(request: Request, call_next):
+    incoming_cid = request.headers.get("X-Correlation-ID") or new_correlation_id()
+    t0 = time.perf_counter()
+    with correlation_context(correlation_id=incoming_cid, service="node1_gateway"):
+        response = await call_next(request)
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    metrics_collector.record_http_request(response.status_code, latency_ms)
+    response.headers["X-Correlation-ID"] = incoming_cid
+    return response
 
 app.include_router(auth_router)
 app.include_router(history_router)
@@ -594,7 +643,14 @@ async def dispatch_module_to_worker(
                 f"Dispatching '{filename}' to worker at {url} "
                 f"(attempt {attempt_idx + 1}/{len(candidates)})"
             )
-            response = await client.post(url, files=files)
+            cid = get_correlation_id()
+            if cid:
+                try:
+                    response = await client.post(url, files=files, headers={"X-Correlation-ID": cid})
+                except TypeError:
+                    response = await client.post(url, files=files)
+            else:
+                response = await client.post(url, files=files)
 
             if response.status_code == 422:
                 err_body = response.json() if response.headers.get("content-type", "").startswith("application/json") else response.text
@@ -663,8 +719,20 @@ async def analyze_bulk(
     total_modules = len(files)
     user_id = current_user.user_id if current_user else "anonymous"
     is_authenticated = bool(current_user and user_id != "anonymous")
+    cid = get_correlation_id() or new_correlation_id()
 
-    logger.info(f"Ingesting asynchronous batch '{batch_id}' with {total_modules} module scans...")
+    metrics_collector.record_batch_queued()
+    emit_event(
+        logger,
+        "INFO",
+        "BATCH_INGESTED",
+        f"Ingesting asynchronous batch '{batch_id}' with {total_modules} module scans...",
+        batch_id=batch_id,
+        user_id=user_id,
+        correlation_id=cid,
+        service="node1_gateway",
+        node_id="gateway-1",
+    )
 
     client = await resolver.get_client()
 
@@ -672,6 +740,7 @@ async def analyze_bulk(
     initial_tracker = {
         "batch_id": batch_id,
         "user_id": user_id,
+        "correlation_id": cid,
         "total_modules": total_modules,
         "completed_modules": 0,
         "failed_modules": 0,
@@ -743,7 +812,8 @@ async def analyze_bulk(
             "s3_image_key": s3_image_key,
             "user_image_key": user_image_key,
             "content_sha256": content_sha256,
-            "user_id": user_id
+            "user_id": user_id,
+            "correlation_id": cid,
         }
 
         # Publish to AWS SQS if client is active
@@ -999,6 +1069,129 @@ async def trigger_cluster_election(
         "previous_leader": previous_leader,
         "message": "Leader lease relinquished, failover election triggered across active workers."
     }
+
+
+@app.get("/api/v1/health/detailed", tags=["Observability"])
+async def get_detailed_health():
+    """Detailed healthcheck of Gateway, Redis (PING latency), active Workers, S3 and SQS."""
+    redis_info: Dict[str, Any] = {"status": "FALLBACK_MEMORY", "latency_ms": None}
+    client = await resolver.get_client()
+    if client is not None:
+        t0 = time.perf_counter()
+        try:
+            pong = await client.ping()
+            lat = round((time.perf_counter() - t0) * 1000.0, 2)
+            redis_info = {"status": "UP" if pong else "DEGRADED", "latency_ms": lat}
+        except Exception as exc:
+            redis_info = {"status": "DOWN", "latency_ms": None, "error": type(exc).__name__}
+
+    nodes = await resolver.resolve_instances()
+    overall = "healthy" if nodes else "degraded"
+    return {
+        "status": overall,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "correlation_id": get_correlation_id(),
+        "gateway": {"status": "UP", "service": "node1_gateway"},
+        "redis": redis_info,
+        "workers": nodes,
+        "storage_s3": {
+            "enabled": bool(s3_client is not None),
+            "bucket": BUCKET_NAME,
+            "region": AWS_REGION,
+        },
+        "sqs_queue": {
+            "enabled": AWS_INGESTION_ENABLED,
+            "queue_url": QUEUE_URL,
+            "audit_consumer": sqs_consumer.get_stats(),
+        },
+    }
+
+
+@app.get("/api/v1/metrics", tags=["Observability"])
+async def get_system_metrics(format: Optional[str] = Query(default="json")):
+    """Consolidated runtime metrics (batches, inference stage latencies, queues, cache hit rate)."""
+    pending = len(_SHARED_LOCAL_TASK_QUEUE)
+    inflight = len(_SHARED_INFLIGHT_TASKS)
+    dlq = len(_SHARED_DLQ_TASKS)
+    client = await resolver.get_client()
+    if client is not None:
+        try:
+            r_pend = await client.llen("luminapv:queue:tasks")
+            pending = max(pending, int(r_pend or 0))
+            r_dlq = await client.llen("luminapv:queue:dlq")
+            dlq = max(dlq, int(r_dlq or 0))
+            worker_ids = await client.smembers("luminapv:queue:processing:workers")
+            if worker_ids:
+                r_inf = 0
+                for wid in worker_ids:
+                    r_inf += int(await client.llen(f"luminapv:queue:processing:{wid}") or 0)
+                inflight = max(inflight, r_inf)
+        except Exception:
+            pass
+
+    snap = metrics_collector.snapshot(queue_pending=pending, queue_inflight=inflight, queue_dlq=dlq)
+    if (format or "").strip().lower() == "prometheus":
+        return PlainTextResponse(content=format_prometheus_metrics(snap), media_type="text/plain; version=0.0.4")
+    return snap
+
+
+@app.get("/api/v1/logs/recent", tags=["Observability"])
+async def get_recent_logs(
+    limit: int = Query(default=100, ge=1, le=200),
+    level: Optional[str] = Query(default=None),
+    correlation_id: Optional[str] = Query(default=None),
+    batch_id: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None),
+):
+    """Returns recent structured JSON logs from Redis ring buffer + local ring buffer."""
+    combined: List[Dict[str, Any]] = []
+    client = await resolver.get_client()
+    if client is not None:
+        try:
+            raw_list = await client.lrange(LOGS_REDIS_KEY, 0, LOGS_RING_BUFFER_SIZE - 1) if hasattr(client, "lrange") else []
+            for raw in raw_list or []:
+                try:
+                    entry = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                    if isinstance(entry, dict):
+                        combined.append(entry)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    local_entries = ring_buffer_handler.get_recent(limit=200)
+    seen = set()
+    merged: List[Dict[str, Any]] = []
+    for item in local_entries + combined:
+        key = (item.get("timestamp"), item.get("correlation_id"), item.get("event"), item.get("message"))
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    merged.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
+    filtered = filter_log_entries(
+        merged,
+        limit=limit,
+        level=level,
+        correlation_id=correlation_id,
+        batch_id=batch_id,
+        q=q,
+    )
+    return {"total": len(filtered), "items": filtered}
+
+
+@app.get("/api/v1/ai/active-learning/queue", tags=["AI & Active Learning"])
+async def gateway_active_learning_queue(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+):
+    """Exposes uncertain EL cell samples queued for human-in-the-loop Active Learning curation."""
+    if current_user is not None and not has_scope(current_user, "ai:curate"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permissão insuficiente para curadoria de Active Learning (requer escopo 'ai:curate')."
+        )
+    return get_active_learning_queue_items(limit=limit, offset=offset)
 
 
 if __name__ == "__main__":

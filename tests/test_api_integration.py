@@ -1642,6 +1642,101 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertFalse(any(b["batch_id"] == batch_id for b in list_b.json()["batches"]))
         self.mock_s3.generate_presigned_url.side_effect = None
 
+    # -------------------------------------------------------------------------
+    # Issue #35: Structured JSON Logs, Correlation ID & Observability Metrics
+    # -------------------------------------------------------------------------
+    def test_observability_correlation_id_propagation_json_logs_and_metrics(self):
+        """
+        Issue #35: Valida propagacao de X-Correlation-ID ponta a ponta
+        (Gateway -> Fila -> Worker), formato JSON estruturado dos logs,
+        /api/v1/logs/recent, /api/v1/health/detailed e /api/v1/metrics (JSON e Prometheus).
+        """
+        from node1_gateway.observability import json_formatter, ring_buffer_handler
+        import logging
+
+        ring_buffer_handler.clear()
+
+        img_path = self.fixtures_dir / "scan_module_6x10_pass.png"
+        with open(img_path, "rb") as f:
+            valid_bytes = f.read()
+
+        custom_cid = "corr-obs-issue35-abc"
+        up_resp = self.gateway_client.post(
+            "/api/v1/analyze/bulk",
+            files=[("files", ("obs_panel.png", valid_bytes, "image/png"))],
+            headers={"X-Correlation-ID": custom_cid},
+        )
+        self.assertEqual(up_resp.status_code, 202)
+        self.assertEqual(up_resp.headers.get("X-Correlation-ID"), custom_cid)
+        batch_id = up_resp.json()["batch_id"]
+
+        # Execute worker task consumer and ensure logs carry same correlation_id
+        did_work = asyncio.run(worker_module.task_consumer.poll_and_process_one())
+        self.assertTrue(did_work)
+
+        # Verify StructuredJsonFormatter produces valid JSON with required keys
+        sample_rec = logging.LogRecord(
+            name="node1_gateway",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="teste estruturado",
+            args=(),
+            exc_info=None,
+        )
+        sample_rec.correlation_id = custom_cid
+        sample_rec.latency_ms = 12.34
+        parsed_json = json.loads(json_formatter.format(sample_rec))
+        self.assertEqual(parsed_json["level"], "WARN")
+        self.assertEqual(parsed_json["correlation_id"], custom_cid)
+        self.assertEqual(parsed_json["latency_ms"], 12.34)
+        self.assertEqual(parsed_json["message"], "teste estruturado")
+        self.assertIn("timestamp", parsed_json)
+
+        # Query /api/v1/logs/recent filtered by correlation_id
+        logs_resp = self.gateway_client.get(
+            "/api/v1/logs/recent",
+            params={"correlation_id": custom_cid, "limit": 50},
+        )
+        self.assertEqual(logs_resp.status_code, 200)
+        log_items = logs_resp.json()["items"]
+        services_seen = {it.get("service") for it in log_items}
+        events_seen = {it.get("event") for it in log_items}
+        self.assertIn("node1_gateway", services_seen)
+        self.assertIn("node2_worker", services_seen)
+        self.assertIn("BATCH_INGESTED", events_seen)
+        self.assertIn("TASK_COMPLETED", events_seen)
+
+        # Verify detailed health endpoint
+        health_resp = self.gateway_client.get("/api/v1/health/detailed")
+        self.assertEqual(health_resp.status_code, 200)
+        h_data = health_resp.json()
+        self.assertIn("gateway", h_data)
+        self.assertIn("redis", h_data)
+        self.assertIn("workers", h_data)
+        self.assertIn("storage_s3", h_data)
+        self.assertIn("sqs_queue", h_data)
+
+        # Verify metrics JSON & Prometheus format
+        metrics_resp = self.gateway_client.get("/api/v1/metrics")
+        self.assertEqual(metrics_resp.status_code, 200)
+        m_data = metrics_resp.json()
+        self.assertGreaterEqual(m_data["batches"]["queued_total"], 1)
+        self.assertGreaterEqual(m_data["modules"]["processed_total"], 1)
+        self.assertIn("stages_avg_ms", m_data["inference_latency_ms"])
+        self.assertIn("queues", m_data)
+
+        prom_resp = self.gateway_client.get("/api/v1/metrics", params={"format": "prometheus"})
+        self.assertEqual(prom_resp.status_code, 200)
+        self.assertIn("luminapv_modules_processed_total", prom_resp.text)
+        self.assertIn("luminapv_inference_latency_avg_ms", prom_resp.text)
+
+        # Verify batch completed cleanly
+        b_poll = self.gateway_client.get(f"/api/v1/batches/{batch_id}")
+        self.assertEqual(b_poll.status_code, 200)
+        self.assertEqual(b_poll.json()["status"], "COMPLETED")
+        self.assertEqual(b_poll.json()["modules"][0].get("correlation_id"), custom_cid)
+
 
 if __name__ == "__main__":
     unittest.main()

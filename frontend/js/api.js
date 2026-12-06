@@ -251,12 +251,13 @@ function postBulk(files) {
     headers = undefined;
   }
 
-  log("req", "POST " + API_ENDPOINT + " · " + files.length + " arquivo(s) · Aquisição de locks distribuídos & balanceamento Round-Robin");
+  var clientCid = "corr-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+  log("req", "POST " + API_ENDPOINT + " · " + files.length + " arquivo(s) · X-Correlation-ID=" + clientCid);
   setStatusBar("busy");
 
   function doFetch(useBody, useHeaders) {
     var opts = { method: "POST", signal: ctrl.signal };
-    var mergedHeaders = {};
+    var mergedHeaders = { "X-Correlation-ID": clientCid };
     if (useHeaders) {
       Object.keys(useHeaders).forEach(function(k) { mergedHeaders[k] = useHeaders[k]; });
     }
@@ -284,7 +285,9 @@ function postBulk(files) {
     clearInterval(tick);
     onUpload(1);
     var status = res.status;
+    var serverCid = (res.headers && res.headers.get) ? (res.headers.get("X-Correlation-ID") || clientCid) : clientCid;
     $("#sbHttp").textContent = "HTTP " + status;
+    log("info", "Resposta gateway HTTP " + status + " · X-Correlation-ID=" + serverCid);
     return res.text().then(function(text) {
       if (!res.ok) {
         if ((status === 401 || status === 403) && typeof openAuthModal === "function") {
@@ -1174,4 +1177,33 @@ function deleteHistoricalModule(moduleId) {
       log("error", "Falha ao remover inspeção " + moduleId + " do histórico: " + (err && err.message ? err.message : "erro"));
       return false;
     });
+}
+
+/* ---------- observability monitoring & structured logs ---------- */
+function fetchObservabilityData() {
+  if (!state.obs) return Promise.resolve(null);
+  var hUrl = (typeof HEALTH_DETAILED_ENDPOINT !== "undefined") ? HEALTH_DETAILED_ENDPOINT : "/api/v1/health/detailed";
+  var mUrl = (typeof METRICS_ENDPOINT !== "undefined") ? METRICS_ENDPOINT : "/api/v1/metrics";
+  var lUrl = (typeof LOGS_RECENT_ENDPOINT !== "undefined") ? LOGS_RECENT_ENDPOINT : "/api/v1/logs/recent";
+  var params = ["limit=100"];
+  if (state.obs.levelFilter && state.obs.levelFilter !== "ALL") {
+    params.push("level=" + encodeURIComponent(state.obs.levelFilter));
+  }
+  if (state.obs.query && state.obs.query.trim()) {
+    params.push("q=" + encodeURIComponent(state.obs.query.trim()));
+  }
+
+  state.obs.loading = true;
+  return Promise.all([
+    fetch(hUrl, { cache: "no-store" }).then(function(r) { return r.ok ? r.json() : null; }).catch(function() { return null; }),
+    fetch(mUrl, { cache: "no-store" }).then(function(r) { return r.ok ? r.json() : null; }).catch(function() { return null; }),
+    fetch(lUrl + "?" + params.join("&"), { cache: "no-store" }).then(function(r) { return r.ok ? r.json() : { items: [] }; }).catch(function() { return { items: [] }; })
+  ]).then(function(results) {
+    state.obs.health = results[0];
+    state.obs.metrics = results[1];
+    state.obs.logs = (results[2] && Array.isArray(results[2].items)) ? results[2].items : [];
+    state.obs.loading = false;
+    if (typeof renderObservability === "function") renderObservability();
+    return state.obs;
+  });
 }

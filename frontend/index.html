@@ -184,6 +184,7 @@
         <button type="button" role="tab" id="tab-payload" aria-selected="true" aria-controls="dockPayload" data-tab="payload">Payload bruto</button>
         <button type="button" role="tab" id="tab-dist" aria-selected="false" aria-controls="dockDist" data-tab="dist">Distribuição de defeitos</button>
         <button type="button" role="tab" id="tab-topology" aria-selected="false" aria-controls="dockTopology" data-tab="topology">Topologia do cluster</button>
+        <button type="button" role="tab" id="tab-obs" aria-selected="false" aria-controls="dockObs" data-tab="obs">Monitoramento</button>
         <button type="button" role="tab" id="tab-history" aria-selected="false" aria-controls="dockHistory" data-tab="history">Histórico <span class="tab-badge mono" id="historyTabCount">0</span></button>
         <button type="button" role="tab" id="tab-log" aria-selected="false" aria-controls="dockLog" data-tab="log">Log do lote</button>
       </div>
@@ -268,6 +269,39 @@
       </div>
       <div id="dockLog" role="tabpanel" aria-labelledby="tab-log" hidden>
         <div class="log" id="logOut"></div>
+      </div>
+      <div id="dockObs" role="tabpanel" aria-labelledby="tab-obs" hidden>
+        <div class="obs-panel" id="obsPanel">
+          <div class="obs-subsystems" id="obsSubsystems"></div>
+          <div class="obs-metrics-row" id="obsMetricsRow"></div>
+          <div class="obs-toolbar">
+            <div class="seg obs-levels" role="group" aria-label="Filtrar logs estruturados por nível">
+              <button type="button" data-obs-level="ALL" aria-pressed="true">TODOS</button>
+              <button type="button" data-obs-level="INFO" aria-pressed="false">INFO</button>
+              <button type="button" data-obs-level="WARN" aria-pressed="false">WARN</button>
+              <button type="button" data-obs-level="ERROR" aria-pressed="false">ERROR</button>
+            </div>
+            <input type="search" id="obsSearchInput" class="auth-input obs-search mono" placeholder="Buscar correlation_id ou batch_id..." aria-label="Buscar por correlation_id ou batch_id" />
+            <button type="button" class="btn" id="obsRefreshBtn" title="Atualizar telemetria e logs estruturados">Atualizar</button>
+          </div>
+          <div class="obs-logs-wrap">
+            <table class="topo-table obs-logs-tbl">
+              <thead>
+                <tr>
+                  <th>Timestamp</th>
+                  <th>Nível</th>
+                  <th>Serviço</th>
+                  <th>Correlation ID</th>
+                  <th>Latência</th>
+                  <th>Evento & Mensagem</th>
+                </tr>
+              </thead>
+              <tbody id="obsLogsBody">
+                <tr><td colspan="6" class="empty-mini">Aguardando eventos estruturados...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </div>
   </section>

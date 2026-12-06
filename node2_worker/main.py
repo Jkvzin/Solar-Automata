@@ -16,9 +16,10 @@ import json
 import logging
 import os
 import socket
+import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 import redis.asyncio as aioredis
 
@@ -29,14 +30,32 @@ try:
         WorkerTaskConsumer,
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
-        _SHARED_LOCAL_BATCH_STORE
+        _SHARED_LOCAL_BATCH_STORE,
+        get_active_learning_queue_items,
+    )
+    from node2_worker.observability import (
+        configure_structured_logging,
+        correlation_context,
+        emit_event,
+        metrics_collector,
+        new_correlation_id,
+        ring_buffer_handler,
     )
 except ImportError:
     from sqs_task_consumer import (
         WorkerTaskConsumer,
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
-        _SHARED_LOCAL_BATCH_STORE
+        _SHARED_LOCAL_BATCH_STORE,
+        get_active_learning_queue_items,
+    )
+    from observability import (
+        configure_structured_logging,
+        correlation_context,
+        emit_event,
+        metrics_collector,
+        new_correlation_id,
+        ring_buffer_handler,
     )
 
 logging.basicConfig(
@@ -520,9 +539,13 @@ class LeaderElectionManager:
                         self.role = "LEADER"
                         self.leader_id = self.node_id
                         self.elected_at = now_iso
-                        logger.info(
-                            f"[{self.node_id}] ELEITO LÍDER do cluster LuminaPV! "
-                            f"(Termo={self.term}, Lease={self.lease_ttl}s)"
+                        emit_event(
+                            logger,
+                            "INFO",
+                            "LEADER_ELECTED",
+                            f"[{self.node_id}] ELEITO LÍDER do cluster LuminaPV! (Termo={self.term}, Lease={self.lease_ttl}s)",
+                            service="node2_worker",
+                            node_id=self.node_id,
                         )
                     else:
                         self.role = "FOLLOWER"
@@ -584,7 +607,14 @@ class LeaderElectionManager:
         _LOCAL_LEADER_STATE["lease_expires_at"] = 0.0
         self.role = "FOLLOWER"
         self.leader_id = None
-        logger.info(f"[{self.node_id}] Renunciou voluntariamente à liderança.")
+        emit_event(
+            logger,
+            "WARN" if was_leader else "INFO",
+            "LEADER_STEP_DOWN",
+            f"[{self.node_id}] Renunciou voluntariamente à liderança.",
+            service="node2_worker",
+            node_id=self.node_id,
+        )
         return {
             "status": "election_triggered",
             "substatus": "stepped_down",
@@ -597,6 +627,8 @@ class LeaderElectionManager:
         while True:
             try:
                 await self.elect_or_renew()
+                if self.role == "LEADER" and "task_consumer" in globals() and task_consumer is not None:
+                    await task_consumer.reap_orphan_tasks(self.registry)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -631,6 +663,8 @@ task_consumer = WorkerTaskConsumer(
     aws_ingestion_enabled=AWS_INGESTION_ENABLED,
     replicator=replicator
 )
+configure_structured_logging("node2_worker", NODE_ID)
+ring_buffer_handler.set_redis_provider(lambda: registry.redis_client)
 
 
 @asynccontextmanager
@@ -658,6 +692,18 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def worker_correlation_middleware(request: Request, call_next):
+    cid = request.headers.get("X-Correlation-ID") or new_correlation_id()
+    t0 = time.perf_counter()
+    with correlation_context(correlation_id=cid, service="node2_worker"):
+        response = await call_next(request)
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    metrics_collector.record_http_request(response.status_code, latency_ms)
+    response.headers["X-Correlation-ID"] = cid
+    return response
 
 
 @app.get("/", tags=["Telemetry"])
@@ -745,6 +791,15 @@ async def get_replicas_stats():
     e verificação de consistência do modelo YOLOv8-cls ('best.pt').
     """
     return await replicator.get_replication_stats()
+
+
+@app.get("/api/v1/ai/active-learning/queue", tags=["AI & Active Learning"])
+async def list_active_learning_queue(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    """Returns pending uncertain EL cell crops collected in the Active Learning grey zone."""
+    return get_active_learning_queue_items(limit=limit, offset=offset)
 
 
 @app.get("/api/v1/replicas/{content_sha256}", tags=["Replication & Consistency"])
