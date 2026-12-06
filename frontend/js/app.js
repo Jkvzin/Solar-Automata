@@ -491,6 +491,31 @@ function initEvents() {
     });
   }
 
+  var oauthGithubBtn = $("#oauthGithubBtn");
+  if (oauthGithubBtn) {
+    oauthGithubBtn.addEventListener("click", function() {
+      if (typeof authOAuthLogin === "function") authOAuthLogin("github").catch(function() {});
+    });
+  }
+
+  var oauthGoogleBtn = $("#oauthGoogleBtn");
+  if (oauthGoogleBtn) {
+    oauthGoogleBtn.addEventListener("click", function() {
+      if (typeof authOAuthLogin === "function") authOAuthLogin("google").catch(function() {});
+    });
+  }
+
+  var historyBatchesList = $("#historyBatchesList");
+  if (historyBatchesList) {
+    historyBatchesList.addEventListener("click", function(e) {
+      var batchBtn = e.target.closest("[data-load-batch]");
+      if (batchBtn && typeof loadPersistedBatch === "function") {
+        var bid = batchBtn.getAttribute("data-load-batch");
+        if (bid) loadPersistedBatch(bid);
+      }
+    });
+  }
+
   var historyRefreshBtn = $("#historyRefreshBtn");
   if (historyRefreshBtn) {
     historyRefreshBtn.addEventListener("click", function() {
@@ -552,8 +577,18 @@ function boot() {
   var tb = $("#themeBtn");
   if (tb) tb.setAttribute("aria-pressed", light ? "true" : "false");
 
-  var hash = (window.location.hash || "#payload").slice(1);
-  setDockTab(["payload", "dist", "topology", "history", "log"].indexOf(hash) >= 0 ? hash : "payload");
+  var rawHash = (window.location.hash || "#payload").slice(1);
+  if (rawHash.indexOf("oauth_token=") === 0) {
+    var oauthToken = decodeURIComponent(rawHash.slice("oauth_token=".length).split("&")[0]);
+    if (oauthToken) {
+      try {
+        localStorage.setItem("luminapv.auth.token", oauthToken);
+      } catch (e) {}
+    }
+    try { if (history.replaceState) history.replaceState(null, "", "#history"); } catch (e) {}
+    rawHash = "history";
+  }
+  setDockTab(["payload", "dist", "topology", "history", "log"].indexOf(rawHash) >= 0 ? rawHash : "payload");
 
   try {
     var savedFilter = localStorage.getItem("luminapv.filter");

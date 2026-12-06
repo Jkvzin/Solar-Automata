@@ -22,11 +22,17 @@ import json
 import logging
 import os
 import re
+import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
+
+if __name__ == "node1_gateway.history" and "history" not in sys.modules:
+    sys.modules["history"] = sys.modules[__name__]
+elif __name__ == "history" and "node1_gateway.history" not in sys.modules:
+    sys.modules["node1_gateway.history"] = sys.modules[__name__]
 
 try:
     from node1_gateway.auth import UserRecord, get_current_active_user
@@ -76,6 +82,13 @@ def build_user_partition_keys(
     image_key = f"{prefix}/scans/{scan_id}_{safe_name}"
     report_key = f"{prefix}/reports/{scan_id}_{safe_mod_id}.json"
     return image_key, report_key
+
+
+def build_user_batch_key(user_id: str, batch_id: str) -> str:
+    """Constructs standardized S3 key for per-user persisted batch metadata: users/{user_id}/batches/{batch_id}.json."""
+    clean_uid = _SAFE_FILENAME_RE.sub("_", str(user_id or "anonymous").strip()) or "anonymous"
+    clean_bid = _SAFE_FILENAME_RE.sub("_", str(batch_id or "batch").strip()) or "batch"
+    return f"users/{clean_uid}/batches/{clean_bid}.json"
 
 
 def build_audit_event_payload(
@@ -158,7 +171,38 @@ class InMemoryHistoryRepository:
         self._reports_by_user: Dict[str, Dict[str, Dict[str, Any]]] = {}
         # Maps (user_id, module_id) -> (image_bytes, content_type)
         self._images_by_user_mod: Dict[Tuple[str, str], Tuple[bytes, str]] = {}
+        # Maps user_id -> { batch_id -> batch_dict }
+        self._batches_by_user: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._lock = asyncio.Lock()
+
+    async def save_batch(self, user_id: str, batch_data: Dict[str, Any]) -> Dict[str, Any]:
+        uid = (user_id or "").strip()
+        bid = str(batch_data.get("batch_id") or "")
+        batch_copy = json.loads(json.dumps(batch_data))
+        async with self._lock:
+            if uid and uid != "anonymous" and bid:
+                self._batches_by_user.setdefault(uid, {})[bid] = batch_copy
+        return batch_copy
+
+    async def list_batches(self, user_id: str) -> List[Dict[str, Any]]:
+        uid = (user_id or "").strip()
+        async with self._lock:
+            items = list(self._batches_by_user.get(uid, {}).values())
+        items.sort(key=lambda b: str(b.get("updated_at") or b.get("created_at") or ""), reverse=True)
+        return [json.loads(json.dumps(b)) for b in items]
+
+    async def get_batch(self, user_id: str, batch_id: str) -> Optional[Dict[str, Any]]:
+        uid = (user_id or "").strip()
+        async with self._lock:
+            b = self._batches_by_user.get(uid, {}).get(batch_id)
+            return json.loads(json.dumps(b)) if b is not None else None
+
+    async def find_batch_owner(self, batch_id: str) -> Optional[str]:
+        async with self._lock:
+            for uid, bmap in self._batches_by_user.items():
+                if batch_id in bmap:
+                    return uid
+        return None
 
     async def save_record(
         self,
@@ -228,6 +272,7 @@ class InMemoryHistoryRepository:
         async with self._lock:
             self._reports_by_user.clear()
             self._images_by_user_mod.clear()
+            self._batches_by_user.clear()
 
 
 class UserHistoryService:
@@ -638,6 +683,142 @@ class UserHistoryService:
                         logger.debug(f"S3 delete_object fallback for '{s3_key}': {del_exc}")
         return removed
 
+    def _compute_batch_summary(self, results: List[Dict[str, Any]]) -> Dict[str, Any]:
+        total_m = len(results)
+        defective_count = sum(1 for m in results if m.get("status") == "FAIL")
+        batch_failure_pct = round((defective_count / float(total_m)) * 100.0, 1) if total_m > 0 else 0.0
+        total_damage = sum(float(m.get("module_damage_percentage", 0.0)) for m in results)
+        avg_damage = round(total_damage / float(total_m), 1) if total_m > 0 else 0.0
+        return {
+            "total_modules": total_m,
+            "defective_modules_count": defective_count,
+            "batch_failure_percentage": batch_failure_pct,
+            "average_cell_degradation_percentage": avg_damage,
+        }
+
+    async def save_user_batch(self, user_id: str, batch_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Persists a batch summary + module list under users/{user_id}/batches/{batch_id}.json."""
+        uid = (user_id or "").strip()
+        if not uid or uid == "anonymous":
+            return None
+        batch_id = str(batch_data.get("batch_id") or "").strip()
+        if not batch_id:
+            return None
+
+        results = list(batch_data.get("results") or batch_data.get("modules") or [])
+        enriched_modules = [self._enrich_with_urls(m) for m in results if isinstance(m, dict)]
+        record = {
+            "batch_id": batch_id,
+            "user_id": uid,
+            "status": batch_data.get("status", "PROCESSING"),
+            "total_modules": int(batch_data.get("total_modules", len(enriched_modules))),
+            "completed_modules": int(batch_data.get("completed_modules", 0)),
+            "failed_modules": int(batch_data.get("failed_modules", 0)),
+            "created_at": batch_data.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            "updated_at": batch_data.get("updated_at") or datetime.now(timezone.utc).isoformat(),
+            "s3_batch_key": build_user_batch_key(uid, batch_id),
+            "batch_summary": batch_data.get("batch_summary") or self._compute_batch_summary(enriched_modules),
+            "modules": enriched_modules,
+            "results": enriched_modules,
+        }
+        await self.memory_repo.save_batch(uid, record)
+
+        s3 = self.get_s3_client()
+        if s3 is not None:
+            try:
+                await asyncio.to_thread(
+                    s3.put_object,
+                    Bucket=self.bucket_name,
+                    Key=record["s3_batch_key"],
+                    Body=json.dumps(record, indent=2).encode("utf-8"),
+                    ContentType="application/json",
+                )
+            except Exception as exc:
+                logger.warning(f"S3 save_user_batch fallback for '{batch_id}': {exc}")
+        return record
+
+    async def list_user_batches(
+        self,
+        user_id: str,
+        limit: int = 50,
+        offset: int = 0
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Lists persisted inspection batches for an authenticated user_id across memory and S3."""
+        batches_by_id: Dict[str, Dict[str, Any]] = {}
+
+        for b in await self.memory_repo.list_batches(user_id):
+            bid = b.get("batch_id")
+            if bid:
+                batches_by_id[bid] = b
+
+        try:
+            from node2_worker.sqs_task_consumer import _SHARED_LOCAL_BATCH_STORE
+            for bid, b in list(_SHARED_LOCAL_BATCH_STORE.items()):
+                if b.get("user_id") == user_id and bid not in batches_by_id:
+                    batches_by_id[bid] = json.loads(json.dumps(b))
+        except Exception:
+            pass
+
+        s3 = self.get_s3_client()
+        if s3 is not None:
+            prefix = f"users/{user_id}/batches/"
+            try:
+                list_resp = await asyncio.to_thread(
+                    s3.list_objects_v2,
+                    Bucket=self.bucket_name,
+                    Prefix=prefix,
+                )
+                if isinstance(list_resp, dict) and isinstance(list_resp.get("Contents"), list):
+                    keys = sorted(
+                        [o["Key"] for o in list_resp["Contents"] if isinstance(o.get("Key"), str) and o["Key"].endswith(".json")],
+                        reverse=True,
+                    )
+                    for key in keys[:limit]:
+                        try:
+                            resp = await asyncio.to_thread(s3.get_object, Bucket=self.bucket_name, Key=key)
+                            body_stream = resp.get("Body") if isinstance(resp, dict) else None
+                            if body_stream and hasattr(body_stream, "read"):
+                                raw = body_stream.read()
+                                s3_b = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+                                bid = s3_b.get("batch_id")
+                                if bid and s3_b.get("user_id", user_id) == user_id and bid not in batches_by_id:
+                                    batches_by_id[bid] = s3_b
+                                    await self.memory_repo.save_batch(user_id, s3_b)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                logger.debug(f"S3 list_user_batches fallback for '{user_id}': {exc}")
+
+        all_batches = list(batches_by_id.values())
+        all_batches.sort(key=lambda b: str(b.get("created_at") or b.get("updated_at") or ""), reverse=True)
+        total = len(all_batches)
+        sliced = all_batches[offset: offset + limit] if limit > 0 else all_batches[offset:]
+
+        enriched_list: List[Dict[str, Any]] = []
+        for b in sliced:
+            item = dict(b)
+            raw_mods = list(item.get("modules") or item.get("results") or [])
+            enriched_mods = [self._enrich_with_urls(m) for m in raw_mods if isinstance(m, dict)]
+            item["modules"] = enriched_mods
+            item["batch_summary"] = item.get("batch_summary") or self._compute_batch_summary(enriched_mods)
+            item["s3_batch_key"] = item.get("s3_batch_key") or build_user_batch_key(user_id, str(item.get("batch_id", "batch")))
+            enriched_list.append(item)
+        return enriched_list, total
+
+    async def get_user_batch_detail(self, user_id: str, batch_id: str) -> Optional[Dict[str, Any]]:
+        b = await self.memory_repo.get_batch(user_id, batch_id)
+        if b is None:
+            items, _ = await self.list_user_batches(user_id=user_id, limit=200, offset=0)
+            for item in items:
+                if item.get("batch_id") == batch_id:
+                    return item
+            return None
+        raw_mods = list(b.get("modules") or b.get("results") or [])
+        enriched_mods = [self._enrich_with_urls(m) for m in raw_mods if isinstance(m, dict)]
+        b["modules"] = enriched_mods
+        b["batch_summary"] = b.get("batch_summary") or self._compute_batch_summary(enriched_mods)
+        return b
+
 
 # Singleton History Repository & Service (wired to main gateway S3/SQS clients)
 history_memory_repository = InMemoryHistoryRepository()
@@ -805,5 +986,71 @@ async def get_user_history_image(
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
         detail=f"Imagem da inspeção '{module_id}' não disponível."
+    )
+
+
+@history_router.get(
+    "/api/v1/user/batches",
+    status_code=status.HTTP_200_OK,
+    summary="List authenticated operator's persisted inspection batches with pre-signed URLs"
+)
+async def get_user_batches(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: UserRecord = Depends(get_current_active_user),
+    service: UserHistoryService = Depends(get_history_service),
+):
+    batches, total = await service.list_user_batches(
+        user_id=current_user.user_id,
+        limit=limit,
+        offset=offset,
+    )
+    return {
+        "user_id": current_user.user_id,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "batches": batches,
+    }
+
+
+@history_router.get(
+    "/api/v1/user/batches/{batch_id}",
+    status_code=status.HTTP_200_OK,
+    summary="Fetch a specific persisted inspection batch belonging to the authenticated operator"
+)
+async def get_user_batch_by_id(
+    batch_id: str,
+    current_user: UserRecord = Depends(get_current_active_user),
+    service: UserHistoryService = Depends(get_history_service),
+):
+    detail = await service.get_user_batch_detail(current_user.user_id, batch_id)
+    if detail is not None:
+        return detail
+
+    # Anti-IDOR ownership check across repository and shared batch store
+    owner_uid = await service.memory_repo.find_batch_owner(batch_id)
+    if owner_uid is None:
+        try:
+            from node2_worker.sqs_task_consumer import _SHARED_LOCAL_BATCH_STORE
+            shared_b = _SHARED_LOCAL_BATCH_STORE.get(batch_id)
+            if shared_b and shared_b.get("user_id") not in (None, "", "anonymous"):
+                owner_uid = shared_b.get("user_id")
+        except Exception:
+            pass
+
+    if owner_uid and owner_uid != current_user.user_id:
+        if (current_user.role or "").strip().lower() in ("admin", "auditor"):
+            admin_detail = await service.get_user_batch_detail(owner_uid, batch_id)
+            if admin_detail is not None:
+                return admin_detail
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acesso negado: este lote pertence a outro operador."
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=f"Lote '{batch_id}' não encontrado para o operador autenticado."
     )
 

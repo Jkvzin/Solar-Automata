@@ -1439,6 +1439,209 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(poll_resp.json()["status"], "COMPLETED")
         self.assertEqual(consumer.tasks_processed, 1)
 
+    # -------------------------------------------------------------------------
+    # Issue #34: OAuth 2.0 Federated Auth, Token Encryption, RBAC & User Batches
+    # -------------------------------------------------------------------------
+    def test_oauth2_authorize_callback_pkce_state_and_token_encryption(self):
+        """
+        Issue #34: Valida fluxo OAuth 2.0 (GitHub e Google) com PKCE S256, protecao
+        anti-CSRF (rejeicao de state invalido/replay), criptografia de tokens OAuth
+        em repouso e reconciliacao em InMemoryUserRepository e S3UserRepository.
+        """
+        from node1_gateway.auth import (
+            S3UserRepository,
+            InMemoryUserRepository,
+            decrypt_sensitive_data,
+            get_user_repository,
+        )
+        import io
+        import time
+
+        # 1. GitHub OAuth authorize -> callback
+        auth_resp = self.gateway_client.get(
+            "/api/v1/auth/oauth/github/authorize",
+            params={"mock_email": "dev.oauth.gh@luminapv.local", "mock_name": "Dev GitHub"},
+        )
+        self.assertEqual(auth_resp.status_code, 200)
+        auth_data = auth_resp.json()
+        self.assertEqual(auth_data["provider"], "github")
+        self.assertEqual(auth_data["code_challenge_method"], "S256")
+        self.assertIn("state=", auth_data["authorization_url"])
+        self.assertTrue(auth_data["mock_enabled"])
+
+        cb_resp = self.gateway_client.get(auth_data["mock_callback_url"])
+        self.assertEqual(cb_resp.status_code, 200)
+        cb_body = cb_resp.json()
+        self.assertIn("access_token", cb_body)
+        self.assertEqual(cb_body["user"]["email"], "dev.oauth.gh@luminapv.local")
+        self.assertEqual(cb_body["user"]["auth_provider"], "github")
+        self.assertNotIn("encrypted_oauth_tokens", cb_body["user"])
+        self.assertNotIn("password_hash", cb_body["user"])
+
+        # Replay of used state must fail with HTTP 400 (anti-CSRF one-time use)
+        replay_resp = self.gateway_client.get(auth_data["mock_callback_url"])
+        self.assertEqual(replay_resp.status_code, 400)
+
+        # Invalid/unknown state must fail with HTTP 400
+        invalid_state_resp = self.gateway_client.get(
+            "/api/v1/auth/oauth/google/callback",
+            params={"code": "mock_google_123", "state": "forged-csrf-state-xyz"},
+        )
+        self.assertEqual(invalid_state_resp.status_code, 400)
+
+        # Expired state must fail with HTTP 400
+        from node1_gateway import auth as auth_mod
+        asyncio.run(auth_mod.save_oauth_state("expired-state-001", {
+            "provider": "google",
+            "expires_at": time.time() - 10.0,
+            "code_verifier": "v",
+            "redirect_uri": "http://localhost:8080/api/v1/auth/oauth/google/callback",
+        }))
+        exp_resp = self.gateway_client.get(
+            "/api/v1/auth/oauth/google/callback",
+            params={"code": "mock_google_exp", "state": "expired-state-001"},
+        )
+        self.assertEqual(exp_resp.status_code, 400)
+
+        # Verify encrypted_oauth_tokens is stored encrypted at rest and decrypts accurately
+        repo = get_user_repository()
+        stored_user = asyncio.run(repo.get_user_by_email("dev.oauth.gh@luminapv.local"))
+        self.assertIsNotNone(stored_user)
+        self.assertTrue(stored_user.encrypted_oauth_tokens.startswith("enc:v1:"))
+        self.assertNotIn("mock_github_tok_", stored_user.encrypted_oauth_tokens)
+        decrypted = json.loads(decrypt_sensitive_data(stored_user.encrypted_oauth_tokens))
+        self.assertEqual(decrypted["provider"], "github")
+        self.assertTrue(decrypted["access_token"].startswith("mock_github_tok_"))
+
+        # Verify S3UserRepository reconciliation persists OAuth record to S3 keys
+        stored_s3 = {}
+        mock_s3_repo_client = unittest.mock.MagicMock()
+        mock_s3_repo_client.put_object.side_effect = lambda Bucket, Key, Body, ContentType: stored_s3.__setitem__(Key, Body)
+        mock_s3_repo_client.get_object.side_effect = lambda Bucket, Key: {"Body": io.BytesIO(stored_s3[Key])}
+        s3_repo = S3UserRepository(
+            bucket_name="test-bucket",
+            prefix="auth",
+            s3_client=mock_s3_repo_client,
+            fallback_repo=InMemoryUserRepository(seed_default=False),
+        )
+        s3_oauth_user = asyncio.run(s3_repo.get_or_create_oauth_user(
+            provider="google",
+            oauth_sub="google-sub-999",
+            email="google.s3@luminapv.local",
+            name="Google S3 User",
+            avatar_url="https://example.com/av.png",
+            oauth_tokens={"access_token": "ya29.secret-token"},
+        ))
+        self.assertEqual(s3_oauth_user.auth_provider, "google")
+        self.assertTrue(any(k.endswith(f"auth/users/by-id/{s3_oauth_user.user_id}.json") for k in stored_s3))
+
+    def test_user_batches_persistence_anti_idor_and_no_anonymous_s3(self):
+        """
+        Issue #34: Confirma vinculacao de lotes ao user_id, bloqueio de prefixo anonymous/* no S3,
+        protecao anti-IDOR cross-user (403) e restauracao via GET /api/v1/user/batches.
+        """
+        asyncio.run(gateway_module.history_service.memory_repo.clear())
+        self.mock_s3.put_object.reset_mock()
+        self.mock_s3.generate_presigned_url.side_effect = (
+            lambda method, Params, ExpiresIn=3600: f"https://{Params['Bucket']}.s3.us-east-2.amazonaws.com/{Params['Key']}?sig=mock"
+        )
+
+        # Authenticate Operator A and Operator B via OAuth 2.0 (GitHub / Google)
+        a_auth = self.gateway_client.get(
+            "/api/v1/auth/oauth/github/authorize",
+            params={"mock_email": "opA.batch@luminapv.local", "mock_name": "Operator A", "mock_role": "operator"},
+        ).json()
+        op_a = self.gateway_client.get(a_auth["mock_callback_url"]).json()
+        tok_a = op_a["access_token"]
+        uid_a = op_a["user"]["user_id"]
+
+        b_auth = self.gateway_client.get(
+            "/api/v1/auth/oauth/google/authorize",
+            params={"mock_email": "opB.batch@luminapv.local", "mock_name": "Operator B", "mock_role": "operator"},
+        ).json()
+        op_b = self.gateway_client.get(b_auth["mock_callback_url"]).json()
+        tok_b = op_b["access_token"]
+
+        # RBAC checks: unauthenticated -> 401, operator on admin routes -> 403
+        self.assertEqual(self.gateway_client.get("/api/v1/user/batches").status_code, 401)
+        self.assertEqual(
+            self.gateway_client.get("/api/v1/auth/users", headers={"Authorization": f"Bearer {tok_a}"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.gateway_client.post("/api/v1/cluster/election", headers={"Authorization": f"Bearer {tok_a}"}).status_code,
+            403,
+        )
+
+        img_path = self.fixtures_dir / "scan_module_6x10_pass.png"
+        with open(img_path, "rb") as f:
+            valid_bytes = f.read()
+
+        # Anonymous upload must NOT persist under anonymous/* in S3
+        self.mock_s3.put_object.reset_mock()
+        anon_up = self.gateway_client.post(
+            "/api/v1/analyze/bulk",
+            files=[("files", ("anon_no_s3.png", valid_bytes, "image/png"))],
+        )
+        self.assertEqual(anon_up.status_code, 202)
+        anon_keys = [
+            c.kwargs.get("Key") or (c.args[1] if len(c.args) > 1 else "")
+            for c in self.mock_s3.put_object.call_args_list
+        ]
+        self.assertFalse(any(str(k).startswith("anonymous/") for k in anon_keys))
+        worker_module._SHARED_LOCAL_TASK_QUEUE.clear()
+
+        # Operator A uploads authenticated batch
+        self.mock_s3.put_object.reset_mock()
+        up_a = self.gateway_client.post(
+            "/api/v1/analyze/bulk",
+            files=[("files", ("opA_panel.png", valid_bytes, "image/png"))],
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        self.assertEqual(up_a.status_code, 202)
+        batch_id = up_a.json()["batch_id"]
+
+        processed = asyncio.run(worker_module.task_consumer.poll_and_process_one())
+        self.assertTrue(processed)
+
+        # Verify S3 batch key users/{uid_a}/batches/{batch_id}.json written
+        auth_keys = [
+            c.kwargs.get("Key") or (c.args[1] if len(c.args) > 1 else "")
+            for c in self.mock_s3.put_object.call_args_list
+        ]
+        self.assertTrue(any(k == f"users/{uid_a}/batches/{batch_id}.json" for k in auth_keys))
+
+        # Operator A retrieves their persisted batches and reloads cross-session without reprocessing
+        list_a = self.gateway_client.get(
+            "/api/v1/user/batches",
+            headers={"Authorization": f"Bearer {tok_a}"},
+        )
+        self.assertEqual(list_a.status_code, 200)
+        batches_a = list_a.json()["batches"]
+        self.assertTrue(any(b["batch_id"] == batch_id and b["status"] == "COMPLETED" for b in batches_a))
+
+        # Operator B cannot inspect Operator A's batch (anti-IDOR 403)
+        idor_user_batch = self.gateway_client.get(
+            f"/api/v1/user/batches/{batch_id}",
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        self.assertEqual(idor_user_batch.status_code, 403)
+
+        idor_poll = self.gateway_client.get(
+            f"/api/v1/batches/{batch_id}",
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        self.assertEqual(idor_poll.status_code, 403)
+
+        # Operator B's batch list does not include Operator A's batch
+        list_b = self.gateway_client.get(
+            "/api/v1/user/batches",
+            headers={"Authorization": f"Bearer {tok_b}"},
+        )
+        self.assertEqual(list_b.status_code, 200)
+        self.assertFalse(any(b["batch_id"] == batch_id for b in list_b.json()["batches"]))
+        self.mock_s3.generate_presigned_url.side_effect = None
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,12 +23,22 @@ import logging
 import os
 import re
 import secrets
+import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlencode
 import uuid
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi.responses import RedirectResponse
+import httpx
 from pydantic import BaseModel, Field
+
+if __name__ == "node1_gateway.auth" and "auth" not in sys.modules:
+    sys.modules["auth"] = sys.modules[__name__]
+elif __name__ == "auth" and "node1_gateway.auth" not in sys.modules:
+    sys.modules["node1_gateway.auth"] = sys.modules[__name__]
 
 logger = logging.getLogger("node1_gateway.auth")
 
@@ -39,6 +49,7 @@ JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "luminapv-industrial-secret-key-202
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_SECONDS = int(os.getenv("JWT_EXPIRATION_SECONDS", "28800"))  # 8h operational shift
 PBKDF2_ITERATIONS = int(os.getenv("PBKDF2_ITERATIONS", "260000"))
+DATA_ENCRYPTION_KEY = os.getenv("DATA_ENCRYPTION_KEY", "")
 
 AUTH_STORAGE_BACKEND = os.getenv("AUTH_STORAGE_BACKEND", "memory").lower()  # "memory" | "s3"
 AUTH_S3_BUCKET = os.getenv(
@@ -48,6 +59,15 @@ AUTH_S3_BUCKET = os.getenv(
 AUTH_S3_PREFIX = os.getenv("AUTH_S3_PREFIX", "auth").strip("/")
 AWS_REGION = os.getenv("AWS_DEFAULT_REGION", os.getenv("AWS_REGION", "us-east-2"))
 AUTH_ENFORCE_PROTECTED_ROUTES = os.getenv("AUTH_ENFORCE_PROTECTED_ROUTES", "false").lower() in ("true", "1", "yes")
+REDIS_URL = os.getenv("REDIS_URL", "redis://state.luminapv.local:6379/0")
+
+OAUTH_MOCK_ENABLED = os.getenv("OAUTH_MOCK_ENABLED", "true").lower() in ("true", "1", "yes")
+OAUTH_REDIRECT_BASE_URL = os.getenv("OAUTH_REDIRECT_BASE_URL", "http://localhost:8080").rstrip("/")
+OAUTH_STATE_TTL_SECONDS = int(os.getenv("OAUTH_STATE_TTL_SECONDS", "300"))
+GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "luminapv-github-dev-client")
+GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "")
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "luminapv-google-dev-client")
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 
 DEFAULT_OPERATOR_EMAIL = os.getenv("DEFAULT_OPERATOR_EMAIL", "operador@luminapv.local")
 DEFAULT_OPERATOR_PASSWORD = os.getenv("DEFAULT_OPERATOR_PASSWORD", "LuminaPV@2026")
@@ -55,6 +75,15 @@ DEFAULT_OPERATOR_NAME = os.getenv("DEFAULT_OPERATOR_NAME", "Operador Chefe Lumin
 
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 ALLOWED_ROLES = {"user", "operator", "engineer", "auditor", "admin", "viewer"}
+
+ROLE_SCOPES: Dict[str, Set[str]] = {
+    "viewer": {"history:read", "batches:read"},
+    "user": {"batches:write", "batches:read", "history:read", "history:write"},
+    "operator": {"batches:write", "batches:read", "history:read", "history:write"},
+    "engineer": {"batches:write", "batches:read", "history:read", "history:write", "telemetry:read", "ai:curate"},
+    "auditor": {"batches:write", "batches:read", "history:read", "history:write", "telemetry:read", "ai:curate"},
+    "admin": {"batches:write", "batches:read", "history:read", "history:write", "telemetry:read", "ai:curate", "cluster:admin", "users:read"},
+}
 
 
 # -----------------------------------------------------------------------------
@@ -65,8 +94,12 @@ class UserRecord(BaseModel):
     user_id: str = Field(..., description="Unique immutable UUIDv4 identifier (e.g. usr-...).")
     email: str = Field(..., description="Normalized lowercase email address.")
     name: str = Field(..., description="Full name of the user.")
-    password_hash: str = Field(..., description="PBKDF2-HMAC-SHA256 encoded password hash.")
+    password_hash: str = Field(default="", description="PBKDF2-HMAC-SHA256 encoded password hash.")
     role: str = Field(default="operator", description="Access role.")
+    auth_provider: str = Field(default="local", description="Identity provider ('local', 'github', 'google').")
+    oauth_sub: Optional[str] = Field(default=None, description="External OAuth subject identifier.")
+    avatar_url: Optional[str] = Field(default=None, description="User avatar URL from OAuth provider.")
+    encrypted_oauth_tokens: Optional[str] = Field(default=None, description="Fernet/AES encrypted OAuth tokens JSON.")
     is_active: bool = Field(default=True, description="Whether the account is active.")
     created_at: str = Field(..., description="ISO 8601 UTC creation timestamp.")
     updated_at: str = Field(..., description="ISO 8601 UTC last update timestamp.")
@@ -74,11 +107,14 @@ class UserRecord(BaseModel):
 
 
 class UserPublicDTO(BaseModel):
-    """Sanitized public user representation returned to the frontend (never exposes password_hash)."""
+    """Sanitized public user representation returned to the frontend (never exposes password_hash or encrypted tokens)."""
     user_id: str
     email: str
     name: str
     role: str
+    auth_provider: str = "local"
+    oauth_sub: Optional[str] = None
+    avatar_url: Optional[str] = None
     is_active: bool
     created_at: str
     last_login_at: Optional[str] = None
@@ -162,6 +198,32 @@ def _b64url_decode(segment: str) -> bytes:
     if rem > 0:
         segment += "=" * (4 - rem)
     return base64.urlsafe_b64decode(segment.encode("ascii"))
+
+
+def _get_fernet_cipher() -> Fernet:
+    raw_secret = os.getenv("DATA_ENCRYPTION_KEY") or DATA_ENCRYPTION_KEY or JWT_SECRET_KEY
+    digest = hashlib.sha256(raw_secret.encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def encrypt_sensitive_data(plaintext: str) -> str:
+    """Encrypts sensitive tokens/secrets at rest using authenticated Fernet (AES-CBC + HMAC-SHA256)."""
+    if not plaintext:
+        return ""
+    cipher_bytes = _get_fernet_cipher().encrypt(plaintext.encode("utf-8"))
+    return f"enc:v1:{cipher_bytes.decode('ascii')}"
+
+
+def decrypt_sensitive_data(token_str: str) -> str:
+    """Decrypts an encrypted sensitive payload produced by encrypt_sensitive_data."""
+    if not token_str:
+        return ""
+    payload = token_str[len("enc:v1:"):] if token_str.startswith("enc:v1:") else token_str
+    try:
+        plain_bytes = _get_fernet_cipher().decrypt(payload.encode("ascii"))
+        return plain_bytes.decode("utf-8")
+    except InvalidToken as exc:
+        raise ValueError("Encrypted sensitive payload failed integrity verification.") from exc
 
 
 # In-memory revoked token JTI store (maps jti -> exp timestamp)
@@ -303,6 +365,63 @@ class UserRepository(ABC):
     @abstractmethod
     async def list_users(self) -> List[UserRecord]:
         """Returns all registered user records."""
+
+    async def get_or_create_oauth_user(
+        self,
+        provider: str,
+        oauth_sub: str,
+        email: str,
+        name: str,
+        avatar_url: Optional[str] = None,
+        oauth_tokens: Optional[Dict[str, Any]] = None,
+        role: str = "operator",
+    ) -> UserRecord:
+        """Reconciles or provisions an authenticated OAuth 2.0 user record with encrypted token storage."""
+        email_norm = email.strip().lower()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        encrypted_toks = encrypt_sensitive_data(json.dumps(oauth_tokens or {})) if oauth_tokens is not None else None
+
+        existing = await self.get_user_by_email(email_norm)
+        if existing is None and oauth_sub:
+            for candidate in await self.list_users():
+                if candidate.auth_provider == provider and candidate.oauth_sub == oauth_sub:
+                    existing = candidate
+                    break
+
+        if existing is not None:
+            updated = existing.model_copy(
+                update={
+                    "name": name or existing.name,
+                    "auth_provider": provider if existing.auth_provider in ("local", provider) else existing.auth_provider,
+                    "oauth_sub": oauth_sub or existing.oauth_sub,
+                    "avatar_url": avatar_url or existing.avatar_url,
+                    "encrypted_oauth_tokens": encrypted_toks if encrypted_toks is not None else existing.encrypted_oauth_tokens,
+                    "last_login_at": now_iso,
+                    "updated_at": now_iso,
+                }
+            )
+            return await self.update_user(updated)
+
+        role_norm = (role or "operator").strip().lower()
+        if role_norm not in ALLOWED_ROLES:
+            role_norm = "operator"
+
+        new_user = UserRecord(
+            user_id=f"usr-{uuid.uuid4().hex[:12]}",
+            email=email_norm,
+            name=name.strip() or email_norm.split("@")[0],
+            password_hash="",
+            role=role_norm,
+            auth_provider=provider,
+            oauth_sub=oauth_sub,
+            avatar_url=avatar_url,
+            encrypted_oauth_tokens=encrypted_toks,
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+            last_login_at=now_iso,
+        )
+        return await self.create_user(new_user)
 
 
 class InMemoryUserRepository(UserRepository):
@@ -526,11 +645,50 @@ def to_public_dto(user: UserRecord, repo: UserRepository) -> UserPublicDTO:
         email=user.email,
         name=user.name,
         role=user.role,
+        auth_provider=user.auth_provider,
+        oauth_sub=user.oauth_sub,
+        avatar_url=user.avatar_url,
         is_active=user.is_active,
         created_at=user.created_at,
         last_login_at=user.last_login_at,
         storage_backend=repo.backend_name
     )
+
+
+def has_scope(user: Optional[UserRecord], scope: str) -> bool:
+    if user is None:
+        return False
+    role_key = (user.role or "operator").strip().lower()
+    if role_key == "admin":
+        return True
+    return scope in ROLE_SCOPES.get(role_key, ROLE_SCOPES["operator"])
+
+
+def require_roles(*roles: str):
+    allowed = {r.strip().lower() for r in roles}
+
+    async def _role_guard(current_user: UserRecord = Depends(get_current_active_user)) -> UserRecord:
+        if (current_user.role or "").strip().lower() not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Acesso negado: perfil '{current_user.role}' não possui permissão para este recurso."
+            )
+        return current_user
+
+    return _role_guard
+
+
+def require_scopes(*scopes: str):
+    async def _scope_guard(current_user: UserRecord = Depends(get_current_active_user)) -> UserRecord:
+        missing = [s for s in scopes if not has_scope(current_user, s)]
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permissão insuficiente. Escopos requeridos: {', '.join(missing)}."
+            )
+        return current_user
+
+    return _scope_guard
 
 
 # -----------------------------------------------------------------------------
@@ -833,5 +991,397 @@ async def get_auth_subsystem_status(repo: UserRepository = Depends(get_user_repo
         "jwt_algorithm": JWT_ALGORITHM,
         "password_kdf": f"PBKDF2-HMAC-SHA256 ({PBKDF2_ITERATIONS} iterations)",
         "enforce_protected_routes": AUTH_ENFORCE_PROTECTED_ROUTES,
+        "oauth_providers": ["github", "google"],
+        "oauth_mock_enabled": _is_oauth_mock_enabled(),
         "registered_operators_count": len(users)
     }
+
+
+@auth_router.get(
+    "/api/v1/auth/users",
+    response_model=List[UserPublicDTO],
+    status_code=status.HTTP_200_OK,
+    summary="List registered operators (Admin RBAC protected)"
+)
+@auth_router.get(
+    "/api/auth/users",
+    response_model=List[UserPublicDTO],
+    status_code=status.HTTP_200_OK,
+    include_in_schema=False
+)
+async def list_registered_users(
+    current_user: UserRecord = Depends(require_roles("admin")),
+    repo: UserRepository = Depends(get_user_repository),
+):
+    users = await repo.list_users()
+    return [to_public_dto(u, repo) for u in users]
+
+
+# -----------------------------------------------------------------------------
+# OAuth 2.0 Authorization Code + PKCE + Anti-CSRF State Store (GitHub & Google)
+# -----------------------------------------------------------------------------
+SUPPORTED_OAUTH_PROVIDERS = {
+    "github": {
+        "authorize_url": "https://github.com/login/oauth/authorize",
+        "token_url": "https://github.com/login/oauth/access_token",
+        "userinfo_url": "https://api.github.com/user",
+        "emails_url": "https://api.github.com/user/emails",
+        "scope": "read:user user:email",
+    },
+    "google": {
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "userinfo_url": "https://openidconnect.googleapis.com/v1/userinfo",
+        "scope": "openid email profile",
+    },
+}
+
+_OAUTH_STATES: Dict[str, Dict[str, Any]] = {}
+_OAUTH_REDIS_CLIENT: Optional[Any] = None
+
+
+def _is_oauth_mock_enabled() -> bool:
+    raw = os.getenv("OAUTH_MOCK_ENABLED")
+    if raw is not None:
+        return raw.strip().lower() in ("true", "1", "yes", "on")
+    return OAUTH_MOCK_ENABLED
+
+
+async def _get_oauth_redis_client() -> Optional[Any]:
+    global _OAUTH_REDIS_CLIENT
+    if _OAUTH_REDIS_CLIENT is not None:
+        return _OAUTH_REDIS_CLIENT
+    try:
+        import redis.asyncio as aioredis
+        _OAUTH_REDIS_CLIENT = aioredis.from_url(
+            REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=0.5,
+            socket_timeout=0.5,
+        )
+        return _OAUTH_REDIS_CLIENT
+    except Exception:
+        return None
+
+
+def _validate_oauth_provider(provider: str) -> str:
+    prov = (provider or "").strip().lower()
+    if prov not in SUPPORTED_OAUTH_PROVIDERS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Provedor OAuth '{provider}' não suportado. Utilize: github ou google."
+        )
+    return prov
+
+
+async def save_oauth_state(state_token: str, payload: Dict[str, Any], ttl_seconds: int = OAUTH_STATE_TTL_SECONDS) -> None:
+    _OAUTH_STATES[state_token] = payload
+    client = await _get_oauth_redis_client()
+    if client is not None:
+        try:
+            await client.set(f"luminapv:oauth:state:{state_token}", json.dumps(payload), ex=ttl_seconds)
+        except Exception as exc:
+            logger.debug(f"Redis OAuth state fallback for '{state_token}': {exc}")
+
+
+async def consume_oauth_state(state_token: str, expected_provider: str) -> Dict[str, Any]:
+    if not state_token or not state_token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Parâmetro OAuth 'state' ausente (proteção anti-CSRF)."
+        )
+
+    state_data: Optional[Dict[str, Any]] = _OAUTH_STATES.pop(state_token, None)
+    client = await _get_oauth_redis_client()
+    if client is not None:
+        redis_key = f"luminapv:oauth:state:{state_token}"
+        try:
+            raw = await client.get(redis_key)
+            if raw is not None:
+                await client.delete(redis_key)
+                if state_data is None:
+                    state_data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        except Exception as exc:
+            logger.debug(f"Redis OAuth consume fallback for '{state_token}': {exc}")
+
+    if not state_data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Parâmetro OAuth 'state' inválido, expirado ou já utilizado (proteção anti-CSRF)."
+        )
+
+    if state_data.get("provider") != expected_provider:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Parâmetro OAuth 'state' não corresponde ao provedor autenticado."
+        )
+
+    if float(state_data.get("expires_at", 0)) <= time.time():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sessão de autorização OAuth expirada. Reinicie o fluxo de login."
+        )
+
+    return state_data
+
+
+def _provider_client_credentials(provider: str) -> Tuple[str, str]:
+    if provider == "github":
+        cid = os.getenv("GITHUB_CLIENT_ID") or GITHUB_CLIENT_ID
+        csec = os.getenv("GITHUB_CLIENT_SECRET") or GITHUB_CLIENT_SECRET
+        return cid, csec
+    cid = os.getenv("GOOGLE_CLIENT_ID") or GOOGLE_CLIENT_ID
+    csec = os.getenv("GOOGLE_CLIENT_SECRET") or GOOGLE_CLIENT_SECRET
+    return cid, csec
+
+
+async def _exchange_oauth_code_with_provider(
+    provider: str,
+    code: str,
+    state_data: Dict[str, Any],
+) -> Dict[str, Any]:
+    mock_enabled = _is_oauth_mock_enabled()
+    client_id, client_secret = _provider_client_credentials(provider)
+
+    if mock_enabled or (code.startswith("mock_") and not client_secret):
+        tag = hashlib.sha256(f"{provider}:{state_data.get('mock_email') or code}".encode("utf-8")).hexdigest()[:8]
+        default_email = (
+            f"github.operator+{tag}@luminapv.local"
+            if provider == "github"
+            else f"google.operator+{tag}@luminapv.local"
+        )
+        email = (state_data.get("mock_email") or default_email).strip().lower()
+        name = (state_data.get("mock_name") or (f"Operador {provider.capitalize()} {tag[:4].upper()}")).strip()
+        role = (state_data.get("mock_role") or "operator").strip().lower()
+        sub = f"{provider}-sub-{hashlib.sha256(email.encode('utf-8')).hexdigest()[:10]}"
+        avatar = f"https://avatars.luminapv.local/{provider}/{sub}.png"
+        tokens = {
+            "provider": provider,
+            "access_token": f"mock_{provider}_tok_{secrets.token_hex(12)}",
+            "refresh_token": f"mock_{provider}_ref_{secrets.token_hex(12)}",
+            "token_type": "Bearer",
+            "scope": SUPPORTED_OAUTH_PROVIDERS[provider]["scope"],
+        }
+        return {
+            "oauth_sub": sub,
+            "email": email,
+            "name": name,
+            "avatar_url": avatar,
+            "role": role,
+            "tokens": tokens,
+        }
+
+    cfg = SUPPORTED_OAUTH_PROVIDERS[provider]
+    redirect_uri = state_data.get("redirect_uri") or f"{OAUTH_REDIRECT_BASE_URL}/api/v1/auth/oauth/{provider}/callback"
+    code_verifier = state_data.get("code_verifier", "")
+
+    async with httpx.AsyncClient(timeout=10.0) as http_c:
+        token_resp = await http_c.post(
+            cfg["token_url"],
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "code_verifier": code_verifier,
+                "grant_type": "authorization_code",
+            },
+            headers={"Accept": "application/json"},
+        )
+        if token_resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Falha ao trocar authorization code com {provider}."
+            )
+        tok_json = token_resp.json()
+        access_tok = tok_json.get("access_token")
+        if not access_tok:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Provedor {provider} não retornou access_token."
+            )
+
+        user_resp = await http_c.get(
+            cfg["userinfo_url"],
+            headers={"Authorization": f"Bearer {access_tok}", "Accept": "application/json"},
+        )
+        if user_resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Falha ao consultar perfil do usuário em {provider}."
+            )
+        profile = user_resp.json()
+
+        email = (profile.get("email") or "").strip().lower()
+        if provider == "github" and not email and "emails_url" in cfg:
+            emails_resp = await http_c.get(
+                cfg["emails_url"],
+                headers={"Authorization": f"Bearer {access_tok}", "Accept": "application/json"},
+            )
+            if emails_resp.status_code == 200:
+                emails_list = emails_resp.json()
+                verified = [e for e in emails_list if e.get("verified")]
+                primary = [e for e in verified if e.get("primary")]
+                chosen = (primary or verified or emails_list or [{}])[0]
+                email = (chosen.get("email") or "").strip().lower()
+
+        if not email:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Não foi possível obter um e-mail verificado do provedor {provider}."
+            )
+
+        oauth_sub = str(profile.get("sub") or profile.get("id") or "")
+        name = str(profile.get("name") or profile.get("login") or email.split("@")[0])
+        avatar_url = profile.get("picture") or profile.get("avatar_url")
+        return {
+            "oauth_sub": oauth_sub,
+            "email": email,
+            "name": name,
+            "avatar_url": avatar_url,
+            "role": "operator",
+            "tokens": tok_json,
+        }
+
+
+@auth_router.get(
+    "/api/v1/auth/oauth/{provider}/authorize",
+    status_code=status.HTTP_200_OK,
+    summary="Initiate OAuth 2.0 Authorization Code + PKCE flow for GitHub or Google"
+)
+@auth_router.get(
+    "/api/auth/oauth/{provider}/authorize",
+    status_code=status.HTTP_200_OK,
+    include_in_schema=False
+)
+async def oauth_authorize(
+    provider: str,
+    request: Request,
+    redirect: bool = Query(default=False),
+    ui_redirect: bool = Query(default=False),
+    mock_email: Optional[str] = Query(default=None),
+    mock_name: Optional[str] = Query(default=None),
+    mock_role: Optional[str] = Query(default=None),
+):
+    prov = _validate_oauth_provider(provider)
+    cfg = SUPPORTED_OAUTH_PROVIDERS[prov]
+    client_id, _ = _provider_client_credentials(prov)
+    base_url = str(request.base_url).rstrip("/") if request and request.base_url else OAUTH_REDIRECT_BASE_URL
+    if "testserver" in base_url:
+        base_url = OAUTH_REDIRECT_BASE_URL
+    redirect_uri = f"{base_url}/api/v1/auth/oauth/{prov}/callback"
+
+    state_token = secrets.token_urlsafe(24)
+    code_verifier = secrets.token_urlsafe(48)
+    code_challenge = _b64url_encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+    now_ts = time.time()
+
+    state_payload = {
+        "provider": prov,
+        "code_verifier": code_verifier,
+        "code_challenge": code_challenge,
+        "redirect_uri": redirect_uri,
+        "ui_redirect": bool(ui_redirect),
+        "mock_email": mock_email,
+        "mock_name": mock_name,
+        "mock_role": mock_role,
+        "created_at": now_ts,
+        "expires_at": now_ts + OAUTH_STATE_TTL_SECONDS,
+    }
+    await save_oauth_state(state_token, state_payload, ttl_seconds=OAUTH_STATE_TTL_SECONDS)
+
+    query_params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": cfg["scope"],
+        "state": state_token,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        "response_type": "code",
+    }
+    authorization_url = f"{cfg['authorize_url']}?{urlencode(query_params)}"
+    mock_enabled = _is_oauth_mock_enabled()
+    mock_callback_url = (
+        f"/api/v1/auth/oauth/{prov}/callback?{urlencode({'code': f'mock_{prov}_{secrets.token_hex(6)}', 'state': state_token})}"
+        if mock_enabled else None
+    )
+
+    if redirect:
+        target = mock_callback_url if (mock_enabled and mock_callback_url) else authorization_url
+        return RedirectResponse(url=target, status_code=status.HTTP_302_FOUND)
+
+    return {
+        "provider": prov,
+        "authorization_url": authorization_url,
+        "state": state_token,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": cfg["scope"],
+        "mock_enabled": mock_enabled,
+        "mock_callback_url": mock_callback_url,
+    }
+
+
+@auth_router.get(
+    "/api/v1/auth/oauth/{provider}/callback",
+    response_model=AuthTokenResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Handle OAuth 2.0 callback, validate CSRF state, reconcile user and issue JWT"
+)
+@auth_router.get(
+    "/api/auth/oauth/{provider}/callback",
+    response_model=AuthTokenResponse,
+    status_code=status.HTTP_200_OK,
+    include_in_schema=False
+)
+async def oauth_callback(
+    provider: str,
+    request: Request,
+    response: Response,
+    code: str = Query(..., min_length=1),
+    state: str = Query(..., min_length=1),
+    repo: UserRepository = Depends(get_user_repository),
+):
+    prov = _validate_oauth_provider(provider)
+    state_data = await consume_oauth_state(state, expected_provider=prov)
+    profile = await _exchange_oauth_code_with_provider(prov, code, state_data)
+
+    user = await repo.get_or_create_oauth_user(
+        provider=prov,
+        oauth_sub=profile["oauth_sub"],
+        email=profile["email"],
+        name=profile["name"],
+        avatar_url=profile.get("avatar_url"),
+        oauth_tokens=profile.get("tokens"),
+        role=profile.get("role") or "operator",
+    )
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Conta de operador desativada. Contate o administrador."
+        )
+
+    token, expires_in, expires_at, _ = create_access_token(user)
+    response.set_cookie(
+        key="luminapv_token",
+        value=token,
+        httponly=True,
+        max_age=expires_in,
+        samesite="lax",
+    )
+
+    if state_data.get("ui_redirect") and "application/json" not in request.headers.get("accept", ""):
+        redir = RedirectResponse(url=f"/#oauth_token={token}", status_code=status.HTTP_302_FOUND)
+        redir.set_cookie(key="luminapv_token", value=token, httponly=True, max_age=expires_in, samesite="lax")
+        return redir
+
+    logger.info(f"OAuth2 login ({prov}) efetuado: {user.email} (id={user.user_id})")
+    return AuthTokenResponse(
+        access_token=token,
+        token_type="Bearer",
+        expires_in=expires_in,
+        expires_at=expires_at,
+        user=to_public_dto(user, repo),
+    )

@@ -38,6 +38,7 @@ var state = {
   },
   history: {
     items: [],
+    batches: [],
     loading: false,
     error: null,
     selectedItem: null

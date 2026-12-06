@@ -32,11 +32,11 @@ from pydantic import BaseModel, Field
 import redis.asyncio as aioredis
 
 try:
-    from node1_gateway.auth import auth_router, verify_optional_or_enforced_auth, UserRecord
+    from node1_gateway.auth import auth_router, verify_optional_or_enforced_auth, has_scope, UserRecord
     from node1_gateway.history import history_router, history_service
     from node1_gateway.sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
 except ImportError:
-    from auth import auth_router, verify_optional_or_enforced_auth, UserRecord
+    from auth import auth_router, verify_optional_or_enforced_auth, has_scope, UserRecord
     from history import history_router, history_service
     from sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
 
@@ -475,6 +475,7 @@ class BatchCreatedResponse(BaseModel):
 
 class BatchStatusResponse(BaseModel):
     batch_id: str
+    user_id: Optional[str] = None
     status: str
     total_modules: int
     completed_modules: int
@@ -651,10 +652,17 @@ async def analyze_bulk(
             detail="No files received in multipart request key 'files'."
         )
 
+    if current_user is not None and not has_scope(current_user, "batches:write"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permissão insuficiente: perfil somente leitura não pode submeter lotes."
+        )
+
     batch_id = f"batch-{uuid.uuid4().hex[:12]}"
     now_iso = datetime.now(timezone.utc).isoformat()
     total_modules = len(files)
     user_id = current_user.user_id if current_user else "anonymous"
+    is_authenticated = bool(current_user and user_id != "anonymous")
 
     logger.info(f"Ingesting asynchronous batch '{batch_id}' with {total_modules} module scans...")
 
@@ -663,6 +671,7 @@ async def analyze_bulk(
     # 1. Initialize batch tracker in Redis and shared memory fallback
     initial_tracker = {
         "batch_id": batch_id,
+        "user_id": user_id,
         "total_modules": total_modules,
         "completed_modules": 0,
         "failed_modules": 0,
@@ -678,6 +687,8 @@ async def analyze_bulk(
             logger.debug(f"Redis batch tracker init fallback for '{batch_id}': {e}")
 
     _SHARED_LOCAL_BATCH_STORE[batch_id] = initial_tracker
+    if is_authenticated:
+        await history_service.save_user_batch(user_id, initial_tracker)
 
     # 2. Process each image: persist raw bytes and publish task message
     for f in files:
@@ -687,10 +698,9 @@ async def analyze_bulk(
         filename = f.filename or "module.png"
         content_sha256 = hashlib.sha256(content).hexdigest()
         s3_image_key = f"raw_uploads/{batch_id}/{scan_id}.png"
-        user_prefix = f"users/{user_id}" if user_id and user_id != "anonymous" else "anonymous"
-        user_image_key = f"{user_prefix}/scans/{scan_id}_{filename}"
+        user_image_key = f"users/{user_id}/scans/{scan_id}_{filename}" if is_authenticated else None
 
-        # Save raw image to S3 if enabled (both under raw_uploads and user-partitioned gallery)
+        # Save raw image to S3 if enabled (only persist under users/{user_id}/ for authenticated users; never anonymous/*)
         if s3_client is not None and BUCKET_NAME:
             try:
                 await asyncio.to_thread(
@@ -700,13 +710,14 @@ async def analyze_bulk(
                     Body=content,
                     ContentType=f.content_type or "image/png"
                 )
-                await asyncio.to_thread(
-                    s3_client.put_object,
-                    Bucket=BUCKET_NAME,
-                    Key=user_image_key,
-                    Body=content,
-                    ContentType=f.content_type or "image/png"
-                )
+                if user_image_key:
+                    await asyncio.to_thread(
+                        s3_client.put_object,
+                        Bucket=BUCKET_NAME,
+                        Key=user_image_key,
+                        Body=content,
+                        ContentType=f.content_type or "image/png"
+                    )
             except Exception as s3_err:
                 logger.warning(f"S3 raw upload fallback for '{s3_image_key}': {s3_err}")
 
@@ -714,12 +725,14 @@ async def analyze_bulk(
         if client is not None:
             try:
                 await client.set(f"luminapv:raw:{s3_image_key}", content, ex=86400)
-                await client.set(f"luminapv:raw:{user_image_key}", content, ex=86400)
+                if user_image_key:
+                    await client.set(f"luminapv:raw:{user_image_key}", content, ex=86400)
             except Exception:
                 pass
 
         _SHARED_LOCAL_RAW_STORAGE[s3_image_key] = content
-        _SHARED_LOCAL_RAW_STORAGE[user_image_key] = content
+        if user_image_key:
+            _SHARED_LOCAL_RAW_STORAGE[user_image_key] = content
 
         # Task message contract
         task_msg = {
@@ -768,7 +781,10 @@ async def analyze_bulk(
     tags=["Analysis"],
     summary="Poll status and consolidated results of an asynchronous inspection batch"
 )
-async def get_batch_status(batch_id: str):
+async def get_batch_status(
+    batch_id: str,
+    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+):
     """
     Returns the real-time progress and completed inspection results for batch_id.
     When completed_modules + failed_modules == total_modules, status is updated to 'COMPLETED'.
@@ -791,6 +807,18 @@ async def get_batch_status(batch_id: str):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Batch '{batch_id}' not found."
+        )
+
+    batch_owner = batch.get("user_id")
+    if (
+        current_user is not None
+        and batch_owner not in (None, "", "anonymous")
+        and batch_owner != current_user.user_id
+        and (current_user.role or "").strip().lower() not in ("admin", "auditor")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acesso negado: este lote pertence a outro operador."
         )
 
     total = int(batch.get("total_modules", 0))
@@ -820,6 +848,7 @@ async def get_batch_status(batch_id: str):
 
     return BatchStatusResponse(
         batch_id=batch_id,
+        user_id=batch.get("user_id"),
         status=batch.get("status", "PROCESSING"),
         total_modules=total,
         completed_modules=completed,
@@ -927,11 +956,19 @@ async def get_cluster_status():
 
 
 @app.post("/api/v1/cluster/election", tags=["Coordination"])
-async def trigger_cluster_election(action: Optional[str] = "step_down"):
+async def trigger_cluster_election(
+    action: Optional[str] = "step_down",
+    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+):
     """
     Permite simular reeleição de líder no cluster LuminaPV a partir do Gateway (Issue #3).
     Ações suportadas: 'step_down' ou 'reelect'.
     """
+    if current_user is not None and (current_user.role or "").strip().lower() != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acesso restrito a administradores do cluster."
+        )
     client = await resolver.get_client()
     previous_leader = None
     if client is not None:

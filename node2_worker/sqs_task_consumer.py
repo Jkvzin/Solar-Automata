@@ -154,14 +154,48 @@ class WorkerTaskConsumer:
         batch_id: str,
         module_result: Optional[Dict[str, Any]],
         is_failure: bool = False,
-        error_msg: Optional[str] = None
+        error_msg: Optional[str] = None,
+        user_id: Optional[str] = None
     ) -> None:
         """
         Atomically updates the batch status in Redis (luminapv:batch:{batch_id})
-        and synchronizes with in-memory fallback.
+        and synchronizes with in-memory fallback and per-user persisted batch store.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
         client = await self.get_redis()
+        effective_uid = user_id
+        merged_batch: Optional[Dict[str, Any]] = None
+
+        def _apply_update(b: Dict[str, Any]) -> None:
+            if effective_uid and effective_uid != "anonymous":
+                b["user_id"] = effective_uid
+            elif not b.get("user_id"):
+                b["user_id"] = "anonymous"
+
+            if is_failure:
+                b["failed_modules"] = b.get("failed_modules", 0) + 1
+                if error_msg:
+                    b.setdefault("errors", []).append(error_msg)
+            else:
+                results_list = b.setdefault("results", [])
+                scan_id = module_result.get("scan_id") if isinstance(module_result, dict) else None
+                replaced = False
+                if scan_id:
+                    for idx, prev in enumerate(results_list):
+                        if isinstance(prev, dict) and prev.get("scan_id") == scan_id:
+                            results_list[idx] = module_result
+                            replaced = True
+                            break
+                if not replaced:
+                    b["completed_modules"] = b.get("completed_modules", 0) + 1
+                    if module_result:
+                        results_list.append(module_result)
+
+            b["updated_at"] = now_iso
+            total = b.get("total_modules", 1)
+            done = b.get("completed_modules", 0) + b.get("failed_modules", 0)
+            if done >= total:
+                b["status"] = "COMPLETED"
 
         if client is not None:
             try:
@@ -172,6 +206,7 @@ class WorkerTaskConsumer:
                 else:
                     batch_dict = {
                         "batch_id": batch_id,
+                        "user_id": effective_uid or "anonymous",
                         "total_modules": 1,
                         "completed_modules": 0,
                         "failed_modules": 0,
@@ -180,22 +215,9 @@ class WorkerTaskConsumer:
                         "results": []
                     }
 
-                if is_failure:
-                    batch_dict["failed_modules"] = batch_dict.get("failed_modules", 0) + 1
-                    if error_msg:
-                        batch_dict.setdefault("errors", []).append(error_msg)
-                else:
-                    batch_dict["completed_modules"] = batch_dict.get("completed_modules", 0) + 1
-                    if module_result:
-                        batch_dict.setdefault("results", []).append(module_result)
-
-                batch_dict["updated_at"] = now_iso
-                total = batch_dict.get("total_modules", 1)
-                done = batch_dict.get("completed_modules", 0) + batch_dict.get("failed_modules", 0)
-                if done >= total:
-                    batch_dict["status"] = "COMPLETED"
-
+                _apply_update(batch_dict)
                 await client.set(batch_key, json.dumps(batch_dict), ex=86400)
+                merged_batch = batch_dict
             except Exception as e:
                 logger.debug(f"[{self.node_id}] Redis batch update fallback for '{batch_id}': {e}")
 
@@ -203,6 +225,7 @@ class WorkerTaskConsumer:
         async with _SHARED_LOCK:
             b = _SHARED_LOCAL_BATCH_STORE.setdefault(batch_id, {
                 "batch_id": batch_id,
+                "user_id": effective_uid or "anonymous",
                 "total_modules": 1,
                 "completed_modules": 0,
                 "failed_modules": 0,
@@ -210,20 +233,17 @@ class WorkerTaskConsumer:
                 "created_at": now_iso,
                 "results": []
             })
-            if is_failure:
-                b["failed_modules"] = b.get("failed_modules", 0) + 1
-                if error_msg:
-                    b.setdefault("errors", []).append(error_msg)
-            else:
-                b["completed_modules"] = b.get("completed_modules", 0) + 1
-                if module_result:
-                    b.setdefault("results", []).append(module_result)
+            _apply_update(b)
+            if merged_batch is None:
+                merged_batch = json.loads(json.dumps(b))
 
-            b["updated_at"] = now_iso
-            total = b.get("total_modules", 1)
-            done = b.get("completed_modules", 0) + b.get("failed_modules", 0)
-            if done >= total:
-                b["status"] = "COMPLETED"
+        resolved_uid = (merged_batch or {}).get("user_id") or effective_uid
+        if resolved_uid and resolved_uid != "anonymous" and merged_batch is not None:
+            try:
+                from node1_gateway.history import history_service
+                await history_service.save_user_batch(resolved_uid, merged_batch)
+            except Exception:
+                pass
 
     async def process_task_payload(
         self,
@@ -347,18 +367,34 @@ class WorkerTaskConsumer:
                             Body=annotated_bytes,
                             ContentType="image/png"
                         )
+                        task_uid = task.get("user_id")
+                        if task_uid and task_uid != "anonymous":
+                            user_annot_key = f"users/{task_uid}/scans/{scan_id}_annotated.png"
+                            await asyncio.to_thread(
+                                self._s3_client.put_object,
+                                Bucket=self.bucket_name,
+                                Key=user_annot_key,
+                                Body=annotated_bytes,
+                                ContentType="image/png"
+                            )
+                            result_payload["s3_annotated_key"] = user_annot_key
                     except Exception as s3_annot_err:
                         logger.debug(f"Failed to persist annotated image to S3: {s3_annot_err}")
 
             except Exception as cv_err:
                 logger.error(f"[{self.node_id}] CV processing error for '{filename}': {cv_err}")
-                await self.update_batch_tracker(batch_id, None, is_failure=True, error_msg=str(cv_err))
+                await self.update_batch_tracker(batch_id, None, is_failure=True, error_msg=str(cv_err), user_id=task.get("user_id"))
                 self.tasks_failed += 1
                 await self._delete_sqs_message(receipt_handle)
                 return False
 
+        # Ensure scan_id & batch_id are stamped on result_payload for cache-hit deduplication
+        if isinstance(result_payload, dict):
+            result_payload.setdefault("scan_id", scan_id)
+            result_payload.setdefault("batch_id", batch_id)
+
         # 3. Update batch tracker with inspection result
-        await self.update_batch_tracker(batch_id, result_payload, is_failure=False)
+        await self.update_batch_tracker(batch_id, result_payload, is_failure=False, user_id=task.get("user_id"))
         self.tasks_processed += 1
 
         # 4. Acknowledge and delete message from queue
