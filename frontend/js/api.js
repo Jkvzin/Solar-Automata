@@ -395,7 +395,7 @@ function pollBatchAsync(batchId, pollUrl, t0) {
           if (ph) ph.textContent = "FILA SQS · PROCESSANDO (" + completed + "/" + total + " MÓDULOS)";
           if (bar) bar.style.width = Math.max(4, pct) + "%";
 
-          if (bData.status === "COMPLETED" || (completed + failed) >= total) {
+          if (bData.status === "COMPLETED" || bData.status === "COMPLETED_WITH_ERRORS" || (completed + failed) >= total) {
             log("ok", "Lote " + batchId + " concluído com sucesso em " + ((performance.now() - t0) / 1000).toFixed(2).replace(".", ",") + " s · " + completed + " módulo(s) inspecionado(s)");
             if (Array.isArray(bData.modules) && bData.modules.length) {
               var repCount = bData.modules.filter(function(m) { return m.replicated; }).length;
