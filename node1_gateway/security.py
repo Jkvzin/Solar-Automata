@@ -18,6 +18,7 @@ import json
 import os
 import secrets
 from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import urlsplit, urlunsplit
 import uuid
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -31,6 +32,7 @@ from starlette.responses import Response
 LUMINAPV_ENV = os.getenv("LUMINAPV_ENV", "development").strip().lower()
 INSECURE_DEFAULT_JWT_SECRET = "luminapv-industrial-secret-key-2026-hs256-solar-automata"
 INSECURE_DEFAULT_DATA_KEY = "luminapv-dev-data-encryption-key-2026-change-in-prod"
+INSECURE_DEFAULT_INTERNAL_TOKEN = "luminapv-dev-internal-service-token-2026-change-in-prod"
 
 DATA_ENCRYPTION_KEY = os.getenv("DATA_ENCRYPTION_KEY", INSECURE_DEFAULT_DATA_KEY)
 INTERNAL_SERVICE_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
@@ -40,10 +42,32 @@ SENSITIVE_USER_FIELDS = ("oauth_access_token", "oauth_refresh_token", "session_s
 SSE_S3_ENCRYPTION_PARAMS: Dict[str, str] = {"ServerSideEncryption": "AES256"}
 
 
+def mask_url_credentials(url: str) -> str:
+    """Masks embedded username/password credentials in connection URLs (e.g. REDIS_URL)."""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        if not parts.username and not parts.password:
+            return url
+        host_port = parts.hostname or ""
+        if ":" in host_port and not host_port.startswith("["):
+            host_port = f"[{host_port}]"
+        if parts.port is not None:
+            host_port = f"{host_port}:{parts.port}"
+        user_part = "***" if parts.username else ""
+        pass_part = ":***" if parts.password is not None else ""
+        netloc = f"{user_part}{pass_part}@{host_port}" if host_port else f"{user_part}{pass_part}"
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except Exception:
+        return "<masked-url>"
+
+
 def validate_security_configuration(
     env: Optional[str] = None,
     jwt_secret: Optional[str] = None,
     data_key: Optional[str] = None,
+    internal_token: Optional[str] = None,
 ) -> None:
     """
     Fails fast when running in production with insecure default or weak secrets.
@@ -62,6 +86,11 @@ def validate_security_configuration(
         if data_key is not None
         else os.getenv("DATA_ENCRYPTION_KEY", INSECURE_DEFAULT_DATA_KEY)
     )
+    active_internal = (
+        internal_token
+        if internal_token is not None
+        else os.getenv("INTERNAL_SERVICE_TOKEN", "")
+    ).strip()
 
     if not active_jwt or active_jwt == INSECURE_DEFAULT_JWT_SECRET or len(active_jwt) < 32:
         raise RuntimeError(
@@ -72,6 +101,16 @@ def validate_security_configuration(
     if not active_data_key or active_data_key == INSECURE_DEFAULT_DATA_KEY or len(active_data_key) < 32:
         raise RuntimeError(
             "Security violation: DATA_ENCRYPTION_KEY must be explicitly configured with >= 32 characters "
+            "when LUMINAPV_ENV=production."
+        )
+
+    if (
+        not active_internal
+        or active_internal == INSECURE_DEFAULT_INTERNAL_TOKEN
+        or len(active_internal) < 32
+    ):
+        raise RuntimeError(
+            "Security violation: INTERNAL_SERVICE_TOKEN must be explicitly configured with >= 32 characters "
             "when LUMINAPV_ENV=production."
         )
 

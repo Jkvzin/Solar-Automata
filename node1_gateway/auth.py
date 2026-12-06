@@ -65,6 +65,7 @@ validate_security_configuration(
     env=os.getenv("LUMINAPV_ENV", "development"),
     jwt_secret=JWT_SECRET_KEY,
     data_key=os.getenv("DATA_ENCRYPTION_KEY"),
+    internal_token=os.getenv("INTERNAL_SERVICE_TOKEN"),
 )
 
 AUTH_STORAGE_BACKEND = os.getenv("AUTH_STORAGE_BACKEND", "memory").lower()  # "memory" | "s3"
@@ -83,6 +84,8 @@ DEFAULT_OPERATOR_NAME = os.getenv("DEFAULT_OPERATOR_NAME", "Operador Chefe Lumin
 
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 ALLOWED_ROLES = {"user", "operator", "engineer", "auditor", "admin", "viewer"}
+PRIVILEGED_ROLES = {"admin", "auditor", "engineer"}
+ALLOW_SELF_ASSIGN_ROLES = os.getenv("ALLOW_SELF_ASSIGN_ROLES", "false").lower() in ("true", "1", "yes")
 
 REVOKED_JTI_KEY_PREFIX = "luminapv:auth:revoked"
 OAUTH_TOKEN_KEY_PREFIX = "luminapv:auth:oauth"
@@ -775,6 +778,10 @@ def _extract_bearer_token(authorization: Optional[str], request: Optional[Reques
         parts = authorization.strip().split(" ", 1)
         if len(parts) == 2 and parts[0].lower() == "bearer":
             return parts[1].strip()
+    if request is not None:
+        cookie_token = request.cookies.get("luminapv_token")
+        if cookie_token and cookie_token.strip():
+            return cookie_token.strip()
     return None
 
 
@@ -903,6 +910,7 @@ async def register_operator(
     payload: RegisterRequest,
     request: Request,
     response: Response,
+    authorization: Optional[str] = Header(default=None),
     repo: UserRepository = Depends(get_user_repository)
 ):
     email_norm = payload.email.strip().lower()
@@ -935,6 +943,32 @@ async def register_operator(
     if role_norm not in ALLOWED_ROLES:
         role_norm = "operator"
 
+    if role_norm in PRIVILEGED_ROLES:
+        active_env = os.getenv("LUMINAPV_ENV", "development").strip().lower()
+        allow_self = (
+            os.getenv("ALLOW_SELF_ASSIGN_ROLES", "true" if ALLOW_SELF_ASSIGN_ROLES else "false").lower()
+            in ("true", "1", "yes")
+            and active_env not in ("production", "prod")
+        )
+        if not allow_self:
+            caller_token = _extract_bearer_token(authorization, request)
+            if not caller_token:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Registro público não pode atribuir cargo privilegiado; requer administrador ('users:admin')."
+                )
+            try:
+                caller_payload = await decode_and_verify_token_async(caller_token)
+                caller_id = caller_payload.get("sub")
+                caller = await repo.get_user_by_id(caller_id) if caller_id else None
+            except HTTPException:
+                caller = None
+            if caller is None or not caller.is_active or "users:admin" not in get_role_scopes(caller.role):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Permissão insuficiente para criar conta com cargo privilegiado ('users:admin')."
+                )
+
     existing = await repo.get_user_by_email(email_norm)
     if existing is not None:
         raise HTTPException(
@@ -961,6 +995,7 @@ async def register_operator(
     response.set_cookie(
         key="luminapv_token",
         value=token,
+        path="/",
         httponly=True,
         secure=is_https_request(request),
         max_age=expires_in,
@@ -1020,6 +1055,7 @@ async def login_operator(
     response.set_cookie(
         key="luminapv_token",
         value=token,
+        path="/",
         httponly=True,
         secure=is_https_request(request),
         max_age=expires_in,
@@ -1065,7 +1101,13 @@ async def logout_operator(
     if jti:
         await revoke_token_async(jti, exp)
 
-    response.delete_cookie("luminapv_token")
+    response.delete_cookie(
+        key="luminapv_token",
+        path="/",
+        httponly=True,
+        secure=is_https_request(request),
+        samesite="lax"
+    )
     logger.info(f"Sessão encerrada para operador: {payload.get('email', 'unknown')} (jti={jti})")
     return {
         "status": "logged_out",

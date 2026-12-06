@@ -50,6 +50,7 @@ try:
         SSE_S3_ENCRYPTION_PARAMS,
         get_allowed_origins,
         get_internal_service_headers,
+        mask_url_credentials,
         LUMINAPV_ENV,
     )
     from node1_gateway.sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
@@ -72,6 +73,7 @@ except ImportError:
         SSE_S3_ENCRYPTION_PARAMS,
         get_allowed_origins,
         get_internal_service_headers,
+        mask_url_credentials,
         LUMINAPV_ENV,
     )
     from sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
@@ -93,6 +95,15 @@ except ImportError:
         _SHARED_LOCAL_RAW_STORAGE = {}
         _SHARED_LOCAL_TASK_QUEUE = []
         _SHARED_LOCAL_BATCH_STORE = {}
+
+try:
+    from node2_worker.sqs_task_consumer import _SHARED_LOCAL_DLQ, _SHARED_LOCK
+except ImportError:
+    try:
+        from sqs_task_consumer import _SHARED_LOCAL_DLQ, _SHARED_LOCK
+    except ImportError:
+        _SHARED_LOCAL_DLQ = []
+        _SHARED_LOCK = asyncio.Lock()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -623,7 +634,7 @@ async def detailed_health_check(request: Request):
         "service": "node1_gateway",
         "environment": LUMINAPV_ENV,
         "correlation_id": correlation_id,
-        "redis": {"connected": redis_ok, "url": REDIS_URL},
+        "redis": {"connected": redis_ok, "url": mask_url_credentials(REDIS_URL)},
         "workers": {"count": len(nodes), "nodes": nodes},
         "security": {
             "at_rest_encryption": "AES-256-GCM + SSE-S3 (AES256)",
@@ -1091,14 +1102,16 @@ async def trigger_cluster_election(
 @app.get("/api/v1/cluster/dlq", tags=["Security & Administration"])
 async def list_dlq_tasks_protected(
     limit: int = 50,
-    current_user: UserRecord = Depends(require_scopes("cluster:admin")),
+    current_user: UserRecord = Depends(require_scopes("dlq:admin")),
 ):
-    """Inspect Dead-Letter Queue (DLQ) tasks. Protected by RBAC scope 'cluster:admin'."""
+    """Inspect Dead-Letter Queue (DLQ) tasks. Protected by RBAC scope 'dlq:admin'."""
     client = await resolver.get_client()
     items: List[Dict[str, Any]] = []
+    used_redis = False
     if client is not None:
         try:
             raw_items = await client.lrange("luminapv:queue:dlq", 0, max(0, limit - 1))
+            used_redis = True
             for raw in raw_items or []:
                 s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
                 try:
@@ -1106,12 +1119,55 @@ async def list_dlq_tasks_protected(
                 except Exception:
                     items.append({"raw": s})
         except Exception:
-            pass
+            used_redis = False
+    if not used_redis:
+        async with _SHARED_LOCK:
+            items = list(reversed(_SHARED_LOCAL_DLQ[-max(1, limit):]))
     return {
         "status": "ok",
         "requested_by": current_user.user_id,
         "dlq_count": len(items),
         "items": items,
+    }
+
+
+@app.post("/api/v1/cluster/dlq/reprocess", tags=["Security & Administration"])
+async def reprocess_dlq_tasks_protected(
+    max_items: int = 10,
+    current_user: UserRecord = Depends(require_scopes("dlq:admin")),
+):
+    """Re-enqueue failed DLQ items back into the active worker queue. Protected by 'dlq:admin'."""
+    client = await resolver.get_client()
+    requeued = 0
+    used_redis = False
+    if client is not None:
+        try:
+            for _ in range(max(1, max_items)):
+                raw = await client.lindex("luminapv:queue:dlq", 0)
+                if not raw:
+                    break
+                s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                payload = json.loads(s)
+                payload["attempt"] = int(payload.get("attempt", 0))
+                payload["reprocessed_from_dlq"] = True
+                await client.rpush("luminapv:queue:tasks", json.dumps(payload))
+                await client.lrem("luminapv:queue:dlq", 1, raw)
+                requeued += 1
+            used_redis = True
+        except Exception:
+            used_redis = False
+    if not used_redis:
+        async with _SHARED_LOCK:
+            while requeued < max_items and _SHARED_LOCAL_DLQ:
+                item = dict(_SHARED_LOCAL_DLQ.pop(0))
+                item["attempt"] = int(item.get("attempt", 0))
+                item["reprocessed_from_dlq"] = True
+                _SHARED_LOCAL_TASK_QUEUE.append(item)
+                requeued += 1
+    return {
+        "status": "ok",
+        "requested_by": current_user.user_id,
+        "requeued": requeued,
     }
 
 

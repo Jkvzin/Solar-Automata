@@ -49,6 +49,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         cls.gateway_client = TestClient(gateway_app)
 
     def setUp(self):
+        self.gateway_client.cookies.clear()
         worker_module._SHARED_LOCAL_TASK_QUEUE.clear()
         worker_module._SHARED_LOCAL_RAW_STORAGE.clear()
         worker_module._SHARED_LOCAL_BATCH_STORE.clear()
@@ -710,7 +711,15 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         unauth_resp = self.gateway_client.post("/api/v1/cluster/election?action=step_down")
         self.assertEqual(unauth_resp.status_code, 401)
 
-        # Register an admin user and trigger election
+        # Seeded admin logs in to authorize creating a dedicated admin account
+        seed_login = self.gateway_client.post(
+            "/api/auth/login",
+            json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+        )
+        self.assertEqual(seed_login.status_code, 200)
+        seed_admin_tok = seed_login.json()["access_token"]
+
+        # Register an admin user (authorized by seeded admin) and trigger election
         reg_resp = self.gateway_client.post(
             "/api/auth/register",
             json={
@@ -719,6 +728,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
                 "password": "AdminPassword!123",
                 "role": "admin",
             },
+            headers={"Authorization": f"Bearer {seed_admin_tok}"},
         )
         if reg_resp.status_code == 201:
             admin_token = reg_resp.json()["access_token"]
@@ -765,6 +775,13 @@ class TestDistributedAPIIntegration(unittest.TestCase):
 
     def test_auth_register_duplicate_and_logout_revocation(self):
         """POST /api/auth/register creates new operator, rejects duplicate email (409), and POST /api/auth/logout revokes JWT."""
+        seed_login = self.gateway_client.post(
+            "/api/auth/login",
+            json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+        )
+        self.assertEqual(seed_login.status_code, 200)
+        admin_hdr = {"Authorization": f"Bearer {seed_login.json()['access_token']}"}
+
         reg_resp = self.gateway_client.post(
             "/api/auth/register",
             json={
@@ -773,6 +790,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
                 "password": "StrongPassword!123",
                 "role": "engineer",
             },
+            headers=admin_hdr,
         )
         self.assertEqual(reg_resp.status_code, 201)
         reg_data = reg_resp.json()
@@ -789,6 +807,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
                 "password": "StrongPassword!123",
                 "role": "engineer",
             },
+            headers=admin_hdr,
         )
         self.assertEqual(dup_resp.status_code, 409)
 
@@ -1562,6 +1581,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
                 env="production",
                 jwt_secret=INSECURE_DEFAULT_JWT_SECRET,
                 data_key="x" * 40,
+                internal_token="z" * 40,
             )
 
         # Production rejects default or short data key
@@ -1570,6 +1590,23 @@ class TestDistributedAPIIntegration(unittest.TestCase):
                 env="production",
                 jwt_secret="j" * 40,
                 data_key="too-short",
+                internal_token="z" * 40,
+            )
+
+        # Production rejects empty, default, or short INTERNAL_SERVICE_TOKEN
+        with self.assertRaises(RuntimeError):
+            validate_security_configuration(
+                env="production",
+                jwt_secret="j" * 40,
+                data_key="x" * 40,
+                internal_token="",
+            )
+        with self.assertRaises(RuntimeError):
+            validate_security_configuration(
+                env="production",
+                jwt_secret="j" * 40,
+                data_key="x" * 40,
+                internal_token="luminapv-dev-internal-service-token-2026-change-in-prod",
             )
 
         # Production accepts strong secrets
@@ -1577,6 +1614,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             env="production",
             jwt_secret="strong-prod-jwt-secret-key-at-least-32-chars",
             data_key="strong-prod-data-encryption-key-32-chars",
+            internal_token="strong-prod-internal-service-token-32c",
         )
 
     def test_distributed_redis_jti_revocation_across_replicas(self):
@@ -1659,18 +1697,29 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertIn("Secure", set_cookie)
 
     def _register_or_login(self, name: str, email: str, role: str) -> tuple:
+        headers = {}
+        if role in ("admin", "auditor", "engineer"):
+            seed_login = self.gateway_client.post(
+                "/api/auth/login",
+                json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+            )
+            if seed_login.status_code == 200:
+                headers = {"Authorization": f"Bearer {seed_login.json()['access_token']}"}
         resp = self.gateway_client.post(
             "/api/auth/register",
             json={"name": name, "email": email, "password": "StrongPassword!123", "role": role},
+            headers=headers,
         )
         if resp.status_code == 201:
             data = resp.json()
+            self.gateway_client.cookies.clear()
             return data["access_token"], data["user"]["user_id"]
         login = self.gateway_client.post(
             "/api/auth/login",
             json={"email": email, "password": "StrongPassword!123"},
         )
         data = login.json()
+        self.gateway_client.cookies.clear()
         return data["access_token"], data["user"]["user_id"]
 
     def test_rbac_matrix_enforcement_401_403_200(self):
@@ -1914,6 +1963,120 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             self.assertTrue(ok)
         mock_worker_s3.put_object.assert_called_once()
         self.assertEqual(mock_worker_s3.put_object.call_args.kwargs.get("ServerSideEncryption"), "AES256")
+
+    def test_public_register_blocks_privileged_roles_and_allows_admin_creation(self):
+        """
+        Issue #32 Review Fix: Public registration cannot self-assign admin/auditor/engineer (403);
+        only an authenticated admin ('users:admin') can create privileged accounts.
+        """
+        for priv_role in ("admin", "auditor", "engineer"):
+            anon_resp = self.gateway_client.post(
+                "/api/auth/register",
+                json={
+                    "name": f"Self {priv_role}",
+                    "email": f"self.{priv_role}@luminapv.local",
+                    "password": "StrongPassword!123",
+                    "role": priv_role,
+                },
+            )
+            self.assertEqual(anon_resp.status_code, 403)
+
+        # Public operator registration succeeds (201)
+        op_resp = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "Regular Operator",
+                "email": "regular.op.sec@luminapv.local",
+                "password": "StrongPassword!123",
+                "role": "operator",
+            },
+        )
+        self.assertEqual(op_resp.status_code, 201)
+        op_tok = op_resp.json()["access_token"]
+
+        # Non-admin operator cannot elevate or create admin accounts (403)
+        elev_resp = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "Blocked Admin",
+                "email": "blocked.admin@luminapv.local",
+                "password": "StrongPassword!123",
+                "role": "admin",
+            },
+            headers={"Authorization": f"Bearer {op_tok}"},
+        )
+        self.assertEqual(elev_resp.status_code, 403)
+
+        # Authenticated admin can create auditor account (201)
+        seed_login = self.gateway_client.post(
+            "/api/auth/login",
+            json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+        )
+        self.assertEqual(seed_login.status_code, 200)
+        admin_tok = seed_login.json()["access_token"]
+        aud_resp = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "Approved Auditor",
+                "email": "approved.auditor@luminapv.local",
+                "password": "StrongPassword!123",
+                "role": "auditor",
+            },
+            headers={"Authorization": f"Bearer {admin_tok}"},
+        )
+        self.assertEqual(aud_resp.status_code, 201)
+        self.assertEqual(aud_resp.json()["user"]["role"], "auditor")
+
+    def test_health_detailed_masks_redis_credentials(self):
+        """
+        Issue #32 Review Fix: /api/v1/health/detailed masks embedded credentials in REDIS_URL.
+        """
+        with patch.object(gateway_module, "REDIS_URL", "redis://default:super-secret-pass@redis.internal:6379/0"):
+            resp = self.gateway_client.get("/api/v1/health/detailed")
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertNotIn("super-secret-pass", resp.text)
+            self.assertEqual(data["redis"]["url"], "redis://***:***@redis.internal:6379/0")
+
+    def test_httponly_cookie_auth_and_logout_cookie_attributes(self):
+        """
+        Issue #32 Review Fix: HttpOnly cookie 'luminapv_token' authenticates /api/auth/me and
+        /api/auth/logout without Authorization header, and delete_cookie mirrors cookie attributes.
+        """
+        from fastapi.testclient import TestClient
+
+        with TestClient(gateway_module.app, base_url="https://testserver") as cookie_client:
+            login_resp = cookie_client.post(
+                "/api/auth/login",
+                json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+                headers={"X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(login_resp.status_code, 200)
+            login_set_cookie = login_resp.headers.get("set-cookie", "")
+            self.assertIn("Path=/", login_set_cookie)
+            self.assertIn("HttpOnly", login_set_cookie)
+            self.assertIn("Secure", login_set_cookie)
+
+            # Authenticate strictly via HttpOnly cookie (no Authorization header)
+            me_resp = cookie_client.get("/api/auth/me")
+            self.assertEqual(me_resp.status_code, 200)
+            self.assertEqual(me_resp.json()["email"], "operador@luminapv.local")
+
+            # Logout via cookie sets matching delete attributes and revokes JTI
+            logout_resp = cookie_client.post(
+                "/api/auth/logout",
+                headers={"X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(logout_resp.status_code, 200)
+            del_cookie = logout_resp.headers.get("set-cookie", "")
+            self.assertIn("Path=/", del_cookie)
+            self.assertIn("HttpOnly", del_cookie)
+            self.assertIn("Secure", del_cookie)
+            self.assertIn("SameSite=lax", del_cookie)
+
+            # Revoked token is rejected even if cookie is still presented
+            me_after = cookie_client.get("/api/auth/me")
+            self.assertEqual(me_after.status_code, 401)
 
 
 if __name__ == "__main__":

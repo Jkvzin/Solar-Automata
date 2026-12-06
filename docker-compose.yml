@@ -34,7 +34,7 @@ services:
       - WORKER_DNS_NAME=worker-1.luminapv.local
       - REDIS_URL=redis://state.luminapv.local:6379/0
       - LUMINAPV_ENV=${LUMINAPV_ENV:-development}
-      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-luminapv-dev-internal-service-token-2026-change-in-prod}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
@@ -78,7 +78,7 @@ services:
       - WORKER_DNS_NAME=worker-2.luminapv.local
       - REDIS_URL=redis://state.luminapv.local:6379/0
       - LUMINAPV_ENV=${LUMINAPV_ENV:-development}
-      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-luminapv-dev-internal-service-token-2026-change-in-prod}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
@@ -124,7 +124,7 @@ services:
       - LUMINAPV_ENV=${LUMINAPV_ENV:-development}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:-luminapv-industrial-secret-key-2026-hs256-solar-automata}
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:-luminapv-dev-data-encryption-key-2026-change-in-prod}
-      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-luminapv-dev-internal-service-token-2026-change-in-prod}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - LUMINAPV_HTTPS_ENABLED=${LUMINAPV_HTTPS_ENABLED:-false}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
@@ -165,6 +165,8 @@ services:
     ports:
       - "80:80"
       - "443:443"
+    volumes:
+      - ./deploy/tls/certs:/etc/nginx/certs
     depends_on:
       node1_gateway:
         condition: service_healthy
