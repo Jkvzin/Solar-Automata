@@ -11,10 +11,18 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-consolidation:
     name: Unit, Distributed Integration & E2E Consolidation (Python 3.11)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -37,8 +45,8 @@ jobs:
       - name: Install CPU PyTorch and project dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install --no-cache-dir -r node1_gateway/requirements.txt -r node2_worker/requirements.txt
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -r node1_gateway/requirements.txt -r node2_worker/requirements.txt
 
       - name: Run full unittest suite (CV + Integration + E2E)
         shell: bash
@@ -50,13 +58,19 @@ jobs:
         if: always()
         shell: bash
         run: |
+          set -o pipefail
           {
             echo "## LuminaPV Consolidated Test Summary"
             echo ""
             echo "| Metric | Value |"
             echo "| :--- | :--- |"
-            TOTAL=$(grep -E "^Ran [0-9]+ tests" test_output.log | tail -n 1 || echo "N/A")
-            STATUS=$(tail -n 5 test_output.log | tr '\n' ' ')
+            if [ -f test_output.log ]; then
+              TOTAL=$(grep -E "^Ran [0-9]+ tests" test_output.log | tail -n 1 || echo "N/A")
+              STATUS=$(tail -n 5 test_output.log | tr '\n' ' ')
+            else
+              TOTAL="N/A (test step did not run)"
+              STATUS="Setup/dependency step failed before tests executed"
+            fi
             echo "| Result | \`${TOTAL}\` |"
             echo "| Tail | \`${STATUS}\` |"
           } >> "$GITHUB_STEP_SUMMARY"

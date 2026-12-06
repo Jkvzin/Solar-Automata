@@ -18,6 +18,7 @@ Implements:
 import asyncio
 import base64
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
 import os
@@ -28,6 +29,8 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
+
+SSE_S3_ENCRYPTION_PARAMS: Dict[str, str] = {"ServerSideEncryption": "AES256"}
 
 if __name__ == "node1_gateway.history" and "history" not in sys.modules:
     sys.modules["history"] = sys.modules[__name__]
@@ -286,6 +289,7 @@ class UserHistoryService:
         memory_repo: Optional[InMemoryHistoryRepository] = None,
         s3_client_provider: Optional[Callable[[], Any]] = None,
         sqs_client_provider: Optional[Callable[[], Any]] = None,
+        redis_client_provider: Optional[Callable[[], Any]] = None,
         bucket_name: str = DEFAULT_S3_BUCKET,
         aws_region: str = DEFAULT_AWS_REGION,
         queue_url: Optional[str] = None
@@ -293,6 +297,7 @@ class UserHistoryService:
         self.memory_repo = memory_repo or InMemoryHistoryRepository()
         self._s3_client_provider = s3_client_provider
         self._sqs_client_provider = sqs_client_provider
+        self._redis_client_provider = redis_client_provider
         self.bucket_name = bucket_name
         self.aws_region = aws_region
         self.queue_url = queue_url
@@ -306,6 +311,17 @@ class UserHistoryService:
         if self._sqs_client_provider is not None:
             return self._sqs_client_provider()
         return None
+
+    async def get_redis_client(self) -> Any:
+        if self._redis_client_provider is None:
+            return None
+        try:
+            res = self._redis_client_provider()
+            if inspect.isawaitable(res):
+                return await res
+            return res
+        except Exception:
+            return None
 
     def generate_presigned_image_url(
         self,
@@ -437,14 +453,16 @@ class UserHistoryService:
                         Bucket=self.bucket_name,
                         Key=image_key,
                         Body=image_bytes,
-                        ContentType=content_type or "image/png"
+                        ContentType=content_type or "image/png",
+                        **SSE_S3_ENCRYPTION_PARAMS,
                     )
                 await asyncio.to_thread(
                     s3.put_object,
                     Bucket=self.bucket_name,
                     Key=report_key,
                     Body=report_bytes,
-                    ContentType="application/json"
+                    ContentType="application/json",
+                    **SSE_S3_ENCRYPTION_PARAMS,
                 )
             except Exception as aws_err:
                 logger.warning(
@@ -696,6 +714,29 @@ class UserHistoryService:
             "average_cell_degradation_percentage": avg_damage,
         }
 
+    def _batch_rank(self, b: Dict[str, Any]) -> Tuple[int, int, str]:
+        done = int(b.get("completed_modules", 0)) + int(b.get("failed_modules", 0))
+        is_final = 1 if str(b.get("status", "")).upper() in ("COMPLETED", "COMPLETED_WITH_ERRORS") else 0
+        upd = str(b.get("updated_at") or b.get("created_at") or "")
+        return (done, is_final, upd)
+
+    def _pick_fresher_batch(self, existing: Optional[Dict[str, Any]], candidate: Dict[str, Any]) -> Dict[str, Any]:
+        if existing is None:
+            return candidate
+        return candidate if self._batch_rank(candidate) >= self._batch_rank(existing) else existing
+
+    def _normalize_batch_payload(self, user_id: str, raw_batch: Dict[str, Any]) -> Dict[str, Any]:
+        item = dict(raw_batch)
+        raw_mods = list(item.get("modules") or item.get("results") or [])
+        enriched_mods = [self._enrich_with_urls(m) for m in raw_mods if isinstance(m, dict)]
+        item["modules"] = enriched_mods
+        item["results"] = enriched_mods
+        item["batch_summary"] = item.get("batch_summary") or self._compute_batch_summary(enriched_mods)
+        item["s3_batch_key"] = item.get("s3_batch_key") or build_user_batch_key(
+            user_id, str(item.get("batch_id", "batch"))
+        )
+        return item
+
     async def save_user_batch(self, user_id: str, batch_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Persists a batch summary + module list under users/{user_id}/batches/{batch_id}.json."""
         uid = (user_id or "").strip()
@@ -732,6 +773,7 @@ class UserHistoryService:
                     Key=record["s3_batch_key"],
                     Body=json.dumps(record, indent=2).encode("utf-8"),
                     ContentType="application/json",
+                    **SSE_S3_ENCRYPTION_PARAMS,
                 )
             except Exception as exc:
                 logger.warning(f"S3 save_user_batch fallback for '{batch_id}': {exc}")
@@ -743,21 +785,39 @@ class UserHistoryService:
         limit: int = 50,
         offset: int = 0
     ) -> Tuple[List[Dict[str, Any]], int]:
-        """Lists persisted inspection batches for an authenticated user_id across memory and S3."""
+        """Lists persisted inspection batches for an authenticated user_id reconciled across memory, Redis and S3."""
         batches_by_id: Dict[str, Dict[str, Any]] = {}
 
         for b in await self.memory_repo.list_batches(user_id):
             bid = b.get("batch_id")
             if bid:
-                batches_by_id[bid] = b
+                batches_by_id[bid] = self._pick_fresher_batch(batches_by_id.get(bid), b)
 
         try:
             from node2_worker.sqs_task_consumer import _SHARED_LOCAL_BATCH_STORE
             for bid, b in list(_SHARED_LOCAL_BATCH_STORE.items()):
-                if b.get("user_id") == user_id and bid not in batches_by_id:
-                    batches_by_id[bid] = json.loads(json.dumps(b))
+                if b.get("user_id") == user_id:
+                    batches_by_id[bid] = self._pick_fresher_batch(batches_by_id.get(bid), json.loads(json.dumps(b)))
         except Exception:
             pass
+
+        redis_client = await self.get_redis_client()
+        if redis_client is not None:
+            try:
+                user_bids: set = set()
+                if hasattr(redis_client, "smembers"):
+                    raw_bids = await redis_client.smembers(f"luminapv:user:{user_id}:batches") or []
+                    for rb in raw_bids:
+                        user_bids.add(rb.decode("utf-8") if isinstance(rb, (bytes, bytearray)) else str(rb))
+                user_bids.update(batches_by_id.keys())
+                for bid in list(user_bids):
+                    raw_b = await redis_client.get(f"luminapv:batch:{bid}")
+                    if raw_b:
+                        r_batch = json.loads(raw_b.decode("utf-8") if isinstance(raw_b, (bytes, bytearray)) else raw_b)
+                        if isinstance(r_batch, dict) and r_batch.get("user_id") == user_id:
+                            batches_by_id[bid] = self._pick_fresher_batch(batches_by_id.get(bid), r_batch)
+            except Exception as exc:
+                logger.debug(f"Redis list_user_batches reconciliation fallback for '{user_id}': {exc}")
 
         s3 = self.get_s3_client()
         if s3 is not None:
@@ -769,11 +829,18 @@ class UserHistoryService:
                     Prefix=prefix,
                 )
                 if isinstance(list_resp, dict) and isinstance(list_resp.get("Contents"), list):
-                    keys = sorted(
-                        [o["Key"] for o in list_resp["Contents"] if isinstance(o.get("Key"), str) and o["Key"].endswith(".json")],
+                    def _obj_sort_key(obj: Dict[str, Any]) -> Tuple[str, str]:
+                        lm = obj.get("LastModified")
+                        lm_str = lm.isoformat() if hasattr(lm, "isoformat") else str(lm or "")
+                        return (lm_str, str(obj.get("Key") or ""))
+
+                    sorted_objs = sorted(
+                        [o for o in list_resp["Contents"] if isinstance(o.get("Key"), str) and o["Key"].endswith(".json")],
+                        key=_obj_sort_key,
                         reverse=True,
                     )
-                    for key in keys[:limit]:
+                    keys = [o["Key"] for o in sorted_objs]
+                    for key in keys[:max(limit + offset, 200)]:
                         try:
                             resp = await asyncio.to_thread(s3.get_object, Bucket=self.bucket_name, Key=key)
                             body_stream = resp.get("Body") if isinstance(resp, dict) else None
@@ -781,43 +848,63 @@ class UserHistoryService:
                                 raw = body_stream.read()
                                 s3_b = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
                                 bid = s3_b.get("batch_id")
-                                if bid and s3_b.get("user_id", user_id) == user_id and bid not in batches_by_id:
-                                    batches_by_id[bid] = s3_b
-                                    await self.memory_repo.save_batch(user_id, s3_b)
+                                if bid and s3_b.get("user_id", user_id) == user_id:
+                                    merged = self._pick_fresher_batch(batches_by_id.get(bid), s3_b)
+                                    batches_by_id[bid] = merged
+                                    await self.memory_repo.save_batch(user_id, merged)
                         except Exception:
                             pass
             except Exception as exc:
                 logger.debug(f"S3 list_user_batches fallback for '{user_id}': {exc}")
 
         all_batches = list(batches_by_id.values())
-        all_batches.sort(key=lambda b: str(b.get("created_at") or b.get("updated_at") or ""), reverse=True)
+        all_batches.sort(key=lambda b: str(b.get("updated_at") or b.get("created_at") or ""), reverse=True)
         total = len(all_batches)
         sliced = all_batches[offset: offset + limit] if limit > 0 else all_batches[offset:]
-
-        enriched_list: List[Dict[str, Any]] = []
-        for b in sliced:
-            item = dict(b)
-            raw_mods = list(item.get("modules") or item.get("results") or [])
-            enriched_mods = [self._enrich_with_urls(m) for m in raw_mods if isinstance(m, dict)]
-            item["modules"] = enriched_mods
-            item["batch_summary"] = item.get("batch_summary") or self._compute_batch_summary(enriched_mods)
-            item["s3_batch_key"] = item.get("s3_batch_key") or build_user_batch_key(user_id, str(item.get("batch_id", "batch")))
-            enriched_list.append(item)
+        enriched_list = [self._normalize_batch_payload(user_id, b) for b in sliced]
         return enriched_list, total
 
     async def get_user_batch_detail(self, user_id: str, batch_id: str) -> Optional[Dict[str, Any]]:
-        b = await self.memory_repo.get_batch(user_id, batch_id)
-        if b is None:
-            items, _ = await self.list_user_batches(user_id=user_id, limit=200, offset=0)
-            for item in items:
-                if item.get("batch_id") == batch_id:
-                    return item
+        candidate: Optional[Dict[str, Any]] = await self.memory_repo.get_batch(user_id, batch_id)
+
+        try:
+            from node2_worker.sqs_task_consumer import _SHARED_LOCAL_BATCH_STORE
+            shared_b = _SHARED_LOCAL_BATCH_STORE.get(batch_id)
+            if shared_b and shared_b.get("user_id") == user_id:
+                candidate = self._pick_fresher_batch(candidate, json.loads(json.dumps(shared_b)))
+        except Exception:
+            pass
+
+        redis_client = await self.get_redis_client()
+        if redis_client is not None:
+            try:
+                raw_b = await redis_client.get(f"luminapv:batch:{batch_id}")
+                if raw_b:
+                    r_batch = json.loads(raw_b.decode("utf-8") if isinstance(raw_b, (bytes, bytearray)) else raw_b)
+                    if isinstance(r_batch, dict) and r_batch.get("user_id") == user_id:
+                        candidate = self._pick_fresher_batch(candidate, r_batch)
+            except Exception:
+                pass
+
+        s3 = self.get_s3_client()
+        if s3 is not None:
+            direct_key = build_user_batch_key(user_id, batch_id)
+            try:
+                resp = await asyncio.to_thread(s3.get_object, Bucket=self.bucket_name, Key=direct_key)
+                body_stream = resp.get("Body") if isinstance(resp, dict) else None
+                if body_stream and hasattr(body_stream, "read"):
+                    raw = body_stream.read()
+                    s3_b = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+                    if isinstance(s3_b, dict) and s3_b.get("user_id", user_id) == user_id:
+                        candidate = self._pick_fresher_batch(candidate, s3_b)
+            except Exception:
+                pass
+
+        if candidate is None:
             return None
-        raw_mods = list(b.get("modules") or b.get("results") or [])
-        enriched_mods = [self._enrich_with_urls(m) for m in raw_mods if isinstance(m, dict)]
-        b["modules"] = enriched_mods
-        b["batch_summary"] = b.get("batch_summary") or self._compute_batch_summary(enriched_mods)
-        return b
+        normalized = self._normalize_batch_payload(user_id, candidate)
+        await self.memory_repo.save_batch(user_id, normalized)
+        return normalized
 
 
 # Singleton History Repository & Service (wired to main gateway S3/SQS clients)
@@ -1028,8 +1115,20 @@ async def get_user_batch_by_id(
     if detail is not None:
         return detail
 
-    # Anti-IDOR ownership check across repository and shared batch store
+    # Anti-IDOR ownership check across repository, Redis, and shared batch store
     owner_uid = await service.memory_repo.find_batch_owner(batch_id)
+    if owner_uid is None:
+        redis_client = await service.get_redis_client()
+        if redis_client is not None:
+            try:
+                raw_b = await redis_client.get(f"luminapv:batch:{batch_id}")
+                if raw_b:
+                    r_batch = json.loads(raw_b.decode("utf-8") if isinstance(raw_b, (bytes, bytearray)) else raw_b)
+                    uid_cand = r_batch.get("user_id")
+                    if uid_cand not in (None, "", "anonymous"):
+                        owner_uid = uid_cand
+            except Exception:
+                pass
     if owner_uid is None:
         try:
             from node2_worker.sqs_task_consumer import _SHARED_LOCAL_BATCH_STORE
