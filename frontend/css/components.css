@@ -1455,6 +1455,14 @@ canvas.dist {
   font-size: 11px;
 }
 
+.oauth-hint {
+  margin: 2px 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted2);
+  text-align: center;
+}
+
 .batches-strip {
   display: flex;
   flex-direction: column;

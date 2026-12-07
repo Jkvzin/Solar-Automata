@@ -554,13 +554,36 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         auth_module.set_auth_redis_client(coord_redis)
         gateway_module.resolver.redis_client = coord_redis
 
-        # 0. OAuth mock MUST be disabled by default (bypass attempt fails with 503)
-        default_gh = self.gateway_client.get(
-            "/api/v1/auth/oauth/github/authorize",
-            params={"mock_email": "operador@luminapv.local", "mock_role": "admin"},
-        )
-        self.assertEqual(default_gh.status_code, 200)
-        self.assertFalse(default_gh.json()["mock_enabled"])
+        # 0. OAuth mock MUST be disabled by default; unconfigured /authorize fails fast with 503
+        #    and with configured credentials mock_* code bypass still cannot forge a login
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "",
+            "GITHUB_CLIENT_SECRET": "",
+            "GOOGLE_CLIENT_ID": "",
+            "GOOGLE_CLIENT_SECRET": "",
+        }):
+            self.assertEqual(
+                self.gateway_client.get(
+                    "/api/v1/auth/oauth/github/authorize",
+                    params={"mock_email": "operador@luminapv.local", "mock_role": "admin"},
+                ).status_code,
+                503,
+            )
+            self.assertEqual(self.gateway_client.get("/api/v1/auth/oauth/google/authorize").status_code, 503)
+
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "Iv1.e2eprodgithub",
+            "GITHUB_CLIENT_SECRET": "gh-prod-secret",
+        }):
+            default_gh = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/authorize",
+                params={"mock_email": "operador@luminapv.local", "mock_role": "admin"},
+            )
+            self.assertEqual(default_gh.status_code, 200)
+            self.assertFalse(default_gh.json()["mock_enabled"])
+            self.assertIsNone(default_gh.json()["mock_callback_url"])
         self.assertEqual(
             self.gateway_client.get(
                 "/api/v1/auth/oauth/github/callback",
@@ -588,7 +611,9 @@ class TestE2ESystemConsolidation(unittest.TestCase):
 
         with patch.dict(os.environ, {
             "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "Iv1.e2eprodgithub",
             "GITHUB_CLIENT_SECRET": "gh-prod-secret",
+            "GOOGLE_CLIENT_ID": "1234567890-e2e.apps.googleusercontent.com",
             "GOOGLE_CLIENT_SECRET": "gg-prod-secret",
         }):
             with patch("node1_gateway.auth.httpx.AsyncClient", FakeHttp):

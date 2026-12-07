@@ -34,6 +34,7 @@ var state = {
     authenticated: false,
     loading: false,
     oauthCallbackPending: false,
+    oauthProviders: null,
     mode: "login",
     error: null
   },

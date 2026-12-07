@@ -1013,8 +1013,49 @@ function renderAuthUI() {
 
   var oauthGhBtn = $("#oauthGithubBtn");
   var oauthGgBtn = $("#oauthGoogleBtn");
-  if (oauthGhBtn) oauthGhBtn.disabled = !!a.loading;
-  if (oauthGgBtn) oauthGgBtn.disabled = !!a.loading;
+  var oauthHint = $("#oauthStatusHint");
+  var providersStatus = a.oauthProviders || null;
+  var ghStatus = (providersStatus && providersStatus.github) ? providersStatus.github : null;
+  var ggStatus = (providersStatus && providersStatus.google) ? providersStatus.google : null;
+
+  if (oauthGhBtn) {
+    var ghUnavailable = !!(ghStatus && ghStatus.available === false);
+    oauthGhBtn.disabled = !!a.loading || ghUnavailable;
+    if (ghUnavailable) {
+      oauthGhBtn.setAttribute("aria-disabled", "true");
+      oauthGhBtn.title = "OAuth GitHub não configurado no servidor.";
+    } else {
+      oauthGhBtn.removeAttribute("aria-disabled");
+      oauthGhBtn.title = (ghStatus && ghStatus.mock_enabled)
+        ? "Modo desenvolvimento OAuth (GitHub simulado)"
+        : "Entrar com GitHub";
+    }
+  }
+  if (oauthGgBtn) {
+    var ggUnavailable = !!(ggStatus && ggStatus.available === false);
+    oauthGgBtn.disabled = !!a.loading || ggUnavailable;
+    if (ggUnavailable) {
+      oauthGgBtn.setAttribute("aria-disabled", "true");
+      oauthGgBtn.title = "OAuth Google não configurado no servidor.";
+    } else {
+      oauthGgBtn.removeAttribute("aria-disabled");
+      oauthGgBtn.title = (ggStatus && ggStatus.mock_enabled)
+        ? "Modo desenvolvimento OAuth (Google simulado)"
+        : "Entrar com Google";
+    }
+  }
+  if (oauthHint) {
+    if (ghStatus && ggStatus && ghStatus.available === false && ggStatus.available === false) {
+      oauthHint.hidden = false;
+      oauthHint.textContent = "Login OAuth indisponível no momento (credenciais não configuradas). Entre com e-mail e senha.";
+    } else if ((ghStatus && ghStatus.mock_enabled) || (ggStatus && ggStatus.mock_enabled)) {
+      oauthHint.hidden = false;
+      oauthHint.textContent = "OAuth em modo sandbox de desenvolvimento local.";
+    } else {
+      oauthHint.hidden = true;
+      oauthHint.textContent = "";
+    }
+  }
 
   if (btnLabel) {
     btnLabel.textContent = (a.authenticated && a.user) ? "Sair" : "Entrar";
@@ -1056,6 +1097,9 @@ function openAuthModal(mode, errorMsg) {
   state.auth.error = errorMsg || null;
   backdrop.hidden = false;
   renderAuthUI();
+  if (state.auth.oauthProviders === null && typeof fetchAuthStatus === "function") {
+    fetchAuthStatus();
+  }
   var firstInput = state.auth.mode === "register" ? $("#authName") : $("#authEmail");
   if (firstInput) setTimeout(function() { firstInput.focus(); }, 30);
 }
