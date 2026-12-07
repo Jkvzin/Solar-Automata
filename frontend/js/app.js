@@ -672,6 +672,7 @@ function boot() {
     loadLocalModules();
   }
   renderAll();
+  if (typeof fetchAuthStatus === "function") fetchAuthStatus();
   if (typeof authVerifySession === "function") authVerifySession();
   var sbH = $("#sbHttp");
   if (sbH) sbH.textContent = "HTTP --";

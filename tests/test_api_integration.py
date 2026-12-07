@@ -2733,19 +2733,61 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         import io
         import time
 
-        # 0. OAuth mock must be disabled by default and mock_* bypass rejected
-        def_auth = self.gateway_client.get(
-            "/api/v1/auth/oauth/github/authorize",
-            params={"mock_email": "attacker@luminapv.local", "mock_role": "admin"},
-        )
-        self.assertEqual(def_auth.status_code, 200)
-        self.assertFalse(def_auth.json()["mock_enabled"])
-        self.assertIsNone(def_auth.json()["mock_callback_url"])
-        blocked_mock_cb = self.gateway_client.get(
+        # 0. Unconfigured OAuth providers fail-fast with 503 on /authorize, and mock_* bypass is blocked even with credentials
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "",
+            "GITHUB_CLIENT_SECRET": "",
+            "GOOGLE_CLIENT_ID": "",
+            "GOOGLE_CLIENT_SECRET": "",
+        }):
+            unconf_gh = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/authorize",
+                params={"mock_email": "attacker@luminapv.local", "mock_role": "admin"},
+            )
+            self.assertEqual(unconf_gh.status_code, 503)
+            self.assertIn("GITHUB_CLIENT_ID", unconf_gh.json().get("detail", ""))
+            unconf_gg = self.gateway_client.get("/api/v1/auth/oauth/google/authorize")
+            self.assertEqual(unconf_gg.status_code, 503)
+            self.assertIn("GOOGLE_CLIENT_ID", unconf_gg.json().get("detail", ""))
+
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "Iv1.realgithubclient",
+            "GITHUB_CLIENT_SECRET": "sec-gh-real",
+        }):
+            def_auth = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/authorize",
+                params={"mock_email": "attacker@luminapv.local", "mock_role": "admin"},
+            )
+            self.assertEqual(def_auth.status_code, 200)
+            self.assertFalse(def_auth.json()["mock_enabled"])
+            self.assertIsNone(def_auth.json()["mock_callback_url"])
+
+            class _RejectMockCodeClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *args):
+                    return False
+                async def post(self, url, **kwargs):
+                    return unittest.mock.MagicMock(status_code=400, json=lambda: {"error": "bad_verification_code"})
+
+            with patch("node1_gateway.auth.httpx.AsyncClient", _RejectMockCodeClient):
+                blocked_mock_cb = self.gateway_client.get(
+                    "/api/v1/auth/oauth/github/callback",
+                    params={"code": "mock_bypass_123", "state": def_auth.json()["state"]},
+                )
+                self.assertEqual(blocked_mock_cb.status_code, 502)
+
+            # Without secret, callback also fails with 503 instead of accepting mock_* code
+            auth2 = self.gateway_client.get("/api/v1/auth/oauth/github/authorize").json()
+        blocked_no_secret_cb = self.gateway_client.get(
             "/api/v1/auth/oauth/github/callback",
-            params={"code": "mock_bypass_123", "state": def_auth.json()["state"]},
+            params={"code": "mock_bypass_123", "state": auth2["state"]},
         )
-        self.assertEqual(blocked_mock_cb.status_code, 503)
+        self.assertEqual(blocked_no_secret_cb.status_code, 503)
 
         # 1. GitHub OAuth authorize -> callback (explicitly enabling mock mode for test)
         with patch.dict(os.environ, {"OAUTH_MOCK_ENABLED": "true"}):
@@ -2829,7 +2871,11 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             self.assertEqual(exp_resp.status_code, 400)
 
         # Unverified Google email rejected when using real provider exchange
-        with patch.dict(os.environ, {"OAUTH_MOCK_ENABLED": "false", "GOOGLE_CLIENT_SECRET": "sec-g"}):
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GOOGLE_CLIENT_ID": "1234567890-test.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "sec-g",
+        }):
             g_auth_real = self.gateway_client.get("/api/v1/auth/oauth/google/authorize").json()
 
             class _FakeHttpClient:
@@ -3262,6 +3308,190 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(b_poll.status_code, 200)
         self.assertEqual(b_poll.json()["status"], "COMPLETED")
         self.assertEqual(b_poll.json()["modules"][0].get("correlation_id"), custom_cid)
+
+    def test_oauth_aws_and_fail_fast_validation(self):
+        """
+        Issue #46: Validates fail-fast 503 when OAuth credentials are missing/placeholders,
+        Google AWS URL rules (rejects raw EC2 IP, .local, non-localhost HTTP), AWS HTTPS/CloudFront
+        forwarding, Host-header injection protection, /api/v1/auth/status provider availability,
+        CSP avatar domains, S3UserRepository.list_users decryption, and HTML error redirect.
+        """
+        from node1_gateway import auth as auth_mod
+        from node1_gateway.auth import (
+            InMemoryUserRepository,
+            S3UserRepository,
+            SENSITIVE_USER_FIELDS,
+        )
+        from node1_gateway.security import data_encryptor
+        import io
+        import urllib.parse
+
+        # 1. Empty env var (Docker Compose default) or placeholder client_id -> 503 fail-fast
+        for bad_cid in ("", "luminapv-google-dev-client", "luminapv-github-dev-client"):
+            with patch.dict(os.environ, {
+                "OAUTH_MOCK_ENABLED": "false",
+                "GOOGLE_CLIENT_ID": bad_cid,
+                "GOOGLE_CLIENT_SECRET": "sec-g" if bad_cid else "",
+            }):
+                r = self.gateway_client.get("/api/v1/auth/oauth/google/authorize")
+                self.assertEqual(r.status_code, 503)
+
+        # 2. Google rejects raw EC2 IP, public HTTP domain, and .local hostnames -> 503 before redirect
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GOOGLE_CLIENT_ID": "1234567890-aws.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "sec-aws",
+            "OAUTH_ALLOWED_REDIRECT_BASES": "",
+        }):
+            for bad_base in (
+                "http://3.14.15.92:8080",
+                "http://ec2-3-14-15-92.us-east-2.compute.amazonaws.com:8080",
+                "https://gateway.luminapv.local",
+            ):
+                with patch.dict(os.environ, {"OAUTH_REDIRECT_BASE_URL": bad_base}):
+                    r = self.gateway_client.get("/api/v1/auth/oauth/google/authorize")
+                    self.assertEqual(r.status_code, 503, f"Expected 503 for {bad_base}")
+
+        # 3. Valid AWS HTTPS domain with X-Forwarded-Proto & CloudFront-Forwarded-Proto + Host-header protection
+        with patch.dict(os.environ, {
+            "LUMINAPV_ENV": "production",
+            "OAUTH_MOCK_ENABLED": "false",
+            "GOOGLE_CLIENT_ID": "1234567890-aws.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "sec-aws",
+            "OAUTH_REDIRECT_BASE_URL": "https://luminapv.example.com",
+            "OAUTH_ALLOWED_REDIRECT_BASES": "https://staging.example.com",
+        }):
+            r_alb = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                headers={"Host": "luminapv.example.com", "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(r_alb.status_code, 200)
+            self.assertEqual(
+                r_alb.json()["redirect_uri"],
+                "https://luminapv.example.com/api/v1/auth/oauth/google/callback",
+            )
+            self.assertIn("https://lh3.googleusercontent.com", r_alb.headers.get("content-security-policy", ""))
+            self.assertIn("https://avatars.githubusercontent.com", r_alb.headers.get("content-security-policy", ""))
+            set_cookie_hdr = "; ".join(r_alb.headers.get_list("set-cookie"))
+            self.assertIn("luminapv_oauth_state=", set_cookie_hdr)
+            self.assertIn("Secure", set_cookie_hdr)
+
+            r_cf = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                headers={"Host": "luminapv.example.com", "CloudFront-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(r_cf.status_code, 200)
+            self.assertIn("Secure", "; ".join(r_cf.headers.get_list("set-cookie")))
+
+            # Multi-domain allowlisted staging origin
+            r_stg = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                headers={"X-Forwarded-Host": "staging.example.com", "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(r_stg.status_code, 200)
+            self.assertEqual(
+                r_stg.json()["redirect_uri"],
+                "https://staging.example.com/api/v1/auth/oauth/google/callback",
+            )
+
+            # Host-header injection attempt MUST fall back to canonical OAUTH_REDIRECT_BASE_URL
+            r_evil = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                headers={
+                    "Host": "evil.attacker.com",
+                    "X-Forwarded-Host": "evil.attacker.com",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            self.assertEqual(r_evil.status_code, 200)
+            self.assertEqual(
+                r_evil.json()["redirect_uri"],
+                "https://luminapv.example.com/api/v1/auth/oauth/google/callback",
+            )
+
+        # 4. Local TLS proxy (https://localhost) with default OAUTH_REDIRECT_BASE_URL=http://localhost:8080
+        with patch.dict(os.environ, {
+            "LUMINAPV_ENV": "development",
+            "OAUTH_MOCK_ENABLED": "false",
+            "GOOGLE_CLIENT_ID": "1234567890-local.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "sec-local",
+            "OAUTH_REDIRECT_BASE_URL": "http://localhost:8080",
+            "OAUTH_ALLOWED_REDIRECT_BASES": "",
+        }):
+            r_tls = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                headers={"Host": "localhost", "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(r_tls.status_code, 200)
+            self.assertEqual(r_tls.json()["redirect_uri"], "https://localhost/api/v1/auth/oauth/google/callback")
+            self.assertIn("Secure", "; ".join(r_tls.headers.get_list("set-cookie")))
+
+        # 5. /api/v1/auth/status reports real per-provider availability across unconfigured / live / mock
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "",
+            "GITHUB_CLIENT_SECRET": "",
+            "GOOGLE_CLIENT_ID": "1234567890-live.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "sec-live",
+        }):
+            st_live = self.gateway_client.get("/api/v1/auth/status").json()["oauth_providers_status"]
+            self.assertFalse(st_live["github"]["available"])
+            self.assertEqual(st_live["github"]["mode"], "unconfigured")
+            self.assertTrue(st_live["google"]["available"])
+            self.assertEqual(st_live["google"]["mode"], "live")
+
+        with patch.dict(os.environ, {"LUMINAPV_ENV": "development", "OAUTH_MOCK_ENABLED": "true"}):
+            st_mock = self.gateway_client.get("/api/v1/auth/status").json()["oauth_providers_status"]
+            self.assertTrue(st_mock["github"]["available"])
+            self.assertTrue(st_mock["github"]["mock_enabled"])
+            self.assertEqual(st_mock["github"]["mode"], "mock")
+
+        # 6. Browser Accept: text/html callback error redirects cleanly to /#oauth_error=...
+        html_err = self.gateway_client.get(
+            "/api/v1/auth/oauth/google/callback",
+            params={"code": "bad-code", "state": "non-existent-state"},
+            headers={"Accept": "text/html,application/xhtml+xml"},
+            follow_redirects=False,
+        )
+        self.assertEqual(html_err.status_code, 302)
+        loc = html_err.headers.get("location", "")
+        self.assertTrue(loc.startswith("/#oauth_error="))
+        self.assertIn("state", urllib.parse.unquote(loc))
+
+        # 7. S3UserRepository.list_users decrypts SENSITIVE_USER_FIELDS stored encrypted in S3
+        s3_objs = {}
+        mock_s3 = unittest.mock.MagicMock()
+        mock_s3.put_object.side_effect = lambda Bucket, Key, Body, **kw: s3_objs.__setitem__(Key, Body)
+        mock_s3.get_object.side_effect = lambda Bucket, Key: {"Body": io.BytesIO(s3_objs[Key])}
+        mock_s3.list_objects_v2.side_effect = lambda Bucket, Prefix="": {
+            "Contents": [{"Key": k} for k in s3_objs.keys() if k.startswith(Prefix)]
+        }
+        s3_repo = S3UserRepository(
+            bucket_name="test-bucket",
+            prefix="auth",
+            s3_client=mock_s3,
+            fallback_repo=InMemoryUserRepository(seed_default=False),
+        )
+        u_saved = asyncio.run(s3_repo.get_or_create_oauth_user(
+            provider="google",
+            oauth_sub="sub-list-1",
+            email="list.decrypt@luminapv.local",
+            name="Decrypt Check",
+            oauth_tokens={"access_token": "ya29.tok"},
+        ))
+        user_key = f"auth/users/by-id/{u_saved.user_id}.json"
+        raw_obj = json.loads(s3_objs[user_key].decode("utf-8"))
+        raw_obj["session_secret"] = data_encryptor.encrypt_text("secret-session-value")
+        s3_objs[user_key] = json.dumps(raw_obj).encode("utf-8")
+        listed = asyncio.run(s3_repo.list_users())
+        matched = [u for u in listed if u.user_id == u_saved.user_id]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0].session_secret, "secret-session-value")
+        for f in SENSITIVE_USER_FIELDS:
+            val = getattr(matched[0], f, None)
+            if val:
+                self.assertFalse(str(val).startswith("enc:v1:"))
+        _ = auth_mod
 
     def test_sqs_audit_guard_reaper_set_skip_and_cache_hit_s3_dedup(self):
         """

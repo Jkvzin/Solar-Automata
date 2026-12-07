@@ -844,6 +844,29 @@ function authRegister(name, email, password, passwordConfirm) {
     });
 }
 
+function fetchAuthStatus() {
+  var statusUrl = (typeof AUTH_STATUS_ENDPOINT !== "undefined") ? AUTH_STATUS_ENDPOINT : "/api/v1/auth/status";
+  return fetch(statusUrl, {
+    method: "GET",
+    credentials: "same-origin",
+    cache: "no-store"
+  })
+    .then(function(res) {
+      if (!res.ok) return null;
+      return res.json();
+    })
+    .then(function(body) {
+      if (body && body.oauth_providers_status && state.auth) {
+        state.auth.oauthProviders = body.oauth_providers_status;
+        if (typeof renderAuthUI === "function") renderAuthUI();
+      }
+      return body;
+    })
+    .catch(function() {
+      return null;
+    });
+}
+
 function authOAuthLogin(provider) {
   var prov = String(provider || "").toLowerCase();
   var prefix = (typeof OAUTH_ENDPOINT_PREFIX !== "undefined") ? OAUTH_ENDPOINT_PREFIX : "/api/v1/auth/oauth";
@@ -888,6 +911,9 @@ function authOAuthLogin(provider) {
         });
       }
       if (authData && authData.authorization_url) {
+        if (/[?&]client_id=(&|$)/.test(String(authData.authorization_url))) {
+          throw new Error("Provedor OAuth (" + prov.toUpperCase() + ") sem CLIENT_ID configurado no servidor.");
+        }
         window.location.href = authData.authorization_url;
         return authData;
       }

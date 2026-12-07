@@ -225,6 +225,9 @@ def is_https_request(request: Optional[Request] = None) -> bool:
     forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     if forwarded_proto == "https":
         return True
+    cf_proto = (request.headers.get("cloudfront-forwarded-proto") or "").split(",")[0].strip().lower()
+    if cf_proto == "https":
+        return True
     return str(request.url.scheme).lower() == "https"
 
 
@@ -260,7 +263,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
     CSP_POLICY = (
         "default-src 'self'; "
-        "img-src 'self' data: blob: https://*.amazonaws.com; "
+        "img-src 'self' data: blob: https://*.amazonaws.com https://lh3.googleusercontent.com https://avatars.githubusercontent.com; "
         "script-src 'self' 'unsafe-inline'; "
         "style-src 'self' 'unsafe-inline'; "
         "connect-src 'self' https://localhost https://gateway.luminapv.local http://localhost:8080; "

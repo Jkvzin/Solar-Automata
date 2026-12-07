@@ -41,6 +41,7 @@ try:
         get_role_scopes,
         get_user_repository,
         has_scope,
+        log_oauth_startup_diagnostics,
         require_roles,
         require_scopes,
         set_auth_redis_client,
@@ -81,6 +82,7 @@ except ImportError:
         get_role_scopes,
         get_user_repository,
         has_scope,
+        log_oauth_startup_diagnostics,
         require_roles,
         require_scopes,
         set_auth_redis_client,
@@ -489,6 +491,7 @@ ring_buffer_handler.set_redis_provider(lambda: resolver.redis_client)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ring_buffer_handler.bind_event_loop(asyncio.get_running_loop())
+    log_oauth_startup_diagnostics()
     client = await resolver.get_client()
     set_auth_redis_client(client)
     await lock_manager.get_client()

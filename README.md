@@ -28,6 +28,8 @@ Combining a TLS reverse proxy, an asynchronous API gateway with OAuth 2.0/RBAC/A
 - [Automated Testing & Verification](#6-automated-testing--verification)
 - [Industrial Frontend Console (LuminaPV)](#7-industrial-frontend-console-luminapv)
 - [Google Cloud Run Deployment](#8-google-cloud-run-deployment)
+- [Google Cloud Run Deployment](#8-google-cloud-run-deployment)
+- [AWS & OAuth 2.0 Deployment (Google / GitHub)](#81-aws--oauth-20-deployment-google--github)
 - [Distributed Systems Architecture (Entregas 3, 4 & 5)](#9-distributed-systems-architecture-entregas-3-4--5)
 - [EL Hardware & Inspection Principles](#10-el-hardware--inspection-principles)
 - [License & Credits](#11-license--credits)
@@ -446,6 +448,32 @@ The frontend is built according to the **VS Code Dark Technical** industrial des
 
 Solar-Automata is fully containerized and production-ready for deployment on **Google Cloud Run**. Detailed step-by-step CLI commands, Work Queue (`REDIS_URL` / AWS SQS/S3) setup, production security key requirements (`>= 32` chars), IAM configuration, and authenticated smoke tests are available in:
 📄 **[DEPLOYMENT_GCP.md](DEPLOYMENT_GCP.md)**
+
+---
+
+## 8.1. AWS & OAuth 2.0 Deployment (Google / GitHub)
+
+Copy `.env.example` to `.env` before running `docker compose up -d` or deploying on AWS (EC2 / ECS / ALB / CloudFront).
+
+### Important Google OAuth 2.0 Rules for AWS
+- Google OAuth **Web application** clients reject raw IP addresses (including EC2 public IPs like `3.14.x.x`), `.local` hostnames, and plain HTTP outside `localhost` with `Erro 400: invalid_request (flowName=GeneralOAuthFlow)`.
+- On AWS, serve the gateway behind a public DNS domain over **HTTPS** (AWS ALB / CloudFront + ACM certificate, or Nginx TLS + Let's Encrypt), set `LUMINAPV_ENV=production`, `LUMINAPV_HTTPS_ENABLED=true`, and point `OAUTH_REDIRECT_BASE_URL=https://luminapv.yourdomain.com`.
+- Include all public origins in `ALLOWED_ORIGINS` (and `OAUTH_ALLOWED_REDIRECT_BASES` if serving multiple hostnames/environments).
+
+### Provider Console Setup
+1. **Google Cloud Console** (`APIs & Services` -> `Credentials` -> `Create OAuth client ID`):
+   - **Application type:** `Web application`
+   - **Authorized JavaScript origins:**
+     - Local: `http://localhost:8080`, `https://localhost`
+     - AWS: `https://luminapv.yourdomain.com`
+   - **Authorized redirect URIs:**
+     - Local: `http://localhost:8080/api/v1/auth/oauth/google/callback`, `https://localhost/api/v1/auth/oauth/google/callback`
+     - AWS: `https://luminapv.yourdomain.com/api/v1/auth/oauth/google/callback`
+   - On **OAuth consent screen**, add your Google account under **Test users** while the app is in `Testing` status.
+2. **GitHub OAuth App** (`Settings` -> `Developer settings` -> `OAuth Apps`):
+   - **Authorization callback URL:** `<OAUTH_REDIRECT_BASE_URL>/api/v1/auth/oauth/github/callback`
+3. **Local Development Sandbox (without external credentials):**
+   - Set `OAUTH_MOCK_ENABLED=true` in `.env` (`LUMINAPV_ENV=development`). Production (`LUMINAPV_ENV=production`) always forces mock OAuth off.
 
 ---
 

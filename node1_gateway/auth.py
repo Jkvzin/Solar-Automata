@@ -19,6 +19,7 @@ import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -27,7 +28,7 @@ import secrets
 import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 import uuid
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -94,11 +95,19 @@ AUTH_ENFORCE_PROTECTED_ROUTES = os.getenv("AUTH_ENFORCE_PROTECTED_ROUTES", "fals
 
 OAUTH_MOCK_ENABLED = os.getenv("OAUTH_MOCK_ENABLED", "false").lower() in ("true", "1", "yes")
 OAUTH_REDIRECT_BASE_URL = os.getenv("OAUTH_REDIRECT_BASE_URL", "http://localhost:8080").rstrip("/")
+OAUTH_ALLOWED_REDIRECT_BASES = os.getenv("OAUTH_ALLOWED_REDIRECT_BASES", "").strip()
 OAUTH_STATE_TTL_SECONDS = int(os.getenv("OAUTH_STATE_TTL_SECONDS", "300"))
-GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "luminapv-github-dev-client")
-GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "")
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "luminapv-google-dev-client")
-GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "").strip()
+GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "").strip()
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+_OAUTH_PLACEHOLDER_CLIENT_IDS = frozenset({
+    "luminapv-github-dev-client",
+    "luminapv-google-dev-client",
+    "your-google-client-id",
+    "your-github-client-id",
+    "changeme",
+})
 
 DEFAULT_OPERATOR_EMAIL = os.getenv("DEFAULT_OPERATOR_EMAIL", "operador@luminapv.local")
 DEFAULT_OPERATOR_PASSWORD = os.getenv("DEFAULT_OPERATOR_PASSWORD", "LuminaPV@2026")
@@ -938,7 +947,8 @@ class S3UserRepository(UserRepository):
                             Key=key,
                         )
                         raw = u_resp["Body"].read().decode("utf-8")
-                        rec = UserRecord(**json.loads(raw))
+                        parsed = data_encryptor.decrypt_fields(json.loads(raw), SENSITIVE_USER_FIELDS)
+                        rec = UserRecord(**parsed)
                         by_id[rec.user_id] = rec
                         if await self.fallback.get_user_by_id(rec.user_id) is None:
                             await self.fallback.create_user(rec)
@@ -1401,6 +1411,7 @@ async def get_auth_subsystem_status(repo: UserRepository = Depends(get_user_repo
         "password_kdf": f"PBKDF2-HMAC-SHA256 ({PBKDF2_ITERATIONS} iterations)",
         "enforce_protected_routes": AUTH_ENFORCE_PROTECTED_ROUTES,
         "oauth_providers": ["github", "google"],
+        "oauth_providers_status": {p: _get_oauth_provider_status(p) for p in ("github", "google")},
         "oauth_mock_enabled": _is_oauth_mock_enabled(),
         "registered_operators_count": len(users),
         "rbac_roles": sorted(list(ROLE_SCOPES.keys())),
@@ -1591,12 +1602,177 @@ async def consume_oauth_state(
 
 def _provider_client_credentials(provider: str) -> Tuple[str, str]:
     if provider == "github":
-        cid = os.getenv("GITHUB_CLIENT_ID") or GITHUB_CLIENT_ID
-        csec = os.getenv("GITHUB_CLIENT_SECRET") or GITHUB_CLIENT_SECRET
+        env_id = os.getenv("GITHUB_CLIENT_ID")
+        env_sec = os.getenv("GITHUB_CLIENT_SECRET")
+        cid = (env_id if env_id is not None else GITHUB_CLIENT_ID).strip()
+        csec = (env_sec if env_sec is not None else GITHUB_CLIENT_SECRET).strip()
         return cid, csec
-    cid = os.getenv("GOOGLE_CLIENT_ID") or GOOGLE_CLIENT_ID
-    csec = os.getenv("GOOGLE_CLIENT_SECRET") or GOOGLE_CLIENT_SECRET
+    env_id = os.getenv("GOOGLE_CLIENT_ID")
+    env_sec = os.getenv("GOOGLE_CLIENT_SECRET")
+    cid = (env_id if env_id is not None else GOOGLE_CLIENT_ID).strip()
+    csec = (env_sec if env_sec is not None else GOOGLE_CLIENT_SECRET).strip()
     return cid, csec
+
+
+def _is_oauth_provider_configured(provider: str) -> bool:
+    cid, csec = _provider_client_credentials(provider)
+    return bool(
+        cid
+        and csec
+        and cid.lower() not in _OAUTH_PLACEHOLDER_CLIENT_IDS
+        and not any(ch.isspace() for ch in cid)
+    )
+
+
+def _get_oauth_provider_status(provider: str) -> Dict[str, Any]:
+    configured = _is_oauth_provider_configured(provider)
+    mock_enabled = _is_oauth_mock_enabled()
+    return {
+        "configured": configured,
+        "mock_enabled": mock_enabled,
+        "available": bool(configured or mock_enabled),
+        "mode": "mock" if mock_enabled else ("live" if configured else "unconfigured"),
+    }
+
+
+def _normalize_base_url(raw: str) -> Optional[str]:
+    cleaned = (raw or "").strip().rstrip("/")
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return None
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    if not parsed.hostname or parsed.username or parsed.password:
+        return None
+    if parsed.query or parsed.fragment or (parsed.path and parsed.path != "/"):
+        return None
+    host = parsed.hostname.lower()
+    host_part = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        netloc = f"{host_part}:{port}"
+    else:
+        netloc = host_part
+    return f"{scheme}://{netloc}"
+
+
+def _get_trusted_oauth_redirect_bases() -> List[str]:
+    candidates: List[str] = []
+
+    def _add(raw_val: str) -> None:
+        norm = _normalize_base_url(raw_val)
+        if norm and norm not in candidates:
+            candidates.append(norm)
+
+    canonical_raw = os.getenv("OAUTH_REDIRECT_BASE_URL", OAUTH_REDIRECT_BASE_URL)
+    _add(canonical_raw)
+
+    allowed_extra = os.getenv("OAUTH_ALLOWED_REDIRECT_BASES", OAUTH_ALLOWED_REDIRECT_BASES)
+    for item in allowed_extra.split(","):
+        if item.strip():
+            _add(item)
+
+    cors_raw = os.getenv("ALLOWED_ORIGINS", "")
+    for item in cors_raw.split(","):
+        s = item.strip()
+        if s and s != "*":
+            _add(s)
+
+    active_env = os.getenv("LUMINAPV_ENV", "development").strip().lower()
+    if active_env not in ("production", "prod"):
+        canonical_norm = _normalize_base_url(canonical_raw)
+        if canonical_norm in ("http://localhost:8080", "https://localhost"):
+            _add("https://localhost")
+            _add("http://localhost:8080")
+
+    return candidates
+
+
+def _resolve_oauth_redirect_base_url(request: Optional[Request]) -> str:
+    raw_canonical = os.getenv("OAUTH_REDIRECT_BASE_URL", OAUTH_REDIRECT_BASE_URL).strip().rstrip("/")
+    canonical = _normalize_base_url(raw_canonical) or raw_canonical
+    if request is not None:
+        proto = "https" if is_https_request(request) else "http"
+        raw_host = (
+            (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+            or (request.headers.get("host") or "").strip()
+            or request.url.netloc
+        )
+        candidate = _normalize_base_url(f"{proto}://{raw_host}")
+        if candidate and candidate in _get_trusted_oauth_redirect_bases():
+            return candidate
+    return canonical
+
+
+def _validate_oauth_redirect_uri(provider: str, redirect_uri: str) -> Optional[str]:
+    if not redirect_uri or any(ch.isspace() for ch in redirect_uri):
+        return (
+            "OAUTH_REDIRECT_BASE_URL inválido: a URL base de redirecionamento OAuth "
+            "não pode ser vazia nem conter espaços."
+        )
+    parsed = urlparse(redirect_uri)
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not hostname:
+        return (
+            f"OAUTH_REDIRECT_BASE_URL malformado ('{redirect_uri}'): "
+            "informe uma URL HTTP ou HTTPS completa (ex.: https://app.seudominio.com)."
+        )
+
+    if provider == "google":
+        is_ip = False
+        try:
+            ipaddress.ip_address(hostname)
+            is_ip = True
+        except ValueError:
+            is_ip = False
+
+        if is_ip:
+            return (
+                f"Redirect URI '{redirect_uri}' usa endereço IP ('{hostname}'), o que faz o Google OAuth 2.0 "
+                "retornar 'Erro 400: invalid_request'. Na AWS, configure um domínio DNS público sobre HTTPS "
+                "(ALB, CloudFront ou Route 53) em OAUTH_REDIRECT_BASE_URL (ex.: https://luminapv.seudominio.com)."
+            )
+        if hostname.endswith((".local", ".internal", ".lan")):
+            return (
+                f"Redirect URI '{redirect_uri}' usa domínio privado ('{hostname}'), rejeitado pelo Google OAuth 2.0 "
+                "com 'Erro 400: invalid_request'. Utilize http://localhost:8080, https://localhost ou um domínio DNS público HTTPS na AWS."
+            )
+        if hostname != "localhost" and scheme != "https":
+            return (
+                f"Redirect URI '{redirect_uri}' usa HTTP em domínio público/AWS ('{hostname}'). "
+                "O Google OAuth 2.0 exige HTTPS fora de localhost (Erro 400: invalid_request). "
+                "Configure OAUTH_REDIRECT_BASE_URL=https://{hostname} atrás do TLS/ALB/CloudFront."
+            ).format(hostname=hostname)
+    return None
+
+
+def log_oauth_startup_diagnostics() -> None:
+    """Logs actionable OAuth 2.0 readiness diagnostics at gateway startup."""
+    mock_enabled = _is_oauth_mock_enabled()
+    if mock_enabled:
+        logger.info("OAuth 2.0 inicializado em modo sandbox/mock de desenvolvimento (OAUTH_MOCK_ENABLED=true).")
+        return
+
+    configured = [p for p in ("github", "google") if _is_oauth_provider_configured(p)]
+    if not configured:
+        logger.warning(
+            "OAuth 2.0 desativado: nenhum provedor possui CLIENT_ID e CLIENT_SECRET reais configurados. "
+            "Defina GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET ou GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET "
+            "(ou OAUTH_MOCK_ENABLED=true em desenvolvimento)."
+        )
+        return
+
+    if "google" in configured:
+        base_url = _resolve_oauth_redirect_base_url(None)
+        google_uri = f"{base_url}/api/v1/auth/oauth/google/callback"
+        err = _validate_oauth_redirect_uri("google", google_uri)
+        if err:
+            logger.warning(f"Configuração Google OAuth incompatível: {err}")
 
 
 async def _exchange_oauth_code_with_provider(
@@ -1635,14 +1811,14 @@ async def _exchange_oauth_code_with_provider(
             "tokens": tokens,
         }
 
-    if not client_secret:
+    if not _is_oauth_provider_configured(provider):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Credenciais OAuth para '{provider}' não configuradas no servidor."
         )
 
     cfg = SUPPORTED_OAUTH_PROVIDERS[provider]
-    base_redirect = os.getenv("OAUTH_REDIRECT_BASE_URL", OAUTH_REDIRECT_BASE_URL).rstrip("/")
+    base_redirect = _resolve_oauth_redirect_base_url(None)
     redirect_uri = state_data.get("redirect_uri") or f"{base_redirect}/api/v1/auth/oauth/{provider}/callback"
     code_verifier = state_data.get("code_verifier", "")
 
@@ -1660,6 +1836,17 @@ async def _exchange_oauth_code_with_provider(
             headers={"Accept": "application/json"},
         )
         if token_resp.status_code >= 400:
+            err_code = "unknown_error"
+            try:
+                err_json = token_resp.json()
+                if isinstance(err_json, dict) and err_json.get("error"):
+                    err_code = str(err_json.get("error"))
+            except Exception:
+                pass
+            logger.warning(
+                f"OAuth token exchange failed for '{provider}' "
+                f"(HTTP {token_resp.status_code}, error={err_code}, redirect_uri={redirect_uri})"
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Falha ao trocar authorization code com {provider}."
@@ -1746,15 +1933,48 @@ async def oauth_authorize(
     prov = _validate_oauth_provider(provider)
     cfg = SUPPORTED_OAUTH_PROVIDERS[prov]
     client_id, _ = _provider_client_credentials(prov)
-    base_url = os.getenv("OAUTH_REDIRECT_BASE_URL", OAUTH_REDIRECT_BASE_URL).rstrip("/")
+    base_url = _resolve_oauth_redirect_base_url(request)
     redirect_uri = f"{base_url}/api/v1/auth/oauth/{prov}/callback"
 
     mock_enabled = _is_oauth_mock_enabled()
+    if not mock_enabled:
+        if not _is_oauth_provider_configured(prov):
+            env_hint = (
+                "GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET"
+                if prov == "google"
+                else "GITHUB_CLIENT_ID e GITHUB_CLIENT_SECRET"
+            )
+            active_env = os.getenv("LUMINAPV_ENV", "development").strip().lower()
+            dev_tip = (
+                " Para simulação local em desenvolvimento, habilite OAUTH_MOCK_ENABLED=true."
+                if active_env not in ("production", "prod")
+                else ""
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    f"Login OAuth com {prov.capitalize()} não configurado no servidor. "
+                    f"Defina {env_hint}.{dev_tip}"
+                ),
+            )
+        uri_err = _validate_oauth_redirect_uri(prov, redirect_uri)
+        if uri_err:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=uri_err,
+            )
+        if prov == "google" and not client_id.endswith(".apps.googleusercontent.com"):
+            logger.warning(
+                "GOOGLE_CLIENT_ID não segue o formato padrão '*.apps.googleusercontent.com'; "
+                "verifique o ID do cliente Web Application no Google Cloud Console."
+            )
+
     state_token = secrets.token_urlsafe(24)
     csrf_nonce = secrets.token_urlsafe(16)
     code_verifier = secrets.token_urlsafe(48)
     code_challenge = _b64url_encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
     now_ts = time.time()
+    cookie_secure = is_https_request(request) or redirect_uri.startswith("https://")
 
     state_payload = {
         "provider": prov,
@@ -1775,7 +1995,7 @@ async def oauth_authorize(
         key="luminapv_oauth_state",
         value=csrf_nonce,
         httponly=True,
-        secure=is_https_request(request),
+        secure=cookie_secure,
         max_age=OAUTH_STATE_TTL_SECONDS,
         samesite="lax",
         path="/",
@@ -1803,7 +2023,7 @@ async def oauth_authorize(
             key="luminapv_oauth_state",
             value=csrf_nonce,
             httponly=True,
-            secure=is_https_request(request),
+            secure=cookie_secure,
             max_age=OAUTH_STATE_TTL_SECONDS,
             samesite="lax",
             path="/",
@@ -1847,7 +2067,17 @@ async def oauth_callback(
     repo: UserRepository = Depends(get_user_repository),
 ):
     prov = _validate_oauth_provider(provider)
-    accepts_json = "application/json" in request.headers.get("accept", "")
+    accept_hdr = request.headers.get("accept", "").lower()
+    accepts_json = "application/json" in accept_hdr
+    prefers_html = ("text/html" in accept_hdr) and (not accepts_json)
+
+    def _html_error_redirect(detail_msg: str) -> RedirectResponse:
+        redir = RedirectResponse(
+            url=f"/#oauth_error={urlencode({'msg': detail_msg})[4:]}",
+            status_code=status.HTTP_302_FOUND,
+        )
+        redir.delete_cookie("luminapv_oauth_state", path="/")
+        return redir
 
     if error:
         if state:
@@ -1857,39 +2087,46 @@ async def oauth_callback(
                 pass
         err_msg = error_description or error
         if not accepts_json:
-            redir = RedirectResponse(
-                url=f"/#oauth_error={urlencode({'msg': err_msg})[4:]}",
-                status_code=status.HTTP_302_FOUND,
-            )
-            redir.delete_cookie("luminapv_oauth_state", path="/")
-            return redir
+            return _html_error_redirect(err_msg)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Autorização OAuth cancelada ou negada: {err_msg}"
         )
 
     if not code or not state:
+        missing_msg = "Parâmetros OAuth 'code' e 'state' são obrigatórios."
+        if prefers_html:
+            return _html_error_redirect(missing_msg)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Parâmetros OAuth 'code' e 'state' são obrigatórios."
+            detail=missing_msg
         )
 
-    state_data = await consume_oauth_state(state, expected_provider=prov, request=request)
-    profile = await _exchange_oauth_code_with_provider(prov, code, state_data)
+    try:
+        state_data = await consume_oauth_state(state, expected_provider=prov, request=request)
+        profile = await _exchange_oauth_code_with_provider(prov, code, state_data)
 
-    user = await repo.get_or_create_oauth_user(
-        provider=prov,
-        oauth_sub=profile["oauth_sub"],
-        email=profile["email"],
-        name=profile["name"],
-        avatar_url=profile.get("avatar_url"),
-        oauth_tokens=profile.get("tokens"),
-        role=profile.get("role") or "operator",
-    )
+        user = await repo.get_or_create_oauth_user(
+            provider=prov,
+            oauth_sub=profile["oauth_sub"],
+            email=profile["email"],
+            name=profile["name"],
+            avatar_url=profile.get("avatar_url"),
+            oauth_tokens=profile.get("tokens"),
+            role=profile.get("role") or "operator",
+        )
+    except HTTPException as exc:
+        if prefers_html:
+            return _html_error_redirect(str(exc.detail))
+        raise
+
     if not user.is_active:
+        disabled_msg = "Conta de operador desativada. Contate o administrador."
+        if prefers_html:
+            return _html_error_redirect(disabled_msg)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Conta de operador desativada. Contate o administrador."
+            detail=disabled_msg
         )
 
     token, expires_in, expires_at, _ = create_access_token(user)
