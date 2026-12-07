@@ -3263,6 +3263,114 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(b_poll.json()["status"], "COMPLETED")
         self.assertEqual(b_poll.json()["modules"][0].get("correlation_id"), custom_cid)
 
+    def test_sqs_audit_guard_reaper_set_skip_and_cache_hit_s3_dedup(self):
+        """
+        Verifies:
+        1. SQSAuditConsumer never steals or deletes INSPECT_MODULE tasks (and releases visibility to 0).
+        2. WorkerTaskConsumer skips redundant raw fetch/re-upload on cache hit when gateway already uploaded to S3.
+        3. WorkerTaskConsumer.reap_orphaned_tasks skips the 'luminapv:queue:processing:workers' SET key.
+        """
+        from node1_gateway.sqs_audit_consumer import SQSAuditConsumer
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer
+
+        # 1. SQS audit guard against stealing INSPECT_MODULE tasks
+        mock_sqs = unittest.mock.MagicMock()
+        audit = SQSAuditConsumer(
+            queue_url="https://sqs.us-east-2.amazonaws.com/123/shared",
+            sqs_client_provider=lambda: mock_sqs,
+            enabled=True,
+        )
+        res = asyncio.run(audit.process_message({
+            "MessageId": "m-task-1",
+            "ReceiptHandle": "rh-task-1",
+            "Body": json.dumps({"task_type": "INSPECT_MODULE", "batch_id": "b1", "scan_id": "s1"}),
+        }))
+        self.assertIsNone(res)
+        mock_sqs.delete_message.assert_not_called()
+        mock_sqs.change_message_visibility.assert_called_once()
+        self.assertEqual(audit.messages_processed, 0)
+        self.assertEqual(audit.messages_deleted, 0)
+
+        # 2. Cache hit with user_raw_uploaded_in_s3=True avoids redundant raw S3 get/put
+        mock_s3 = unittest.mock.MagicMock()
+        consumer = WorkerTaskConsumer(
+            node_id="worker-cache-dedup",
+            bucket_name="test-bucket",
+            aws_ingestion_enabled=False,
+            replicator=worker_module.replicator,
+        )
+        consumer._s3_client = mock_s3
+        fake_sha = "ab" * 32
+        cached_payload = {
+            "module_id": "MOD-CACHE-DEDUP",
+            "filename": "cached.png",
+            "status": "PASS",
+            "rows": 6,
+            "cols": 10,
+            "total_cells": 60,
+            "defective_cells_count": 0,
+            "module_damage_percentage": 0.0,
+            "rectified_image": "data:image/jpeg;base64,/9j/4AAQ",
+            "model_sha256": worker_module.get_model_sha256(),
+            "content_sha256": fake_sha,
+            "cells": [],
+        }
+        worker_module._LOCAL_REPLICA_STORE[fake_sha] = cached_payload
+        try:
+            ok = asyncio.run(consumer.process_task_payload({
+                "task_type": "INSPECT_MODULE",
+                "batch_id": "batch-dedup",
+                "scan_id": "scan-dedup",
+                "filename": "cached.png",
+                "s3_image_key": "raw_uploads/batch-dedup/scan-dedup.png",
+                "user_image_key": "users/usr-dedup/scans/scan-dedup_cached.png",
+                "user_raw_uploaded_in_s3": True,
+                "content_sha256": fake_sha,
+                "user_id": "usr-dedup",
+            }))
+            self.assertTrue(ok)
+            mock_s3.get_object.assert_not_called()
+            uploaded_keys = [c.kwargs["Key"] for c in mock_s3.put_object.call_args_list]
+            self.assertNotIn("users/usr-dedup/scans/scan-dedup_cached.png", uploaded_keys)
+            self.assertIn("users/usr-dedup/scans/scan-dedup_annotated.png", uploaded_keys)
+            self.assertTrue(any(k.startswith("users/usr-dedup/reports/scan-dedup_") for k in uploaded_keys))
+        finally:
+            worker_module._LOCAL_REPLICA_STORE.pop(fake_sha, None)
+
+        # 3. Reaper skips the workers SET key (luminapv:queue:processing:workers) without WRONGTYPE
+        class _StrictKeyTypeRedis:
+            async def keys(self, pattern):
+                return [b"luminapv:queue:processing:workers", b"luminapv:queue:processing:dead-worker"]
+
+            async def exists(self, key):
+                return 0
+
+            async def lrange(self, key, start, stop):
+                if key == "luminapv:queue:processing:workers":
+                    raise RuntimeError("WRONGTYPE Operation against a key holding the wrong kind of value")
+                return [json.dumps({"task_type": "INSPECT_MODULE", "batch_id": "b-r", "scan_id": "s-r", "attempt": 1}).encode("utf-8")]
+
+            async def get(self, key):
+                return None
+
+            async def lrem(self, key, count, item):
+                return 1
+
+            async def delete(self, key):
+                return 1
+
+            async def rpush(self, key, val):
+                return 1
+
+            async def incr(self, key):
+                return 1
+
+        reaper_consumer = WorkerTaskConsumer(node_id="leader-reaper-test", aws_ingestion_enabled=False)
+        reaper_consumer.redis_client = _StrictKeyTypeRedis()
+        reap_out = asyncio.run(reaper_consumer.reap_orphaned_tasks())
+        self.assertEqual(reap_out["requeued"], 1)
+        self.assertEqual(reap_out["inspected"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

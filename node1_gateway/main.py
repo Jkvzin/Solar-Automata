@@ -21,7 +21,7 @@ import os
 from pathlib import Path
 import socket
 import time
-from typing import Any, Dict, List, Optional, Annotated
+from typing import Any, Dict, List, Optional, Annotated, Tuple
 import uuid
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
@@ -188,6 +188,8 @@ AWS_INGESTION_ENABLED = os.getenv("AWS_INGESTION_ENABLED", "false").lower() in (
 AWS_REGION = os.getenv("AWS_DEFAULT_REGION", os.getenv("AWS_REGION", "us-east-2"))
 BUCKET_NAME = os.getenv("AWS_S3_BUCKET", "dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026")
 QUEUE_URL = os.getenv("AWS_SQS_QUEUE_URL", "https://sqs.us-east-2.amazonaws.com/058835009582/fila-imagens-paineis-solares")
+AUDIT_QUEUE_URL = os.getenv("AWS_SQS_AUDIT_QUEUE_URL", "").strip()
+_EXPLICIT_AUDIT_CONSUMER = os.getenv("SQS_AUDIT_CONSUMER_ENABLED", "").strip().lower()
 
 try:
     import boto3
@@ -203,11 +205,18 @@ history_service._s3_client_provider = lambda: s3_client
 history_service._sqs_client_provider = lambda: sqs_client
 history_service.bucket_name = BUCKET_NAME
 history_service.aws_region = AWS_REGION
-history_service.queue_url = QUEUE_URL
+history_service.queue_url = AUDIT_QUEUE_URL or QUEUE_URL
 
 sqs_consumer._sqs_client_provider = lambda: sqs_client
-sqs_consumer.queue_url = QUEUE_URL
-sqs_consumer.enabled = AWS_INGESTION_ENABLED
+sqs_consumer.queue_url = AUDIT_QUEUE_URL or QUEUE_URL
+# Only poll SQS for audit events when a dedicated audit queue is configured (avoid stealing INSPECT_MODULE tasks)
+sqs_consumer.enabled = bool(
+    AWS_INGESTION_ENABLED
+    and (
+        _EXPLICIT_AUDIT_CONSUMER in ("true", "1", "yes")
+        or (bool(AUDIT_QUEUE_URL) and AUDIT_QUEUE_URL != QUEUE_URL)
+    )
+)
 
 # Distributed Lock & Service Discovery Storage
 ACTIVE_LOCKS_KEY = "luminapv:active_locks"
@@ -852,7 +861,7 @@ async def analyze_bulk(
     initializes the batch tracker in Redis ('luminapv:batch:{batch_id}'), publishes inspection task messages
     to AWS SQS (or Redis fallback task queue), and immediately returns HTTP 202 Accepted with a poll_url.
     """
-    if current_user is not None and "batches:write" not in get_role_scopes(current_user.role):
+    if current_user is not None and not has_scope(current_user, "batches:write"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Permissão insuficiente (RBAC): role '{current_user.role}' não pode submeter lotes."
@@ -862,12 +871,6 @@ async def analyze_bulk(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No files received in multipart request key 'files'."
-        )
-
-    if current_user is not None and not has_scope(current_user, "batches:write"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Permissão insuficiente: perfil somente leitura não pode submeter lotes."
         )
 
     batch_id = f"batch-{uuid.uuid4().hex[:12]}"
@@ -918,94 +921,110 @@ async def analyze_bulk(
             logger.debug(f"Redis batch tracker init fallback for '{batch_id}': {e}")
 
     _SHARED_LOCAL_BATCH_STORE[batch_id] = initial_tracker
-    if is_authenticated:
-        await history_service.save_user_batch(user_id, initial_tracker)
 
-    # 2. Process each image: persist raw bytes and publish task message
+    # 2. Read uploads and persist/enqueue all files concurrently (eliminating sequential S3/SQS RTT bottleneck)
+    file_entries: List[Tuple[bytes, str, str]] = []
     for f in files:
         await f.seek(0)
         content = await f.read()
-        scan_id = uuid.uuid4().hex[:12]
         raw_filename = f.filename or "module.png"
-        safe_filename = sanitize_filename(raw_filename)
-        content_sha256 = hashlib.sha256(content).hexdigest()
-        s3_image_key = f"raw_uploads/{batch_id}/{scan_id}.png"
-        user_image_key = f"users/{user_id}/scans/{scan_id}_{safe_filename}" if is_authenticated else None
+        file_entries.append((content, sanitize_filename(raw_filename), f.content_type or "image/png"))
 
-        # Save raw image to S3 if enabled (only persist under users/{user_id}/ for authenticated users; never anonymous/*)
-        if s3_client is not None and BUCKET_NAME:
-            try:
-                await asyncio.to_thread(
-                    s3_client.put_object,
-                    Bucket=BUCKET_NAME,
-                    Key=s3_image_key,
-                    Body=content,
-                    ContentType=f.content_type or "image/png",
-                    **SSE_S3_ENCRYPTION_PARAMS,
-                )
+    upload_sem = asyncio.Semaphore(8)
+
+    async def _ingest_single_file(content: bytes, safe_filename: str, content_type: str) -> None:
+        async with upload_sem:
+            scan_id = uuid.uuid4().hex[:12]
+            content_sha256 = hashlib.sha256(content).hexdigest()
+            s3_image_key = f"raw_uploads/{batch_id}/{scan_id}.png"
+            user_image_key = f"users/{user_id}/scans/{scan_id}_{safe_filename}" if is_authenticated else None
+            user_raw_uploaded_in_s3 = False
+
+            # Save raw image to S3 if enabled (in parallel when both raw_uploads & users/{uid}/scans are needed)
+            if s3_client is not None and BUCKET_NAME:
+                async def _put_s3(key: str) -> bool:
+                    try:
+                        await asyncio.to_thread(
+                            s3_client.put_object,
+                            Bucket=BUCKET_NAME,
+                            Key=key,
+                            Body=content,
+                            ContentType=content_type,
+                            **SSE_S3_ENCRYPTION_PARAMS,
+                        )
+                        return True
+                    except Exception as s3_err:
+                        logger.warning(f"S3 raw upload fallback for '{key}': {s3_err}")
+                        return False
+
                 if user_image_key:
-                    await asyncio.to_thread(
-                        s3_client.put_object,
-                        Bucket=BUCKET_NAME,
-                        Key=user_image_key,
-                        Body=content,
-                        ContentType=f.content_type or "image/png",
-                        **SSE_S3_ENCRYPTION_PARAMS,
+                    _, user_raw_uploaded_in_s3 = await asyncio.gather(
+                        _put_s3(s3_image_key),
+                        _put_s3(user_image_key),
                     )
-            except Exception as s3_err:
-                logger.warning(f"S3 raw upload fallback for '{s3_image_key}': {s3_err}")
+                else:
+                    await _put_s3(s3_image_key)
 
-        # Save raw image to Redis buffer cache for worker container retrieval
-        if client is not None:
-            try:
-                await client.set(f"luminapv:raw:{s3_image_key}", content, ex=86400)
-                if user_image_key:
-                    await client.set(f"luminapv:raw:{user_image_key}", content, ex=86400)
-            except Exception:
-                pass
-
-        _SHARED_LOCAL_RAW_STORAGE[s3_image_key] = content
-        if user_image_key:
-            _SHARED_LOCAL_RAW_STORAGE[user_image_key] = content
-
-        # Task message contract
-        task_msg = {
-            "task_type": "INSPECT_MODULE",
-            "batch_id": batch_id,
-            "scan_id": scan_id,
-            "filename": safe_filename,
-            "s3_image_key": s3_image_key,
-            "user_image_key": user_image_key,
-            "content_sha256": content_sha256,
-            "user_id": user_id,
-            "attempt": 1,
-            "max_retries": MAX_TASK_RETRIES,
-            "correlation_id": cid,
-        }
-
-        # Publish to AWS SQS if enabled and client is active
-        sqs_published = False
-        if AWS_INGESTION_ENABLED and sqs_client is not None and QUEUE_URL:
-            try:
-                await asyncio.to_thread(
-                    sqs_client.send_message,
-                    QueueUrl=QUEUE_URL,
-                    MessageBody=json.dumps(task_msg)
-                )
-                sqs_published = True
-            except Exception as sqs_err:
-                logger.warning(f"AWS SQS task publish fallback for '{s3_image_key}': {sqs_err}")
-
-        # Enqueue into Redis/memory fallback queue ONLY when AWS SQS is disabled or publish failed
-        if not AWS_INGESTION_ENABLED or not sqs_published:
+            # Save raw image to Redis buffer cache for worker container retrieval
             if client is not None:
                 try:
-                    await client.rpush(TASK_QUEUE_KEY, json.dumps(task_msg))
+                    await client.set(f"luminapv:raw:{s3_image_key}", content, ex=86400)
+                    if user_image_key:
+                        await client.set(f"luminapv:raw:{user_image_key}", content, ex=86400)
                 except Exception:
                     pass
 
-            async with _SHARED_LOCK:
-                _SHARED_LOCAL_TASK_QUEUE.append(task_msg)
+            _SHARED_LOCAL_RAW_STORAGE[s3_image_key] = content
+            if user_image_key:
+                _SHARED_LOCAL_RAW_STORAGE[user_image_key] = content
+
+            # Task message contract
+            task_msg = {
+                "task_type": "INSPECT_MODULE",
+                "batch_id": batch_id,
+                "scan_id": scan_id,
+                "filename": safe_filename,
+                "s3_image_key": s3_image_key,
+                "user_image_key": user_image_key,
+                "user_raw_uploaded_in_s3": user_raw_uploaded_in_s3,
+                "content_sha256": content_sha256,
+                "user_id": user_id,
+                "attempt": 1,
+                "max_retries": MAX_TASK_RETRIES,
+                "correlation_id": cid,
+            }
+
+            # Publish to AWS SQS if enabled and client is active
+            sqs_published = False
+            if AWS_INGESTION_ENABLED and sqs_client is not None and QUEUE_URL:
+                try:
+                    await asyncio.to_thread(
+                        sqs_client.send_message,
+                        QueueUrl=QUEUE_URL,
+                        MessageBody=json.dumps(task_msg)
+                    )
+                    sqs_published = True
+                except Exception as sqs_err:
+                    logger.warning(f"AWS SQS task publish fallback for '{s3_image_key}': {sqs_err}")
+
+            # Enqueue into Redis/memory fallback queue ONLY when AWS SQS is disabled or publish failed
+            if not AWS_INGESTION_ENABLED or not sqs_published:
+                if client is not None:
+                    try:
+                        await client.rpush(TASK_QUEUE_KEY, json.dumps(task_msg))
+                    except Exception:
+                        pass
+
+                async with _SHARED_LOCK:
+                    _SHARED_LOCAL_TASK_QUEUE.append(task_msg)
+
+    ingest_coros = [
+        _ingest_single_file(content, safe_fn, ctype)
+        for content, safe_fn, ctype in file_entries
+    ]
+    if is_authenticated:
+        ingest_coros.append(history_service.save_user_batch(user_id, initial_tracker))
+    await asyncio.gather(*ingest_coros)
 
     return BatchCreatedResponse(
         batch_id=batch_id,

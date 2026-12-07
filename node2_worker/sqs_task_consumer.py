@@ -198,97 +198,6 @@ def _safe_s3_segment(value: Optional[str], fallback: str = "item") -> str:
     cleaned = _SAFE_S3_SEG_RE.sub("_", str(value or "").strip()).strip("._")
     return cleaned or fallback
 
-# Atomic Lua script for batch tracker updates with scan_id deduplication (Issue #31)
-_LUA_UPDATE_BATCH_TRACKER = """
-local key = KEYS[1]
-local scan_id = ARGV[1]
-local is_fail = (ARGV[2] == "1")
-local result_json = ARGV[3]
-local error_msg = ARGV[4]
-local now_iso = ARGV[5]
-local ttl = tonumber(ARGV[6]) or 86400
-
-local raw = redis.call("GET", key)
-local batch
-if raw then
-    batch = cjson.decode(raw)
-else
-    batch = {
-        batch_id = string.gsub(key, "^luminapv:batch:", ""),
-        total_modules = 1,
-        completed_modules = 0,
-        failed_modules = 0,
-        status = "PROCESSING",
-        created_at = now_iso,
-        results = {},
-        errors = {},
-        processed_scan_ids = {}
-    }
-end
-
-if type(batch.processed_scan_ids) ~= "table" then
-    batch.processed_scan_ids = {}
-end
-if type(batch.results) ~= "table" then
-    batch.results = {}
-end
-if type(batch.errors) ~= "table" then
-    batch.errors = {}
-end
-
-if scan_id ~= "" and batch.processed_scan_ids[scan_id] ~= nil then
-    if not (batch.processed_scan_ids[scan_id] == "failed" and not is_fail) then
-        return raw or cjson.encode(batch)
-    end
-    -- Promote previously failed scan_id after DLQ reprocessing
-    batch.failed_modules = math.max(0, (tonumber(batch.failed_modules) or 0) - 1)
-end
-
-if scan_id ~= "" then
-    batch.processed_scan_ids[scan_id] = is_fail and "failed" or "completed"
-end
-
-if is_fail then
-    batch.failed_modules = (tonumber(batch.failed_modules) or 0) + 1
-    if error_msg ~= "" then
-        table.insert(batch.errors, error_msg)
-    end
-else
-    batch.completed_modules = (tonumber(batch.completed_modules) or 0) + 1
-    if result_json ~= "" then
-        local ok, decoded_res = pcall(cjson.decode, result_json)
-        if ok and type(decoded_res) == "table" then
-            table.insert(batch.results, decoded_res)
-        end
-    end
-end
-
-batch.updated_at = now_iso
-local total = tonumber(batch.total_modules) or 1
-local completed = tonumber(batch.completed_modules) or 0
-local failed = tonumber(batch.failed_modules) or 0
-if (completed + failed) >= total and total > 0 then
-    if failed > 0 then
-        batch.status = "COMPLETED_WITH_ERRORS"
-    else
-        batch.status = "COMPLETED"
-    end
-end
-
-if cjson.empty_array_mt then
-    if #batch.results == 0 then
-        setmetatable(batch.results, cjson.empty_array_mt)
-    end
-    if #batch.errors == 0 then
-        setmetatable(batch.errors, cjson.empty_array_mt)
-    end
-end
-
-local encoded = cjson.encode(batch)
-redis.call("SET", key, encoded, "EX", ttl)
-return encoded
-"""
-
 
 class TransientTaskError(Exception):
     """Represents a temporary I/O, network, timeout or S3/Redis glitch eligible for retry."""
@@ -353,7 +262,7 @@ class WorkerTaskConsumer:
         aws_region: str = "us-east-2",
         aws_ingestion_enabled: bool = False,
         replicator: Optional[Any] = None,
-        poll_interval: float = 0.5,
+        poll_interval: float = 0.15,
         election_manager: Optional[Any] = None,
         service_registry: Optional[Any] = None,
         task_timeout_seconds: int = TASK_PROCESSING_TIMEOUT_SECONDS,
@@ -905,11 +814,13 @@ class WorkerTaskConsumer:
                             metrics_collector.record_cache_hit()
 
                     if result_payload is None:
-                        res = evaluate_module(
+                        # Offload CPU-bound OpenCV/YOLOv8 inference to a worker thread so heartbeats & leader leases stay responsive
+                        res = await asyncio.to_thread(
+                            evaluate_module,
                             image_bytes,
                             filename=filename,
                             use_yolo=True,
-                            node_id=self.node_id
+                            node_id=self.node_id,
                         )
                         if self.replicator is not None:
                             res = await self.replicator.replicate_result(res, use_yolo=True)
@@ -934,83 +845,83 @@ class WorkerTaskConsumer:
                     result_payload["user_id"] = task_uid or "anonymous"
                     result_payload["correlation_id"] = cid
 
-                # Best-effort fetch of raw image bytes on cache hit so authenticated user S3 scan/history remain complete
-                if is_authenticated and image_bytes is None:
+                user_raw_already_in_s3 = bool(task.get("user_raw_uploaded_in_s3"))
+
+                # Only fetch raw bytes on cache hit if gateway did not already upload users/{uid}/scans/... to S3
+                if is_authenticated and image_bytes is None and not user_raw_already_in_s3:
                     image_bytes = await self.fetch_raw_image(s3_image_key)
 
-                # Persist annotated image first so s3_annotated_key is included in the S3 report JSON
-                if self._s3_client is not None and self.bucket_name and isinstance(result_payload, dict) and result_payload.get("rectified_image"):
-                    try:
-                        b64_data = str(result_payload["rectified_image"]).split(",")[-1]
-                        annotated_bytes = base64.b64decode(b64_data)
-                        annotated_key = f"inspections/{batch_id}/{scan_id}_annotated.png"
-                        await asyncio.to_thread(
-                            self._s3_client.put_object,
-                            Bucket=self.bucket_name,
-                            Key=annotated_key,
-                            Body=annotated_bytes,
-                            ContentType="image/png",
-                            **SSE_S3_ENCRYPTION_PARAMS,
-                        )
-                        if is_authenticated:
-                            safe_uid = _safe_s3_segment(task_uid, "anonymous")
-                            user_annot_key = f"users/{safe_uid}/scans/{scan_id}_annotated.png"
+                # Run S3 uploads (annotated image, user annotated image, raw scan if missing, user report JSON) concurrently
+                s3_upload_coros = []
+                if self._s3_client is not None and self.bucket_name and isinstance(result_payload, dict):
+                    async def _safe_s3_put(key: str, body: bytes, content_type: str, label: str) -> None:
+                        try:
                             await asyncio.to_thread(
                                 self._s3_client.put_object,
                                 Bucket=self.bucket_name,
-                                Key=user_annot_key,
-                                Body=annotated_bytes,
-                                ContentType="image/png",
+                                Key=key,
+                                Body=body,
+                                ContentType=content_type,
                                 **SSE_S3_ENCRYPTION_PARAMS,
                             )
-                            result_payload["s3_annotated_key"] = user_annot_key
-                    except Exception as s3_annot_err:
-                        logger.debug(f"Failed to persist annotated image to S3: {s3_annot_err}")
+                        except Exception as s3_err:
+                            logger.debug(f"[{self.node_id}] S3 write fallback ({label} -> '{key}'): {s3_err}")
 
-                # Persist user report & scan (directly via S3 in multi-container worker, or via history_service in tests)
-                if isinstance(result_payload, dict) and self._s3_client is not None and self.bucket_name and is_authenticated:
-                    safe_uid = _safe_s3_segment(task_uid, "anonymous")
-                    mod_id = str(result_payload.get("module_id") or f"MOD-2026-{scan_id[:6].upper()}")
-                    safe_mod_id = _safe_s3_segment(mod_id, "MOD")
-                    user_img_key = str(task.get("user_image_key") or f"users/{safe_uid}/scans/{scan_id}_{filename}")
-                    user_rep_key = f"users/{safe_uid}/reports/{scan_id}_{safe_mod_id}.json"
-                    result_payload["s3_image_key"] = user_img_key
-                    result_payload["s3_report_key"] = user_rep_key
-                    result_payload["persisted_in_s3"] = True
-                    result_payload["storage_scope"] = "s3"
-                    try:
-                        if image_bytes:
-                            await asyncio.to_thread(
-                                self._s3_client.put_object,
-                                Bucket=self.bucket_name,
-                                Key=user_img_key,
-                                Body=image_bytes,
-                                ContentType="image/png",
-                                **SSE_S3_ENCRYPTION_PARAMS,
+                    if result_payload.get("rectified_image"):
+                        try:
+                            b64_data = str(result_payload["rectified_image"]).split(",")[-1]
+                            annotated_bytes = base64.b64decode(b64_data)
+                            annotated_key = f"inspections/{batch_id}/{scan_id}_annotated.png"
+                            s3_upload_coros.append(
+                                _safe_s3_put(annotated_key, annotated_bytes, "image/png", "batch_annotated")
                             )
-                        await asyncio.to_thread(
-                            self._s3_client.put_object,
-                            Bucket=self.bucket_name,
-                            Key=user_rep_key,
-                            Body=json.dumps(result_payload, indent=2).encode("utf-8"),
-                            ContentType="application/json",
-                            **SSE_S3_ENCRYPTION_PARAMS,
+                            if is_authenticated:
+                                safe_uid = _safe_s3_segment(task_uid, "anonymous")
+                                user_annot_key = f"users/{safe_uid}/scans/{scan_id}_annotated.png"
+                                result_payload["s3_annotated_key"] = user_annot_key
+                                s3_upload_coros.append(
+                                    _safe_s3_put(user_annot_key, annotated_bytes, "image/png", "user_annotated")
+                                )
+                        except Exception as b64_err:
+                            logger.debug(f"Failed to decode rectified_image for S3 upload: {b64_err}")
+
+                    if is_authenticated:
+                        safe_uid = _safe_s3_segment(task_uid, "anonymous")
+                        mod_id = str(result_payload.get("module_id") or f"MOD-2026-{scan_id[:6].upper()}")
+                        safe_mod_id = _safe_s3_segment(mod_id, "MOD")
+                        user_img_key = str(task.get("user_image_key") or f"users/{safe_uid}/scans/{scan_id}_{filename}")
+                        user_rep_key = f"users/{safe_uid}/reports/{scan_id}_{safe_mod_id}.json"
+                        result_payload["s3_image_key"] = user_img_key
+                        result_payload["s3_report_key"] = user_rep_key
+                        result_payload["persisted_in_s3"] = True
+                        result_payload["storage_scope"] = "s3"
+
+                        # Avoid duplicating raw upload when Gateway already wrote user_image_key to S3
+                        if image_bytes and not user_raw_already_in_s3:
+                            s3_upload_coros.append(
+                                _safe_s3_put(user_img_key, image_bytes, "image/png", "user_raw")
+                            )
+                        report_bytes = json.dumps(result_payload, indent=2).encode("utf-8")
+                        s3_upload_coros.append(
+                            _safe_s3_put(user_rep_key, report_bytes, "application/json", "user_report")
                         )
-                    except Exception as direct_s3_err:
-                        logger.debug(f"[{self.node_id}] Worker direct user report S3 write fallback: {direct_s3_err}")
 
-                    try:
-                        from node1_gateway.history import history_service
-                        if history_service is not None:
-                            await history_service.memory_repo.save_record(
-                                user_id=str(task_uid),
-                                module_id=mod_id,
-                                report=result_payload,
-                                image_bytes=image_bytes,
-                                content_type="image/png",
-                            )
-                    except Exception:
-                        pass
+                    if s3_upload_coros:
+                        await asyncio.gather(*s3_upload_coros)
+
+                    if is_authenticated:
+                        try:
+                            from node1_gateway.history import history_service
+                            if history_service is not None:
+                                await history_service.memory_repo.save_record(
+                                    user_id=str(task_uid),
+                                    module_id=mod_id,
+                                    report=result_payload,
+                                    image_bytes=image_bytes,
+                                    content_type="image/png",
+                                )
+                        except Exception:
+                            pass
                 elif isinstance(result_payload, dict):
                     try:
                         from node1_gateway.history import history_service
@@ -1166,6 +1077,14 @@ class WorkerTaskConsumer:
                     msg = messages[0]
                     body_raw = msg.get("Body", "{}")
                     task_data = json.loads(body_raw) if isinstance(body_raw, str) else body_raw
+                    # Skip non-task audit events if an audit event ever shares the SQS queue
+                    if (
+                        isinstance(task_data, dict)
+                        and task_data.get("event_type") == "MODULE_INSPECTED"
+                        and task_data.get("task_type") != "INSPECT_MODULE"
+                    ):
+                        await self._delete_sqs_message(msg.get("ReceiptHandle"))
+                        return False
                     return await self.process_task_payload(
                         task_data,
                         receipt_handle=msg.get("ReceiptHandle"),
@@ -1299,6 +1218,9 @@ class WorkerTaskConsumer:
                 proc_keys = await client.keys(f"{PROCESSING_QUEUE_PREFIX}:*")
                 for raw_key in proc_keys or []:
                     proc_key = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
+                    # Skip the workers registry SET key (shares prefix luminapv:queue:processing:)
+                    if proc_key == f"{PROCESSING_QUEUE_PREFIX}:workers":
+                        continue
                     owner_node = proc_key.split(f"{PROCESSING_QUEUE_PREFIX}:", 1)[-1]
                     owner_alive = await self._is_worker_heartbeat_alive(
                         client,

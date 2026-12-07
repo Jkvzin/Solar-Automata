@@ -373,9 +373,14 @@ function postBulk(files) {
 
 function pollBatchAsync(batchId, pollUrl, t0) {
   return new Promise(function(resolve, reject) {
-    var pollIntervalMs = 1500;
-    var maxPollAttempts = 240;
+    var maxPollAttempts = 300;
     var attempts = 0;
+
+    function nextPollDelayMs(attemptCount) {
+      if (attemptCount <= 5) return 350;
+      if (attemptCount <= 15) return 750;
+      return 1500;
+    }
 
     function doPoll() {
       attempts++;
@@ -437,7 +442,7 @@ function pollBatchAsync(batchId, pollUrl, t0) {
             if (attempts >= maxPollAttempts) {
               throw new Error("Tempo limite excedido aguardando processamento do lote " + batchId);
             }
-            setTimeout(doPoll, pollIntervalMs);
+            setTimeout(doPoll, nextPollDelayMs(attempts));
           }
         })
         .catch(function(err) {
@@ -451,7 +456,7 @@ function pollBatchAsync(batchId, pollUrl, t0) {
         });
     }
 
-    setTimeout(doPoll, pollIntervalMs);
+    setTimeout(doPoll, 250);
   });
 }
 

@@ -23,6 +23,7 @@ DEFAULT_QUEUE_URL = os.getenv(
     "AWS_SQS_QUEUE_URL",
     "https://sqs.us-east-2.amazonaws.com/058835009582/fila-imagens-paineis-solares"
 )
+DEFAULT_AUDIT_QUEUE_URL = os.getenv("AWS_SQS_AUDIT_QUEUE_URL", "").strip()
 DEFAULT_AWS_REGION = os.getenv("AWS_DEFAULT_REGION", os.getenv("AWS_REGION", "us-east-2"))
 SQS_WAIT_TIME_SECONDS = int(os.getenv("SQS_WAIT_TIME_SECONDS", "20"))
 SQS_MAX_MESSAGES = int(os.getenv("SQS_MAX_MESSAGES", "10"))
@@ -117,6 +118,31 @@ class SQSAuditConsumer:
         """
         receipt_handle = message.get("ReceiptHandle")
         raw_body = message.get("Body", "")
+
+        # Guard: never steal or delete worker inspection tasks if audit & task queues share a URL
+        if raw_body:
+            try:
+                raw_parsed = json.loads(raw_body)
+                if isinstance(raw_parsed, dict) and raw_parsed.get("task_type") == "INSPECT_MODULE":
+                    logger.warning(
+                        "SQSAuditConsumer ignored worker task 'INSPECT_MODULE' (scan_id=%s); "
+                        "configure a dedicated AWS_SQS_AUDIT_QUEUE_URL to separate audit events from tasks.",
+                        raw_parsed.get("scan_id", ""),
+                    )
+                    sqs = self.get_sqs_client()
+                    if sqs is not None and receipt_handle and self.queue_url and hasattr(sqs, "change_message_visibility"):
+                        try:
+                            await asyncio.to_thread(
+                                sqs.change_message_visibility,
+                                QueueUrl=self.queue_url,
+                                ReceiptHandle=receipt_handle,
+                                VisibilityTimeout=0,
+                            )
+                        except Exception:
+                            pass
+                    return None
+            except (json.JSONDecodeError, TypeError):
+                pass
 
         event = self.parse_event_body(raw_body)
         module_id = event["module_id"]

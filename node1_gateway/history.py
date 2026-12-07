@@ -606,27 +606,28 @@ class UserHistoryService:
                     report_keys.sort(reverse=True)
                     target_keys = report_keys[:limit] if limit > 0 else report_keys
 
+                    s3_sem = asyncio.Semaphore(16)
+
+                    def _read_s3_json_sync(key: str) -> Optional[Dict[str, Any]]:
+                        get_resp = s3.get_object(Bucket=self.bucket_name, Key=key)
+                        body_stream = get_resp.get("Body") if isinstance(get_resp, dict) else None
+                        if body_stream and hasattr(body_stream, "read"):
+                            raw_bytes = body_stream.read()
+                            if isinstance(raw_bytes, (bytes, bytearray)):
+                                return json.loads(raw_bytes.decode("utf-8"))
+                            if isinstance(raw_bytes, str):
+                                return json.loads(raw_bytes)
+                        return None
+
                     async def fetch_single_s3_report(key: str) -> Optional[Dict[str, Any]]:
-                        try:
-                            get_resp = await asyncio.to_thread(
-                                s3.get_object,
-                                Bucket=self.bucket_name,
-                                Key=key
-                            )
-                            body_stream = get_resp.get("Body") if isinstance(get_resp, dict) else None
-                            if body_stream and hasattr(body_stream, "read"):
-                                raw_bytes = body_stream.read()
-                                if isinstance(raw_bytes, (bytes, bytearray)):
-                                    s3_rec = json.loads(raw_bytes.decode("utf-8"))
-                                elif isinstance(raw_bytes, str):
-                                    s3_rec = json.loads(raw_bytes)
-                                else:
-                                    return None
+                        async with s3_sem:
+                            try:
+                                s3_rec = await asyncio.to_thread(_read_s3_json_sync, key)
                                 if isinstance(s3_rec, dict) and s3_rec.get("user_id", user_id) == user_id:
                                     return s3_rec
-                        except Exception as item_exc:
-                            logger.debug(f"Skipping unreadable S3 report '{key}': {item_exc}")
-                        return None
+                            except Exception as item_exc:
+                                logger.debug(f"Skipping unreadable S3 report '{key}': {item_exc}")
+                            return None
 
                     fetched_reports = await asyncio.gather(*[fetch_single_s3_report(k) for k in target_keys])
                     for s3_rec in fetched_reports:
@@ -841,21 +842,32 @@ class UserHistoryService:
                         key=_obj_sort_key,
                         reverse=True,
                     )
-                    keys = [o["Key"] for o in sorted_objs]
-                    for key in keys[:max(limit + offset, 200)]:
-                        try:
-                            resp = await asyncio.to_thread(s3.get_object, Bucket=self.bucket_name, Key=key)
-                            body_stream = resp.get("Body") if isinstance(resp, dict) else None
-                            if body_stream and hasattr(body_stream, "read"):
-                                raw = body_stream.read()
-                                s3_b = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
-                                bid = s3_b.get("batch_id")
-                                if bid and s3_b.get("user_id", user_id) == user_id:
-                                    merged = self._pick_fresher_batch(batches_by_id.get(bid), s3_b)
-                                    batches_by_id[bid] = merged
-                                    await self.memory_repo.save_batch(user_id, merged)
-                        except Exception:
-                            pass
+                    keys = [o["Key"] for o in sorted_objs][:max(limit + offset, 200)]
+                    batch_sem = asyncio.Semaphore(16)
+
+                    def _read_s3_batch_sync(key: str) -> Optional[Dict[str, Any]]:
+                        resp = s3.get_object(Bucket=self.bucket_name, Key=key)
+                        body_stream = resp.get("Body") if isinstance(resp, dict) else None
+                        if body_stream and hasattr(body_stream, "read"):
+                            raw = body_stream.read()
+                            return json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+                        return None
+
+                    async def _fetch_s3_batch(key: str) -> Optional[Dict[str, Any]]:
+                        async with batch_sem:
+                            try:
+                                return await asyncio.to_thread(_read_s3_batch_sync, key)
+                            except Exception:
+                                return None
+
+                    fetched_batches = await asyncio.gather(*[_fetch_s3_batch(k) for k in keys])
+                    for s3_b in fetched_batches:
+                        if isinstance(s3_b, dict):
+                            bid = s3_b.get("batch_id")
+                            if bid and s3_b.get("user_id", user_id) == user_id:
+                                merged = self._pick_fresher_batch(batches_by_id.get(bid), s3_b)
+                                batches_by_id[bid] = merged
+                                await self.memory_repo.save_batch(user_id, merged)
             except Exception as exc:
                 logger.debug(f"S3 list_user_batches fallback for '{user_id}': {exc}")
 

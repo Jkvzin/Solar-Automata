@@ -407,8 +407,11 @@ class DistributedResultReplicator:
 
     async def get_replica_by_sha256(self, content_sha256: str) -> Optional[Dict[str, Any]]:
         """
-        Recupera uma réplica específica pelo seu hash SHA-256 de conteúdo.
+        Recupera uma réplica específica pelo seu hash SHA-256 de conteúdo,
+        validando model_sha256 para evitar servir inferências obsoletas (model drift).
         """
+        current_model_hash = get_model_sha256()
+        data: Optional[Dict[str, Any]] = None
         client = self.registry.redis_client
         if client is not None:
             try:
@@ -416,10 +419,17 @@ class DistributedResultReplicator:
                 if raw:
                     data = json.loads(raw)
                     _LOCAL_REPLICA_STORE[content_sha256] = data
-                    return data
             except Exception:
                 pass
-        return _LOCAL_REPLICA_STORE.get(content_sha256)
+        if data is None:
+            data = _LOCAL_REPLICA_STORE.get(content_sha256)
+        if not isinstance(data, dict):
+            return None
+        cached_model_hash = data.get("model_sha256")
+        if cached_model_hash and cached_model_hash != current_model_hash:
+            _LOCAL_REPLICA_STORE.pop(content_sha256, None)
+            return None
+        return data
 
     async def get_replication_stats(self) -> Dict[str, Any]:
         """
@@ -979,12 +989,13 @@ async def process_module(
                 await metrics_collector.publish_worker_metrics(registry.redis_client, registry.node_id)
                 return cached
 
-        # Run computer vision evaluation pipeline tagged with current worker node_id
-        result = evaluate_module(
+        # Run computer vision evaluation pipeline off the event loop so heartbeats & leases remain responsive
+        result = await asyncio.to_thread(
+            evaluate_module,
             image_bytes,
             filename=filename,
             use_yolo=use_yolo,
-            node_id=registry.node_id
+            node_id=registry.node_id,
         )
         result = await replicator.replicate_result(result, use_yolo=use_yolo)
         await metrics_collector.publish_worker_metrics(registry.redis_client, registry.node_id)
