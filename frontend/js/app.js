@@ -178,18 +178,31 @@ function initEvents() {
 
   var cellHost = $("#cells");
   if (cellHost) {
+    var _tipRaf = 0;
+    var _pendingTip = null;
     cellHost.addEventListener("mousemove", function(e) {
       var c = e.target.closest(".cell");
       if (!c) return;
-      var idx = +c.dataset.i, d = state.cellsByIndex[idx];
-      var r = +c.dataset.r, cc = +c.dataset.c;
-      if (d) {
-        showTip("C[" + pad2(r + 1) + "," + pad2(cc + 1) + "]  #" + pad2(idx) + "\n" + (DEFECT_LABEL[d.defect_type] || d.defect_type) + "  ·  confiança " + confPct(d.confidence, 1), e.clientX, e.clientY);
-      } else {
-        showTip("C[" + pad2(r + 1) + "," + pad2(cc + 1) + "]  #" + pad2(idx) + "\ncélula nominal", e.clientX, e.clientY);
-      }
+      _pendingTip = { c: c, x: e.clientX, y: e.clientY };
+      if (_tipRaf) return;
+      _tipRaf = requestAnimationFrame(function() {
+        _tipRaf = 0;
+        if (!_pendingTip) return;
+        var cur = _pendingTip;
+        _pendingTip = null;
+        var idx = +cur.c.dataset.i, d = state.cellsByIndex[idx];
+        var r = +cur.c.dataset.r, cc = +cur.c.dataset.c;
+        if (d) {
+          showTip("C[" + pad2(r + 1) + "," + pad2(cc + 1) + "]  #" + pad2(idx) + "\n" + (DEFECT_LABEL[d.defect_type] || d.defect_type) + "  ·  confiança " + confPct(d.confidence, 1), cur.x, cur.y);
+        } else {
+          showTip("C[" + pad2(r + 1) + "," + pad2(cc + 1) + "]  #" + pad2(idx) + "\ncélula nominal", cur.x, cur.y);
+        }
+      });
     });
-    cellHost.addEventListener("mouseleave", hideTip);
+    cellHost.addEventListener("mouseleave", function() {
+      _pendingTip = null;
+      hideTip();
+    });
     cellHost.addEventListener("click", function(e) {
       var c = e.target.closest(".cell");
       if (!c) return;
@@ -229,6 +242,7 @@ function initEvents() {
 
   var stage = $("#stage");
   if (stage) {
+    var _panRaf = 0;
     stage.addEventListener("wheel", function(e) {
       var pl = $("#plate");
       if (!pl || pl.hidden) return;
@@ -241,8 +255,13 @@ function initEvents() {
       z.tx = cx - (cx - z.tx) * k;
       z.ty = cy - (cy - z.ty) * k;
       z.scale = next;
-      applyTransform();
-      updateZoomChip();
+      if (!_panRaf) {
+        _panRaf = requestAnimationFrame(function() {
+          _panRaf = 0;
+          applyTransform();
+          updateZoomChip();
+        });
+      }
     }, { passive: false });
 
     var drag = null;
@@ -259,7 +278,12 @@ function initEvents() {
       if (!drag) return;
       state.zoom.tx = drag.tx + (e.clientX - drag.x);
       state.zoom.ty = drag.ty + (e.clientY - drag.y);
-      applyTransform();
+      if (!_panRaf) {
+        _panRaf = requestAnimationFrame(function() {
+          _panRaf = 0;
+          applyTransform();
+        });
+      }
     });
 
     stage.addEventListener("pointerup", function() {

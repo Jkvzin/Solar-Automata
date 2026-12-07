@@ -3,6 +3,39 @@
  * Orchestrates viewport layout, optical grid transformation, inspector panels, tree explorer, and status updates.
  */
 
+/* ---------- rectified base64 -> cached Blob URL helper ---------- */
+var _rectifiedBlobCache = {};
+
+function getRectifiedObjectUrl(moduleObj) {
+  if (!moduleObj || !moduleObj.rectified_image) return null;
+  var src = String(moduleObj.rectified_image);
+  if (src.indexOf("data:") !== 0) return src;
+  var cacheKey = (moduleObj.content_sha256 || moduleObj.module_id || "") + ":" + src.length;
+  if (_rectifiedBlobCache[cacheKey]) return _rectifiedBlobCache[cacheKey];
+  try {
+    var commaIdx = src.indexOf(",");
+    if (commaIdx < 0) return src;
+    var header = src.slice(5, commaIdx);
+    var mime = header.split(";")[0] || "image/jpeg";
+    var bin = atob(src.slice(commaIdx + 1));
+    var len = bin.length;
+    var bytes = new Uint8Array(len);
+    for (var i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+    var blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    _rectifiedBlobCache[cacheKey] = blobUrl;
+    return blobUrl;
+  } catch (e) {
+    return src;
+  }
+}
+
+function clearRectifiedBlobCache() {
+  Object.keys(_rectifiedBlobCache).forEach(function(k) {
+    try { URL.revokeObjectURL(_rectifiedBlobCache[k]); } catch (e) {}
+  });
+  _rectifiedBlobCache = {};
+}
+
 /* ---------- render: metrics ---------- */
 function renderMetrics() {
   var s = state.summary;
@@ -236,8 +269,12 @@ function renderViewport() {
   if (m.rectified_image && ga) {
     state.zoom.raster = true;
     if (rb) rb.hidden = true;
-    ga.style.backgroundImage = "url('" + m.rectified_image + "')";
-    ga.dataset.for = m.module_id;
+    var rectUrl = getRectifiedObjectUrl(m);
+    if (ga.dataset.for !== m.module_id || ga.dataset.rectUrl !== rectUrl) {
+      ga.style.backgroundImage = "url('" + rectUrl + "')";
+      ga.dataset.for = m.module_id;
+      ga.dataset.rectUrl = rectUrl;
+    }
     if (m.image_width && m.image_height) {
       state.zoom.natW = m.image_width;
       state.zoom.natH = m.image_height;
@@ -548,9 +585,22 @@ function renderInspector() {
 }
 
 /* ---------- render: dock ---------- */
+function sanitizeModuleForJsonDisplay(m) {
+  if (!m || typeof m !== "object") return m;
+  var copy = Object.assign({}, m);
+  if (typeof copy.rectified_image === "string" && copy.rectified_image.length > 256) {
+    var kb = (copy.rectified_image.length / 1024).toFixed(1);
+    var prefix = copy.rectified_image.slice(0, 32);
+    copy.rectified_image = prefix + "... [" + kb + " KB base64 omitido na visualização]";
+  }
+  return copy;
+}
+
 function renderJson() {
+  var dp = $("#dockPayload");
+  if (dp && dp.hidden) return;
   var m = activeModule();
-  var out = m ? JSON.stringify(m, null, 2) : "{ }";
+  var out = m ? JSON.stringify(sanitizeModuleForJsonDisplay(m), null, 2) : "{ }";
   var jsonEl = $("#jsonOut");
   if (jsonEl) jsonEl.innerHTML = highlightJson(out);
 }
@@ -580,7 +630,9 @@ function setDockTab(name) {
   if (cb) cb.style.visibility = name === "payload" ? "visible" : "hidden";
 
   try { if (history.replaceState) history.replaceState(null, "", "#" + name); } catch (e) {}
-  if (name === "dist") {
+  if (name === "payload") {
+    renderJson();
+  } else if (name === "dist") {
     if (!state.distAnimated) {
       state.distValues = distData();
       if (state.distValues.length) animateDist(); else drawDist(1);

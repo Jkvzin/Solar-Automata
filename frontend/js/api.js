@@ -76,27 +76,49 @@ function recomputeBatchSummary(modules) {
   };
 }
 
-function saveLocalModules() {
+var _saveLocalTimer = null;
+
+function _flushSaveLocalModules() {
   if (typeof LOCAL_MODULES_KEY === "undefined") return;
   try {
     if (!state.modules || !state.modules.length) {
       localStorage.removeItem(LOCAL_MODULES_KEY);
       return;
     }
-    localStorage.setItem(LOCAL_MODULES_KEY, JSON.stringify(state.modules));
+    // Keep localStorage payload lean to avoid main-thread stalls on multi-MB base64 strings
+    var maxInlineImages = 3;
+    var startKeep = Math.max(0, state.modules.length - maxInlineImages);
+    var toStore = state.modules.map(function(m, idx) {
+      var copy = Object.assign({}, m);
+      if ((copy.image_url && copy.persisted_in_s3) || idx < startKeep) {
+        delete copy.rectified_image;
+      }
+      return copy;
+    });
+    localStorage.setItem(LOCAL_MODULES_KEY, JSON.stringify(toStore));
   } catch (e) {
-    // Fallback if localStorage quota is exceeded by large base64 images: store compact copy
     try {
       var compact = state.modules.map(function(m) {
         var copy = Object.assign({}, m);
-        if (copy.image_url && copy.persisted_in_s3) {
-          delete copy.rectified_image;
-        }
+        delete copy.rectified_image;
         return copy;
       });
       localStorage.setItem(LOCAL_MODULES_KEY, JSON.stringify(compact));
     } catch (e2) {}
   }
+}
+
+function saveLocalModules() {
+  if (typeof LOCAL_MODULES_KEY === "undefined") return;
+  if (_saveLocalTimer) clearTimeout(_saveLocalTimer);
+  _saveLocalTimer = setTimeout(function() {
+    _saveLocalTimer = null;
+    if (typeof requestIdleCallback === "function") {
+      requestIdleCallback(_flushSaveLocalModules, { timeout: 500 });
+    } else {
+      _flushSaveLocalModules();
+    }
+  }, 80);
 }
 
 function loadLocalModules() {
@@ -124,6 +146,9 @@ function clearLocalBatch() {
   state.files = [];
   state.pendingFiles = [];
   state.errorId = null;
+  if (typeof clearRectifiedBlobCache === "function") {
+    clearRectifiedBlobCache();
+  }
   if (typeof LOCAL_MODULES_KEY !== "undefined") {
     try { localStorage.removeItem(LOCAL_MODULES_KEY); } catch (e) {}
   }
@@ -670,7 +695,10 @@ function pollClusterStatus() {
 
       state.cluster = data;
       state.clusterFailures = 0;
-      renderTopology();
+      var dt = $("#dockTopology");
+      if (dt && !dt.hidden) {
+        renderTopology();
+      }
       setStatusBar(state.loading ? "busy" : (state.errorId ? "erro" : "idle"));
       return data;
     })
@@ -885,6 +913,9 @@ function authLogout() {
   state.selectedCell = null;
   state.files = [];
   state.pendingFiles = [];
+  if (typeof clearRectifiedBlobCache === "function") {
+    clearRectifiedBlobCache();
+  }
   if (typeof LOCAL_MODULES_KEY !== "undefined") {
     try { localStorage.removeItem(LOCAL_MODULES_KEY); } catch (e) {}
   }
