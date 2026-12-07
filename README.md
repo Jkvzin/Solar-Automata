@@ -7,7 +7,7 @@
 [![SciPy](https://img.shields.io/badge/SciPy-1.12+-8CAAE6.svg?logo=scipy)](https://scipy.org/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg?logo=docker)](https://www.docker.com/)
 [![Google Cloud Run](https://img.shields.io/badge/GCP-Cloud_Run-4285F4.svg?logo=googlecloud)](https://cloud.google.com/run)
-[![Tests Passing](https://img.shields.io/badge/tests-100%2F100%20passing-brightgreen.svg)]()
+[![Tests Passing](https://img.shields.io/badge/tests-102%2F102%20passing-brightgreen.svg)]()
 [![Status](https://img.shields.io/badge/status-production--ready-success.svg)]()
 
 **Solar-Automata** is a high-performance, distributed computer vision platform designed for automated optical quality assurance (QA) and electroluminescence (EL) diagnostic inspection of solar photovoltaic (PV) modules.
@@ -124,7 +124,7 @@ flowchart TB
 - Computes an optimal $3\times3$ homography matrix (`cv2.getPerspectiveTransform`) preserving native landscape/portrait orientation prior to cell slicing.
 
 ### ⚡ Zero-Disk In-Memory Processing, Calibrated Batch YOLOv8-cls & Active Learning
-- Entire inspection cycle—from upload decoding to homography, cell segmentation, isotropic `letterbox_square_pad` (`224x224`), vectorized batch **YOLOv8-cls** inference (`best.pt`, `YOLO_DEFECT_THRESHOLD=0.68`), 2-pass spatial consistency (`apply_spatial_grid_consistency`), and JSON serialization—executes in memory.
+- Entire inspection cycle—from upload decoding to homography, cell segmentation, isotropic `letterbox_square_pad` (`224x224`), vectorized batch **YOLOv8-cls** inference (`best.pt`, `YOLO_DEFECT_THRESHOLD=0.68`), diagonal edge-energy crack support (`min(|Gx|, |Gy|)` + `MORPH_BLACKHAT` hairline recovery), 2-pass spatial consistency (`apply_spatial_grid_consistency`), and JSON serialization—executes in memory off the asyncio event loop (`asyncio.to_thread`).
 - Uncertain cells in the gray zone (`0.50 <= P(defeituosa) <= 0.75`) are asynchronously isolated by `ActiveLearningCollector` into lossless PNGs and sharded manifests (`manifest.<NODE_ID>.jsonl`) for radiometric fine-tuning (`node2_worker/training/train_yolo_cls.py`).
 
 ### 🛡️ Strict Defect Classification & Decision Rules
@@ -213,7 +213,7 @@ Solar-Automata/
 │   ├── luminapv-batch-sample.json     # Pre-analyzed batch dataset
 │   └── demo_sample_pack/              # Curated 5-scenario EL sample pack + manifest.json + generator
 │
-├── tests/                             # Consolidated automated test suite (100 tests)
+├── tests/                             # Consolidated automated test suite (102 tests)
 │   ├── fixtures/                      # Synthetic & real EL reference imagery
 │   │   ├── scan_module_6x10_pass.png
 │   │   ├── scan_module_6x12_fail.png
@@ -221,8 +221,8 @@ Solar-Automata/
 │   │   ├── scan_module_tilted_6x10.png
 │   │   └── Electroluminescence+(EL)+Testing+for+PV+Modules.webp
 │   ├── generate_test_modules.py       # Deterministic EL solar panel scan generator
-│   ├── test_cv_engine.py              # 28 unit tests (CV, calibration, spatial 6x24, Active Learning, training)
-│   ├── test_api_integration.py        # 65 integration tests (coordination, auth/OAuth, RBAC, TLS, DLQ, metrics)
+│   ├── test_cv_engine.py              # 29 unit tests (CV, calibration, diagonal crack recall, spatial 6x24, AL, training)
+│   ├── test_api_integration.py        # 66 integration tests (coordination, auth/OAuth, RBAC, TLS, SQS/Reaper/DLQ, metrics)
 │   ├── test_demo_entrega_5.py         # 4 tests (demo sample pack & zero-loss failover demo CLI)
 │   └── test_e2e_system_consolidation.py # 3 E2E tests (OAuth/RBAC, user batches/RYW, real failover/observability)
 │
@@ -231,6 +231,7 @@ Solar-Automata/
 ├── DEPLOYMENT_GCP.md                  # Complete Google Cloud Run deployment manual
 ├── brand-spec.md                      # UI tokens & industrial design system specifications
 ├── luminapv-el-console.html           # Legacy monolithic workstation (maintained for parity)
+├── README_ENTREGA_4.md                # Dedicated Delivery 4 README (Fault Tolerance, Security & Monitoring)
 └── README.md                          # Project documentation
 ```
 
@@ -389,6 +390,7 @@ curl -X POST "http://localhost:8080/api/v1/analyze/bulk" \
 | `MAX_TASK_RETRIES` / `REAPER_INTERVAL_SECONDS` | `node2_worker` | `3` / `4.0` | Max task retry attempts before DLQ promotion and reaper sweep interval |
 | `REDIS_URL` | Gateway & Worker | `redis://state.luminapv.local:6379/0` | Distributed state store (discovery, leases, locks, queues, cache, logs) |
 | `AWS_INGESTION_ENABLED` | Gateway & Worker | `false` | Enables S3/SQS cloud storage (`SSE-AES256`) and work-queue messaging |
+| `AWS_SQS_AUDIT_QUEUE_URL` | `node1_gateway` | empty | Optional dedicated SQS queue for `SQSAuditConsumer` (prevents stealing `INSPECT_MODULE` tasks) |
 | `AUTH_STORAGE_BACKEND` | `node1_gateway` | `memory` | Operator auth persistence backend (`memory` or `s3`) |
 | `AUTH_ENFORCE_PROTECTED_ROUTES` | `node1_gateway` | `false` | Enforces mandatory JWT + RBAC checks on protected analysis routes |
 | `LUMINAPV_ENV` | Gateway & Worker | `development` | Environment profile (`production` enforces `>= 32`-char secret validation) |
@@ -400,14 +402,14 @@ curl -X POST "http://localhost:8080/api/v1/analyze/bulk" \
 
 ## 6. Automated Testing & Verification
 
-The repository includes a consolidated **100-test** multi-layer suite executed automatically on GitHub Actions (`.github/workflows/ci.yml` — **LuminaPV CI Consolidation**):
+The repository includes a consolidated **102-test** multi-layer suite executed automatically on GitHub Actions (`.github/workflows/ci.yml` — **LuminaPV CI Consolidation**):
 
-### 1. Run Computer Vision & AI Calibration Unit Tests (28 tests)
+### 1. Run Computer Vision & AI Calibration Unit Tests (29 tests)
 ```bash
 python -m unittest tests/test_cv_engine.py -v
 ```
 
-### 2. Run Distributed Integration, Security & Observability Tests (65 tests)
+### 2. Run Distributed Integration, Security & Observability Tests (66 tests)
 ```bash
 python -m unittest tests/test_api_integration.py -v
 ```
@@ -417,7 +419,7 @@ python -m unittest tests/test_api_integration.py -v
 python -m unittest tests/test_demo_entrega_5.py tests/test_e2e_system_consolidation.py -v
 ```
 
-### 4. Run the Full Consolidated Test Suite (100/100 tests)
+### 4. Run the Full Consolidated Test Suite (102/102 tests)
 ```bash
 python -m unittest discover -s tests -v
 ```
@@ -449,7 +451,7 @@ Solar-Automata is fully containerized and production-ready for deployment on **G
 
 ## 9. Distributed Systems Architecture (Entregas 3, 4 & 5)
 
-> 📄 **Documentação Oficial:** Consulte **[docs/entrega_5_relatorio_final.md](docs/entrega_5_relatorio_final.md)** (Relatório Técnico Final Consolidado das Entregas 4 e 5 com métricas reais pós-merge), **[docs/roteiro_demonstracao_entrega_5.md](docs/roteiro_demonstracao_entrega_5.md)** (roteiro reproduzível de demonstração e failover), **[docs/yolo_threshold_calibration.md](docs/yolo_threshold_calibration.md)** (curva Precision-Recall) e **[docs/entrega_3_relatorio.md](docs/entrega_3_relatorio.md)** (pilares da Entrega 3).
+> 📄 **Documentação Oficial:** Consulte **[README_ENTREGA_4.md](README_ENTREGA_4.md)** (README dedicado à Entrega 4: Tolerância a Falhas, Segurança e Monitoramento), **[docs/entrega_5_relatorio_final.md](docs/entrega_5_relatorio_final.md)** (Relatório Técnico Final Consolidado das Entregas 4 e 5 com métricas reais pós-merge), **[docs/roteiro_demonstracao_entrega_5.md](docs/roteiro_demonstracao_entrega_5.md)** (roteiro reproduzível de demonstração e failover), **[docs/yolo_threshold_calibration.md](docs/yolo_threshold_calibration.md)** (curva Precision-Recall) e **[docs/entrega_3_relatorio.md](docs/entrega_3_relatorio.md)** (pilares da Entrega 3).
 
 ### 9.1. Esquema de Nomeação e Descoberta de Serviços (Naming & Service Discovery)
 O cluster utiliza um esquema híbrido composto por **DNS estruturado na rede interna Docker** (`*.luminapv.local`) e **Catálogo Dinâmico com Auto-Registro via Heartbeat**:

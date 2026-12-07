@@ -228,28 +228,29 @@ Antes da Issue `#28`, os recortes de células eram enviados ao `YOLOv8-cls` sofr
 | `scan_module_tilted_6x10.png` | `6x10` (Inclinado) | `2/60` (`3,3%`) | `PASS` | `209,90 ms` | `215,78 ms` | `3,59 ms` |
 | `scan_module_6x12_fail.png` | `6x12` (72 Full-Cell) | `7/72` (`9,7%`) | `FAIL` | `252,19 ms` | `259,64 ms` | `3,56 ms` |
 | `scan_module_12x10_fail.png` | `12x10` (120 Half-Cut) | `8/120` (`6,7%`) | `FAIL` | `359,86 ms` | `368,93 ms` | `3,07 ms` |
-| `Electroluminescence+(EL)+Testing+for+PV+Modules.webp` | `6x24` (144 Half-Cut) | `36/144` (`25,0%`) | `FAIL` | `556,57 ms` | `570,01 ms` | `3,75 ms` |
+| `Electroluminescence+(EL)+Testing+for+PV+Modules.webp` | `6x24` (144 Half-Cut) | `45/144` (`31,2%`) *(com energia diagonal `min(\|Gx\|,\|Gy\|)`)* | `FAIL` | `556,57 ms` | `570,01 ms` | `3,75 ms` |
 | **Consolidado (`N=15` inferências em CPU)** | `60` a `144` células | — | **100% aderente** | **`320,86 ms`** | **Mediana `259,64 ms` / P95 `558,94 ms`** | **`~3,48 ms`** |
 
 ---
 
 ## 5. Resultados dos Testes Consolidados (Entrega 5)
 
-Todas as execuções foram validadas em **Python 3.11** localmente (`python -m unittest discover -s tests -v`) e no pipeline CI oficial do GitHub Actions (**`LuminaPV CI Consolidation`** em `.github/workflows/ci.yml`), atingindo **100/100 testes aprovados (100% de sucesso)**:
+Todas as execuções foram validadas em **Python 3.11** localmente (`python -m unittest discover -s tests -v`) e no pipeline CI oficial do GitHub Actions (**`LuminaPV CI Consolidation`** em `.github/workflows/ci.yml`), atingindo **102/102 testes aprovados (100% de sucesso)**:
 
 | Módulo de Teste | Qtd. | Status | Principais Cenários Validados |
 | :--- | :---: | :---: | :--- |
-| `tests/test_cv_engine.py` | **28** | **28/28 OK** | Homografia (rotações `±10°`, distorção trapezoidal, bordas escuras), Half-Cut `6x24` / `12x10`, célula única `1x1` TTA, `letterbox_square_pad`, calibração `YOLO_DEFECT_THRESHOLD` (`NaN`/`inf`, mapa invertido), consistência espacial 2-passos + veto radiométrico, `datasets/amostra`, `ActiveLearningCollector` (zona cinzenta, sharding, backpressure, falha S3/disco) e `train_yolo_cls.py` (CLAHE/ruído pré-letterbox, anti-path-traversal). |
-| `tests/test_api_integration.py` | **65** | **65/65 OK** | Service discovery, eleição de líder, locks distribuídos Lua, cache RYW + invalidação por `model_sha256`, Auth JWT + OAuth 2.0 (PKCE/state/mock), persistência particionada por usuário, **Tolerância a Falhas (`LMOVE`, *Orphan Task Reaper*, idempotência Lua, DLQ + reprocessamento sem perda)**, **Segurança (TLS headers, AES-256-GCM, JTI blacklist, RBAC, anti-IDOR, bloqueio de auto-registro privilegiado, `X-Internal-Service-Token`, mascaramento de `REDIS_URL`)**, **Observabilidade (`X-Correlation-ID`, `/health/detailed`, `/metrics` JSON/Prometheus, `/logs/recent`)** e proxy RBAC de Active Learning. |
+| `tests/test_cv_engine.py` | **29** | **29/29 OK** | Homografia (rotações `±10°`, distorção trapezoidal, bordas escuras), Half-Cut `6x24` / `12x10`, célula única `1x1` TTA, `letterbox_square_pad`, calibração `YOLO_DEFECT_THRESHOLD` (`NaN`/`inf`, mapa invertido), recuperação de falsos negativos em todas as 5 categorias físicas + energia diagonal `min(\|Gx\|,\|Gy\|)`, consistência espacial 2-passos + veto radiométrico, `datasets/amostra`, `ActiveLearningCollector` e `train_yolo_cls.py`. |
+| `tests/test_api_integration.py` | **66** | **66/66 OK** | Service discovery, eleição de líder, locks distribuídos Lua, cache RYW + invalidação por `model_sha256`, Auth JWT + OAuth 2.0 (PKCE/state/mock), persistência particionada por usuário, **Tolerância a Falhas (`LMOVE`, *Orphan Task Reaper* com proteção de SET, guarda anti-roubo SQS, idempotência Lua, DLQ + reprocessamento, deduplicação S3 em cache hit)**, **Segurança (TLS headers, AES-256-GCM, JTI blacklist, RBAC, anti-IDOR, `X-Internal-Service-Token`, mascaramento de `REDIS_URL`)**, **Observabilidade (`X-Correlation-ID`, `/health/detailed`, `/metrics`, `/logs/recent`)** e proxy RBAC de Active Learning. |
 | `tests/test_demo_entrega_5.py` | **4** | **4/4 OK** | Integridade do sample pack curado (`fixtures/demo_sample_pack/manifest.json`, 5 cenários), execução ponta a ponta do roteiro automatizado `scripts/demo_entrega_5.py --no-docker` com failover simulado e **zero perda de lotes**. |
 | `tests/test_e2e_system_consolidation.py` | **3** | **3/3 OK** | **Fluxo 1:** OAuth 2.0 + rotas protegidas + RBAC/anti-IDOR; **Fluxo 2:** Persistência de lotes particionados por usuário + sincronização de histórico + cache RYW; **Fluxo 3:** Queda real do worker líder + reeleição + *Orphan Task Reaper* + conclusão `COMPLETED` sem perda + rastreio por `correlation_id` em `/logs/recent` e `/metrics`. |
-| **Total Consolidado (`main`)** | **100** | **100/100 (`100%`)** | **Tempo local:** `41,57s` \| **GitHub Actions CI (`ubuntu-latest`, Python 3.11):** `1m44s` (Verde). |
+| **Total Consolidado (`main`)** | **102** | **102/102 (`100%`)** | **Tempo local:** `~35s` \| **GitHub Actions CI (`ubuntu-latest`, Python 3.11):** Verde. |
 
 ### Evolução Histórica da Cobertura
 - **Baseline pré-Entrega 4 (`b035751`):** `57` testes (`test_cv_engine` + `test_api_integration`).
 - **Pós-PRs `#40`–`#45` (Entrega 4 & 5 Infra/Auth/Security/Observability/Demo/E2E):** `85` testes.
 - **Pós-PR `#37` (Issue `#28` — Calibração IA):** `94` testes.
-- **Pós-PR `#38` (Issue `#29` — Active Learning & Treinamento, `main` final):** **`100` testes (`100%` aprovados)**.
+- **Pós-PR `#38` (Issue `#29` — Active Learning & Treinamento):** `100` testes.
+- **Pós-Refinamentos de Performance AWS/Cache, Fluidez UI e Recall Real (`main` atual):** **`102` testes (`100%` aprovados)**.
 
 ---
 
@@ -269,6 +270,7 @@ Todas as execuções foram validadas em **Python 3.11** localmente (`python -m u
 | **Issue `#30` / PR `#39`** | Atualização dos diagramas arquiteturais e Relatório Técnico Final da Entrega 5 (este documento) | `@Jkvzin` | **Consolidação Final** |
 
 ### Documentos Relacionados
+- [README_ENTREGA_4.md](../README_ENTREGA_4.md) — README dedicado à Entrega 4 (Tolerância a Falhas, Segurança e Monitoramento).
 - [README.md](../README.md) — Visão geral da plataforma, diagrama atualizado, referência completa da API, variáveis de ambiente e guia de execução.
 - [docs/roteiro_demonstracao_entrega_5.md](roteiro_demonstracao_entrega_5.md) — Roteiro reproduzível de demonstração prática da Entrega 5, *sample pack* EL e simulação de failover sem perda.
 - [docs/yolo_threshold_calibration.md](yolo_threshold_calibration.md) — Curva Precision-Recall / FPR da calibração do threshold `YOLOv8-cls` sobre `datasets/amostra`.
