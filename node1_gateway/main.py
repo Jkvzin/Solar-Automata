@@ -20,12 +20,13 @@ import logging
 import os
 from pathlib import Path
 import socket
+import time
 from typing import Any, Dict, List, Optional, Annotated
 import uuid
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
@@ -33,22 +34,84 @@ import redis.asyncio as aioredis
 
 try:
     from node1_gateway.auth import (
-        auth_router,
-        get_current_active_user,
-        verify_optional_or_enforced_auth,
+        SSE_S3_ENCRYPTION_PARAMS,
         UserRecord,
+        UserRepository,
+        auth_router,
+        get_role_scopes,
+        get_user_repository,
+        has_scope,
+        require_roles,
+        require_scopes,
+        set_auth_redis_client,
+        to_public_dto,
+        verify_optional_or_enforced_auth,
     )
-    from node1_gateway.history import history_router, history_service
+    from node1_gateway.history import history_router, history_service, sanitize_filename
+    from node1_gateway.security import (
+        LUMINAPV_ENV,
+        SecurityHeadersMiddleware,
+        SSE_S3_ENCRYPTION_PARAMS as _SEC_SSE_PARAMS,
+        get_allowed_origins,
+        get_internal_service_headers,
+        mask_url_credentials,
+    )
     from node1_gateway.sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
+    from node1_gateway.observability import (
+        LOGS_REDIS_KEY,
+        LOGS_RING_BUFFER_SIZE,
+        METRICS_WORKERS_HASH_KEY,
+        configure_structured_logging,
+        correlation_context,
+        emit_event,
+        filter_log_entries,
+        format_prometheus_metrics,
+        get_correlation_id,
+        metrics_collector,
+        new_correlation_id,
+        ring_buffer_handler,
+        sanitize_correlation_id,
+    )
 except ImportError:
     from auth import (
-        auth_router,
-        get_current_active_user,
-        verify_optional_or_enforced_auth,
+        SSE_S3_ENCRYPTION_PARAMS,
         UserRecord,
+        UserRepository,
+        auth_router,
+        get_role_scopes,
+        get_user_repository,
+        has_scope,
+        require_roles,
+        require_scopes,
+        set_auth_redis_client,
+        to_public_dto,
+        verify_optional_or_enforced_auth,
     )
-    from history import history_router, history_service
+    from history import history_router, history_service, sanitize_filename
+    from security import (
+        LUMINAPV_ENV,
+        SecurityHeadersMiddleware,
+        SSE_S3_ENCRYPTION_PARAMS as _SEC_SSE_PARAMS,
+        get_allowed_origins,
+        get_internal_service_headers,
+        mask_url_credentials,
+    )
     from sqs_audit_consumer import sqs_consumer, SQSAuditConsumer
+    from observability import (
+        LOGS_REDIS_KEY,
+        LOGS_RING_BUFFER_SIZE,
+        METRICS_WORKERS_HASH_KEY,
+        configure_structured_logging,
+        correlation_context,
+        emit_event,
+        filter_log_entries,
+        format_prometheus_metrics,
+        get_correlation_id,
+        metrics_collector,
+        new_correlation_id,
+        ring_buffer_handler,
+        sanitize_correlation_id,
+    )
 
 try:
     from node2_worker.active_learning import active_learning_collector as _local_active_learning_collector
@@ -63,6 +126,15 @@ try:
         _SHARED_LOCAL_RAW_STORAGE,
         _SHARED_LOCAL_TASK_QUEUE,
         _SHARED_LOCAL_BATCH_STORE,
+        _SHARED_LOCAL_PROCESSING_QUEUES,
+        _SHARED_LOCAL_INFLIGHT_TASKS,
+        _SHARED_LOCAL_DLQ,
+        _SHARED_LOCAL_QUEUE_METRICS,
+        _SHARED_LOCK,
+        TASK_QUEUE_KEY,
+        INFLIGHT_KEY_PREFIX,
+        DLQ_KEY,
+        RECOVERED_TASKS_COUNTER_KEY,
     )
 except ImportError:
     try:
@@ -70,17 +142,36 @@ except ImportError:
             _SHARED_LOCAL_RAW_STORAGE,
             _SHARED_LOCAL_TASK_QUEUE,
             _SHARED_LOCAL_BATCH_STORE,
+            _SHARED_LOCAL_PROCESSING_QUEUES,
+            _SHARED_LOCAL_INFLIGHT_TASKS,
+            _SHARED_LOCAL_DLQ,
+            _SHARED_LOCAL_QUEUE_METRICS,
+            _SHARED_LOCK,
+            TASK_QUEUE_KEY,
+            INFLIGHT_KEY_PREFIX,
+            DLQ_KEY,
+            RECOVERED_TASKS_COUNTER_KEY,
         )
     except ImportError:
         _SHARED_LOCAL_RAW_STORAGE = {}
         _SHARED_LOCAL_TASK_QUEUE = []
         _SHARED_LOCAL_BATCH_STORE = {}
+        _SHARED_LOCAL_PROCESSING_QUEUES = {}
+        _SHARED_LOCAL_INFLIGHT_TASKS = {}
+        _SHARED_LOCAL_DLQ = []
+        _SHARED_LOCAL_QUEUE_METRICS = {"recovered_tasks_count": 0}
+        _SHARED_LOCK = asyncio.Lock()
+        TASK_QUEUE_KEY = "luminapv:queue:tasks"
+        INFLIGHT_KEY_PREFIX = "luminapv:task:inflight"
+        DLQ_KEY = "luminapv:queue:dlq"
+        RECOVERED_TASKS_COUNTER_KEY = "luminapv:queue:metrics:recovered_tasks"
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] [node1-gateway] %(message)s"
 )
 logger = logging.getLogger("node1_gateway")
+configure_structured_logging("node1_gateway", "gateway-1")
 
 # -----------------------------------------------------------------------------
 # Configuration: Service Discovery, Routing, AWS and Distributed Locks
@@ -90,6 +181,7 @@ WORKER_SERVICE_NAME = os.getenv("WORKER_SERVICE_NAME", "service://luminapv-visio
 REDIS_URL = os.getenv("REDIS_URL", "redis://state.luminapv.local:6379/0")
 GATEWAY_TIMEOUT_SECONDS = float(os.getenv("GATEWAY_TIMEOUT_SECONDS", "60.0"))
 DEFAULT_LOCK_TTL_SECONDS = int(os.getenv("DEFAULT_LOCK_TTL_SECONDS", "30"))
+MAX_TASK_RETRIES = int(os.getenv("MAX_TASK_RETRIES", "3"))
 
 # AWS Ingestion Configuration (protected and resilient)
 AWS_INGESTION_ENABLED = os.getenv("AWS_INGESTION_ENABLED", "false").lower() in ("true", "1", "yes")
@@ -381,15 +473,20 @@ class ServiceCatalogResolver:
 
 lock_manager = DistributedLockManager(REDIS_URL)
 resolver = ServiceCatalogResolver(REDIS_URL, WORKER_SERVICE_URL, WORKER_SERVICE_NAME)
+history_service._redis_client_provider = resolver.get_client
+ring_buffer_handler.set_redis_provider(lambda: resolver.redis_client)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await resolver.get_client()
+    ring_buffer_handler.bind_event_loop(asyncio.get_running_loop())
+    client = await resolver.get_client()
+    set_auth_redis_client(client)
     await lock_manager.get_client()
     await sqs_consumer.start()
     yield
     await sqs_consumer.stop()
+    set_auth_redis_client(None)
     if resolver.redis_client is not None:
         try:
             await resolver.redis_client.close()
@@ -409,13 +506,58 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _build_internal_headers() -> Dict[str, str]:
+    headers: Dict[str, str] = dict(get_internal_service_headers())
+    cid = get_correlation_id()
+    if cid:
+        headers["X-Correlation-ID"] = cid
+    return headers
+
+
+@app.middleware("http")
+async def correlation_id_and_metrics_middleware(request: Request, call_next):
+    incoming_cid = (
+        getattr(request.state, "correlation_id", None)
+        or sanitize_correlation_id(request.headers.get("X-Correlation-ID"))
+        or new_correlation_id()
+    )
+    request.state.correlation_id = incoming_cid
+    t0 = time.perf_counter()
+    status_code = 500
+    response = None
+    with correlation_context(correlation_id=incoming_cid, service="node1_gateway"):
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            metrics_collector.record_http_request(500, latency_ms)
+            emit_event(
+                logger,
+                "ERROR",
+                "HTTP_500",
+                f"Unhandled exception on {request.method} {request.url.path}: {type(exc).__name__}",
+                latency_ms=latency_ms,
+                correlation_id=incoming_cid,
+                service="node1_gateway",
+                node_id="gateway-1",
+            )
+            raise
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    metrics_collector.record_http_request(status_code, latency_ms)
+    if response is not None:
+        response.headers.setdefault("X-Correlation-ID", incoming_cid)
+    return response
 
 app.include_router(auth_router)
 app.include_router(history_router)
@@ -493,6 +635,7 @@ class BatchCreatedResponse(BaseModel):
 
 class BatchStatusResponse(BaseModel):
     batch_id: str
+    user_id: Optional[str] = None
     status: str
     total_modules: int
     completed_modules: int
@@ -500,6 +643,7 @@ class BatchStatusResponse(BaseModel):
     progress_percentage: float
     batch_summary: Optional[BatchSummary] = None
     modules: List[Dict[str, Any]] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
@@ -551,26 +695,63 @@ async def serve_fixture(filename: str):
     )
 
 
+async def get_work_queue_metrics(client: Optional[aioredis.Redis]) -> Dict[str, int]:
+    """
+    Collects reliable work-queue metrics (pending, inflight, dlq, recovered)
+    from Redis with automatic fallback to shared in-memory stores.
+    """
+    if client is not None:
+        try:
+            pending = int(await client.llen(TASK_QUEUE_KEY) or 0)
+            dlq_count = int(await client.llen(DLQ_KEY) or 0)
+            inflight_keys = await client.keys(f"{INFLIGHT_KEY_PREFIX}:*")
+            raw_rec = await client.get(RECOVERED_TASKS_COUNTER_KEY)
+            recovered = int(raw_rec) if raw_rec else int(_SHARED_LOCAL_QUEUE_METRICS.get("recovered_tasks_count", 0))
+            return {
+                "pending_tasks": pending,
+                "inflight_tasks": len(inflight_keys or []),
+                "dlq_count": dlq_count,
+                "recovered_tasks_count": recovered,
+            }
+        except Exception:
+            pass
+
+    inflight_total = sum(len(v) for v in _SHARED_LOCAL_PROCESSING_QUEUES.values())
+    if inflight_total == 0:
+        inflight_total = len(_SHARED_LOCAL_INFLIGHT_TASKS)
+    return {
+        "pending_tasks": len(_SHARED_LOCAL_TASK_QUEUE),
+        "inflight_tasks": inflight_total,
+        "dlq_count": len(_SHARED_LOCAL_DLQ),
+        "recovered_tasks_count": int(_SHARED_LOCAL_QUEUE_METRICS.get("recovered_tasks_count", 0)),
+    }
+
+
 @app.get("/health", tags=["Telemetry"])
 @app.get("/api/v1/health", tags=["Telemetry"])
 async def health_check():
     """
-    Gateway health probe and worker connectivity status.
+    Gateway health probe, worker connectivity status, and reliable work-queue metrics.
     """
     worker_status = "unknown"
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(f"{WORKER_SERVICE_URL}/health")
+            resp = await client.get(f"{WORKER_SERVICE_URL}/health", headers=_build_internal_headers())
             worker_status = "connected" if resp.status_code == 200 else f"status_{resp.status_code}"
     except Exception as e:
         worker_status = f"unreachable ({type(e).__name__})"
 
+    redis_client = await resolver.get_client()
+    queue_metrics = await get_work_queue_metrics(redis_client)
+
     return {
         "status": "healthy",
         "service": "node1_gateway",
+        "environment": LUMINAPV_ENV,
         "worker_service_url": WORKER_SERVICE_URL,
         "worker_connectivity": worker_status,
         "aws_ingestion_enabled": AWS_INGESTION_ENABLED,
+        "queue_metrics": queue_metrics,
         "sqs_audit_consumer": sqs_consumer.get_stats()
     }
 
@@ -611,7 +792,14 @@ async def dispatch_module_to_worker(
                 f"Dispatching '{filename}' to worker at {url} "
                 f"(attempt {attempt_idx + 1}/{len(candidates)})"
             )
-            response = await client.post(url, files=files)
+            internal_headers = _build_internal_headers()
+            if internal_headers:
+                try:
+                    response = await client.post(url, files=files, headers=internal_headers)
+                except TypeError:
+                    response = await client.post(url, files=files)
+            else:
+                response = await client.post(url, files=files)
 
             if response.status_code == 422:
                 err_body = response.json() if response.headers.get("content-type", "").startswith("application/json") else response.text
@@ -655,6 +843,7 @@ async def dispatch_module_to_worker(
 )
 async def analyze_bulk(
     files: list[UploadFile],
+    request: Request,
     current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth)
 ):
     """
@@ -663,52 +852,87 @@ async def analyze_bulk(
     initializes the batch tracker in Redis ('luminapv:batch:{batch_id}'), publishes inspection task messages
     to AWS SQS (or Redis fallback task queue), and immediately returns HTTP 202 Accepted with a poll_url.
     """
+    if current_user is not None and "batches:write" not in get_role_scopes(current_user.role):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Permissão insuficiente (RBAC): role '{current_user.role}' não pode submeter lotes."
+        )
+
     if not files:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No files received in multipart request key 'files'."
         )
 
+    if current_user is not None and not has_scope(current_user, "batches:write"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permissão insuficiente: perfil somente leitura não pode submeter lotes."
+        )
+
     batch_id = f"batch-{uuid.uuid4().hex[:12]}"
     now_iso = datetime.now(timezone.utc).isoformat()
     total_modules = len(files)
     user_id = current_user.user_id if current_user else "anonymous"
+    is_authenticated = bool(current_user and user_id != "anonymous")
+    cid = getattr(request.state, "correlation_id", None) or get_correlation_id() or new_correlation_id()
 
-    logger.info(f"Ingesting asynchronous batch '{batch_id}' with {total_modules} module scans...")
+    metrics_collector.record_batch_queued()
+    emit_event(
+        logger,
+        "INFO",
+        "BATCH_INGESTED",
+        f"Ingesting asynchronous batch '{batch_id}' with {total_modules} module scans (user={user_id}, corr={cid})...",
+        batch_id=batch_id,
+        user_id=user_id,
+        correlation_id=cid,
+        service="node1_gateway",
+        node_id="gateway-1",
+    )
 
     client = await resolver.get_client()
 
     # 1. Initialize batch tracker in Redis and shared memory fallback
     initial_tracker = {
         "batch_id": batch_id,
+        "user_id": user_id,
+        "correlation_id": cid,
         "total_modules": total_modules,
         "completed_modules": 0,
         "failed_modules": 0,
         "status": "PROCESSING",
         "created_at": now_iso,
         "updated_at": now_iso,
-        "results": []
+        "results": [],
+        "errors": [],
+        "processed_scan_ids": {},
     }
     if client is not None:
         try:
             await client.set(f"luminapv:batch:{batch_id}", json.dumps(initial_tracker), ex=86400)
+            if is_authenticated and hasattr(client, "sadd"):
+                await client.sadd(f"luminapv:user:{user_id}:batches", batch_id)
+                if hasattr(client, "expire"):
+                    await client.expire(f"luminapv:user:{user_id}:batches", 86400)
         except Exception as e:
             logger.debug(f"Redis batch tracker init fallback for '{batch_id}': {e}")
 
     _SHARED_LOCAL_BATCH_STORE[batch_id] = initial_tracker
+    if is_authenticated:
+        await history_service.save_user_batch(user_id, initial_tracker)
 
     # 2. Process each image: persist raw bytes and publish task message
     for f in files:
         await f.seek(0)
         content = await f.read()
         scan_id = uuid.uuid4().hex[:12]
-        filename = f.filename or "module.png"
+        raw_filename = f.filename or "module.png"
+        safe_filename = sanitize_filename(raw_filename)
         content_sha256 = hashlib.sha256(content).hexdigest()
         s3_image_key = f"raw_uploads/{batch_id}/{scan_id}.png"
-        user_prefix = f"users/{user_id}" if user_id and user_id != "anonymous" else "anonymous"
-        user_image_key = f"{user_prefix}/scans/{scan_id}_{filename}"
+        user_image_key = f"users/{user_id}/scans/{scan_id}_{safe_filename}" if is_authenticated else None
 
-        # Save raw image to S3 if enabled (both under raw_uploads and user-partitioned gallery)
+        # Save raw image to S3 if enabled (only persist under users/{user_id}/ for authenticated users; never anonymous/*)
         if s3_client is not None and BUCKET_NAME:
             try:
                 await asyncio.to_thread(
@@ -716,15 +940,18 @@ async def analyze_bulk(
                     Bucket=BUCKET_NAME,
                     Key=s3_image_key,
                     Body=content,
-                    ContentType=f.content_type or "image/png"
+                    ContentType=f.content_type or "image/png",
+                    **SSE_S3_ENCRYPTION_PARAMS,
                 )
-                await asyncio.to_thread(
-                    s3_client.put_object,
-                    Bucket=BUCKET_NAME,
-                    Key=user_image_key,
-                    Body=content,
-                    ContentType=f.content_type or "image/png"
-                )
+                if user_image_key:
+                    await asyncio.to_thread(
+                        s3_client.put_object,
+                        Bucket=BUCKET_NAME,
+                        Key=user_image_key,
+                        Body=content,
+                        ContentType=f.content_type or "image/png",
+                        **SSE_S3_ENCRYPTION_PARAMS,
+                    )
             except Exception as s3_err:
                 logger.warning(f"S3 raw upload fallback for '{s3_image_key}': {s3_err}")
 
@@ -732,44 +959,53 @@ async def analyze_bulk(
         if client is not None:
             try:
                 await client.set(f"luminapv:raw:{s3_image_key}", content, ex=86400)
-                await client.set(f"luminapv:raw:{user_image_key}", content, ex=86400)
+                if user_image_key:
+                    await client.set(f"luminapv:raw:{user_image_key}", content, ex=86400)
             except Exception:
                 pass
 
         _SHARED_LOCAL_RAW_STORAGE[s3_image_key] = content
-        _SHARED_LOCAL_RAW_STORAGE[user_image_key] = content
+        if user_image_key:
+            _SHARED_LOCAL_RAW_STORAGE[user_image_key] = content
 
         # Task message contract
         task_msg = {
             "task_type": "INSPECT_MODULE",
             "batch_id": batch_id,
             "scan_id": scan_id,
-            "filename": filename,
+            "filename": safe_filename,
             "s3_image_key": s3_image_key,
             "user_image_key": user_image_key,
             "content_sha256": content_sha256,
-            "user_id": user_id
+            "user_id": user_id,
+            "attempt": 1,
+            "max_retries": MAX_TASK_RETRIES,
+            "correlation_id": cid,
         }
 
-        # Publish to AWS SQS if client is active
-        if sqs_client is not None and QUEUE_URL:
+        # Publish to AWS SQS if enabled and client is active
+        sqs_published = False
+        if AWS_INGESTION_ENABLED and sqs_client is not None and QUEUE_URL:
             try:
                 await asyncio.to_thread(
                     sqs_client.send_message,
                     QueueUrl=QUEUE_URL,
                     MessageBody=json.dumps(task_msg)
                 )
+                sqs_published = True
             except Exception as sqs_err:
                 logger.warning(f"AWS SQS task publish fallback for '{s3_image_key}': {sqs_err}")
 
-        # Always enqueue into Redis list and in-memory queue for offline/local workers
-        if client is not None:
-            try:
-                await client.rpush("luminapv:queue:tasks", json.dumps(task_msg))
-            except Exception:
-                pass
+        # Enqueue into Redis/memory fallback queue ONLY when AWS SQS is disabled or publish failed
+        if not AWS_INGESTION_ENABLED or not sqs_published:
+            if client is not None:
+                try:
+                    await client.rpush(TASK_QUEUE_KEY, json.dumps(task_msg))
+                except Exception:
+                    pass
 
-        _SHARED_LOCAL_TASK_QUEUE.append(task_msg)
+            async with _SHARED_LOCK:
+                _SHARED_LOCAL_TASK_QUEUE.append(task_msg)
 
     return BatchCreatedResponse(
         batch_id=batch_id,
@@ -786,10 +1022,13 @@ async def analyze_bulk(
     tags=["Analysis"],
     summary="Poll status and consolidated results of an asynchronous inspection batch"
 )
-async def get_batch_status(batch_id: str):
+async def get_batch_status(
+    batch_id: str,
+    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+):
     """
     Returns the real-time progress and completed inspection results for batch_id.
-    When completed_modules + failed_modules == total_modules, status is updated to 'COMPLETED'.
+    Enforces anti-IDOR ownership verification when a batch belongs to an authenticated operator.
     """
     batch = None
     client = await resolver.get_client()
@@ -811,13 +1050,27 @@ async def get_batch_status(batch_id: str):
             detail=f"Batch '{batch_id}' not found."
         )
 
+    batch_owner = str(batch.get("user_id") or "").strip()
+    if batch_owner and batch_owner != "anonymous":
+        if current_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Autenticação necessária para consultar este lote privado.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if batch_owner != current_user.user_id and not has_scope(current_user, "batches:read_all"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Acesso negado (anti-IDOR): este lote pertence a outro operador.",
+            )
+
     total = int(batch.get("total_modules", 0))
     completed = int(batch.get("completed_modules", 0))
     failed = int(batch.get("failed_modules", 0))
     results = list(batch.get("results", []))
 
     if (completed + failed) >= total and total > 0:
-        batch["status"] = "COMPLETED"
+        batch["status"] = "COMPLETED_WITH_ERRORS" if failed > 0 else "COMPLETED"
         progress_pct = 100.0
     else:
         progress_pct = round(((completed + failed) / float(total)) * 100.0, 1) if total > 0 else 0.0
@@ -838,6 +1091,7 @@ async def get_batch_status(batch_id: str):
 
     return BatchStatusResponse(
         batch_id=batch_id,
+        user_id=batch.get("user_id"),
         status=batch.get("status", "PROCESSING"),
         total_modules=total,
         completed_modules=completed,
@@ -845,6 +1099,7 @@ async def get_batch_status(batch_id: str):
         progress_percentage=progress_pct,
         batch_summary=summary,
         modules=results,
+        errors=list(batch.get("errors", [])),
         created_at=batch.get("created_at"),
         updated_at=batch.get("updated_at")
     )
@@ -917,11 +1172,16 @@ async def get_cluster_status():
         if nodes and nodes[0].get("endpoint"):
             try:
                 async with httpx.AsyncClient(timeout=2.0) as http_c:
-                    worker_stat_resp = await http_c.get(f"{nodes[0]['endpoint']}/api/v1/replicas/stats")
+                    worker_stat_resp = await http_c.get(
+                        f"{nodes[0]['endpoint']}/api/v1/replicas/stats",
+                        headers=_build_internal_headers(),
+                    )
                     if worker_stat_resp.status_code == 200:
                         replication_stats = worker_stat_resp.json()
             except Exception:
                 pass
+
+    queue_metrics = await get_work_queue_metrics(client)
 
     return {
         "status": "healthy",
@@ -939,16 +1199,24 @@ async def get_cluster_status():
         "nodes": nodes,
         "active_locks": active_locks,
         "replication_stats": replication_stats,
+        "work_queue": queue_metrics,
+        "pending_tasks": queue_metrics["pending_tasks"],
+        "inflight_tasks": queue_metrics["inflight_tasks"],
+        "dlq_count": queue_metrics["dlq_count"],
+        "recovered_tasks_count": queue_metrics["recovered_tasks_count"],
         "sqs_audit": sqs_consumer.get_stats(),
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
 
 
 @app.post("/api/v1/cluster/election", tags=["Coordination"])
-async def trigger_cluster_election(action: Optional[str] = "step_down"):
+async def trigger_cluster_election(
+    action: Optional[str] = "step_down",
+    current_user: UserRecord = Depends(require_scopes("cluster:admin")),
+):
     """
-    Permite simular reeleição de líder no cluster LuminaPV a partir do Gateway (Issue #3).
-    Ações suportadas: 'step_down' ou 'reelect'.
+    Permite simular reeleição de líder no cluster LuminaPV a partir do Gateway (Issue #3 / #32).
+    Ações suportadas: 'step_down' ou 'reelect'. Requer escopo RBAC 'cluster:admin' (role admin).
     """
     client = await resolver.get_client()
     previous_leader = None
@@ -970,13 +1238,17 @@ async def trigger_cluster_election(action: Optional[str] = "step_down"):
         if n.get("endpoint"):
             try:
                 async with httpx.AsyncClient(timeout=2.0) as http_c:
-                    await http_c.post(f"{n['endpoint']}/api/v1/cluster/election?action={action}")
+                    await http_c.post(
+                        f"{n['endpoint']}/api/v1/cluster/election?action={action}",
+                        headers=_build_internal_headers(),
+                    )
             except Exception:
                 pass
 
     return {
         "status": "election_triggered",
         "action": action,
+        "triggered_by": current_user.email,
         "previous_leader": previous_leader,
         "message": "Leader lease relinquished, failover election triggered across active workers."
     }
@@ -987,28 +1259,26 @@ async def proxy_active_learning_queue(
     review_status: Optional[str] = Query("pending", description="Filtrar por status: pending, reviewed, approved, curated ou all"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
-    current_user: UserRecord = Depends(get_current_active_user),
+    current_user: UserRecord = Depends(require_roles("engineer", "auditor", "admin")),
 ):
     """
     Proxy protegido por autenticação e RBAC (roles: engineer, auditor, admin) para
     consultar a fila de curadoria Active Learning dos workers de visão.
     """
-    role_norm = (current_user.role or "").strip().lower()
-    if role_norm not in {"engineer", "auditor", "admin"}:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Permissão insuficiente (RBAC): acesso restrito aos papéis engineer, auditor ou admin.",
-        )
-
     endpoints = await resolver.get_healthy_endpoints()
     params = {"limit": limit, "offset": offset}
     if review_status is not None:
         params["review_status"] = review_status
+    internal_headers = _build_internal_headers()
 
     for ep in endpoints:
         try:
             async with httpx.AsyncClient(timeout=5.0) as http_c:
-                resp = await http_c.get(f"{ep.rstrip('/')}/api/v1/ai/active-learning/queue", params=params)
+                resp = await http_c.get(
+                    f"{ep.rstrip('/')}/api/v1/ai/active-learning/queue",
+                    params=params,
+                    headers=internal_headers,
+                )
                 if resp.status_code == 200:
                     return resp.json()
         except Exception:
@@ -1029,6 +1299,309 @@ async def proxy_active_learning_queue(
     )
 
 
+@app.get("/api/v1/cluster/dlq", tags=["Security & Administration"])
+async def list_dlq_tasks_protected(
+    limit: int = 50,
+    current_user: UserRecord = Depends(require_scopes("dlq:admin")),
+):
+    """Inspect Dead-Letter Queue (DLQ) tasks. Protected by RBAC scope 'dlq:admin'."""
+    if limit <= 0:
+        return {
+            "status": "ok",
+            "requested_by": current_user.user_id,
+            "dlq_count": 0,
+            "items": [],
+        }
+
+    client = await resolver.get_client()
+    items: List[Dict[str, Any]] = []
+    used_redis = False
+    if client is not None:
+        try:
+            raw_items = await client.lrange(DLQ_KEY, 0, limit - 1)
+            used_redis = True
+            for raw in raw_items or []:
+                s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                try:
+                    items.append(json.loads(s))
+                except Exception:
+                    items.append({"raw": s})
+        except Exception:
+            used_redis = False
+    if not used_redis:
+        async with _SHARED_LOCK:
+            items = list(_SHARED_LOCAL_DLQ[:limit])
+    return {
+        "status": "ok",
+        "requested_by": current_user.user_id,
+        "dlq_count": len(items),
+        "items": items,
+    }
+
+
+@app.post("/api/v1/cluster/dlq/reprocess", tags=["Security & Administration"])
+async def reprocess_dlq_tasks_protected(
+    max_items: int = 10,
+    current_user: UserRecord = Depends(require_scopes("dlq:admin")),
+):
+    """Re-enqueue failed DLQ items back into the active worker queue. Protected by 'dlq:admin'."""
+    client = await resolver.get_client()
+    requeued = 0
+    skipped_malformed = 0
+    used_redis = False
+    if client is not None:
+        try:
+            idx = 0
+            for _ in range(max(1, max_items)):
+                raw = await client.lindex(DLQ_KEY, idx)
+                used_redis = True
+                if not raw:
+                    break
+                s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                try:
+                    payload = json.loads(s)
+                    if not isinstance(payload, dict):
+                        raise ValueError("DLQ payload is not a JSON object")
+                except (json.JSONDecodeError, ValueError, TypeError) as parse_err:
+                    logger.warning(f"Skipping malformed DLQ item at index {idx}: {parse_err}")
+                    skipped_malformed += 1
+                    idx += 1
+                    continue
+
+                payload["attempt"] = 1
+                payload.pop("dlq_reason", None)
+                payload.pop("moved_to_dlq_at", None)
+                payload["reprocessed_from_dlq"] = True
+                payload["reprocessed_at"] = datetime.now(timezone.utc).isoformat()
+                await client.rpush(TASK_QUEUE_KEY, json.dumps(payload))
+                await client.lrem(DLQ_KEY, 1, raw)
+                requeued += 1
+        except Exception:
+            if not used_redis:
+                requeued = 0
+    if not used_redis:
+        async with _SHARED_LOCK:
+            while requeued < max_items and _SHARED_LOCAL_DLQ:
+                item = dict(_SHARED_LOCAL_DLQ.pop(0))
+                item["attempt"] = 1
+                item.pop("dlq_reason", None)
+                item.pop("moved_to_dlq_at", None)
+                item["reprocessed_from_dlq"] = True
+                item["reprocessed_at"] = datetime.now(timezone.utc).isoformat()
+                _SHARED_LOCAL_TASK_QUEUE.append(item)
+                requeued += 1
+    return {
+        "status": "ok",
+        "requested_by": current_user.user_id,
+        "requeued_count": requeued,
+        "requeued": requeued,
+        "skipped_malformed": skipped_malformed,
+    }
+
+
+@app.get("/api/v1/telemetry/metrics", tags=["Cluster Telemetry"])
+async def get_protected_telemetry_metrics(
+    current_user: UserRecord = Depends(require_scopes("telemetry:read")),
+):
+    """Protected operational telemetry endpoint (engineer / auditor / admin)."""
+    nodes = await resolver.resolve_instances()
+    active_locks = await lock_manager.get_active_locks()
+    return {
+        "status": "ok",
+        "viewer_role": current_user.role,
+        "nodes_count": len(nodes),
+        "active_locks_count": len(active_locks),
+        "sqs_audit": sqs_consumer.get_stats(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/v1/admin/users", tags=["Administration"])
+async def list_registered_users_admin(
+    current_user: UserRecord = Depends(require_scopes("users:admin")),
+    repo: UserRepository = Depends(get_user_repository),
+):
+    """Administrative endpoint listing operator accounts (admin only)."""
+    users = await repo.list_users()
+    return {
+        "requested_by": current_user.user_id,
+        "total": len(users),
+        "users": [to_public_dto(u, repo).model_dump() for u in users],
+    }
+
+
+@app.get("/api/v1/health/detailed", tags=["Observability"])
+async def get_detailed_health(request: Request):
+    """Detailed healthcheck of Gateway, Redis (PING latency & masked URL), active Workers, S3, SQS & Security posture."""
+    masked_redis_url = mask_url_credentials(REDIS_URL)
+    redis_info: Dict[str, Any] = {
+        "connected": False,
+        "status": "FALLBACK_MEMORY",
+        "latency_ms": None,
+        "url": masked_redis_url,
+    }
+    client = await resolver.get_client()
+    if client is not None:
+        t0 = time.perf_counter()
+        try:
+            pong = await client.ping()
+            lat = round((time.perf_counter() - t0) * 1000.0, 2)
+            redis_info = {
+                "connected": bool(pong),
+                "status": "UP" if pong else "DEGRADED",
+                "latency_ms": lat,
+                "url": masked_redis_url,
+            }
+        except Exception as exc:
+            redis_info = {
+                "connected": False,
+                "status": "DOWN",
+                "latency_ms": None,
+                "error": type(exc).__name__,
+                "url": masked_redis_url,
+            }
+
+    nodes = await resolver.resolve_instances()
+    overall = "healthy" if nodes else "degraded"
+    correlation_id = (
+        getattr(request.state, "correlation_id", None)
+        or get_correlation_id()
+        or request.headers.get("X-Correlation-ID")
+    )
+    return {
+        "status": overall,
+        "service": "node1_gateway",
+        "environment": LUMINAPV_ENV,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "correlation_id": correlation_id,
+        "gateway": {"status": "UP", "service": "node1_gateway"},
+        "redis": redis_info,
+        "workers": {"count": len(nodes), "nodes": nodes},
+        "storage_s3": {
+            "enabled": bool(s3_client is not None),
+            "region": AWS_REGION,
+        },
+        "sqs_queue": {
+            "enabled": AWS_INGESTION_ENABLED,
+            "audit_consumer": sqs_consumer.get_stats(),
+        },
+        "security": {
+            "at_rest_encryption": "AES-256-GCM + SSE-S3 (AES256)",
+            "rbac_enforced": True,
+            "internal_service_token_configured": bool(get_internal_service_headers()),
+            "allowed_origins": get_allowed_origins(),
+        },
+    }
+
+
+@app.get("/api/v1/metrics", tags=["Observability"])
+async def get_system_metrics(format: Optional[str] = Query(default="json")):
+    """Consolidated runtime metrics (batches, inference stage latencies, queues, remote workers, cache hit rate)."""
+    pending = len(_SHARED_LOCAL_TASK_QUEUE)
+    inflight = 0
+    dlq = 0
+    remote_workers: List[Dict[str, Any]] = []
+    client = await resolver.get_client()
+    if client is not None:
+        try:
+            pending = int(await client.llen("luminapv:queue:tasks") or 0)
+            dlq = int(await client.llen("luminapv:queue:dlq") or 0)
+            if hasattr(client, "keys"):
+                inf_keys = await client.keys("luminapv:task:inflight:*")
+                inflight = len(inf_keys or [])
+            if inflight == 0 and hasattr(client, "smembers"):
+                worker_ids = await client.smembers("luminapv:queue:processing:workers")
+                for wid in worker_ids or []:
+                    wid_str = wid.decode("utf-8") if isinstance(wid, (bytes, bytearray)) else str(wid)
+                    inflight += int(await client.llen(f"luminapv:queue:processing:{wid_str}") or 0)
+            if hasattr(client, "hgetall"):
+                raw_workers = await client.hgetall(METRICS_WORKERS_HASH_KEY) or {}
+                for raw_val in raw_workers.values():
+                    try:
+                        s_val = raw_val.decode("utf-8") if isinstance(raw_val, (bytes, bytearray)) else raw_val
+                        parsed = json.loads(s_val)
+                        if isinstance(parsed, dict):
+                            remote_workers.append(parsed)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    snap = metrics_collector.snapshot(
+        queue_pending=pending,
+        queue_inflight=inflight,
+        queue_dlq=dlq,
+        remote_workers=remote_workers,
+    )
+    if (format or "").strip().lower() == "prometheus":
+        return PlainTextResponse(content=format_prometheus_metrics(snap), media_type="text/plain; version=0.0.4")
+    return snap
+
+
+@app.get("/api/v1/logs/recent", tags=["Observability"])
+async def get_recent_logs(
+    limit: int = Query(default=100, ge=1, le=200),
+    level: Optional[str] = Query(default=None),
+    correlation_id: Optional[str] = Query(default=None),
+    batch_id: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None),
+    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+):
+    """Returns recent structured JSON logs from Redis ring buffer + local ring buffer."""
+    if current_user is not None and (current_user.role or "").strip().lower() == "viewer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permissão insuficiente: perfil somente leitura não tem acesso aos logs operacionais.",
+        )
+    include_pii = bool(current_user is not None and has_scope(current_user, "telemetry:read"))
+
+    combined: List[Dict[str, Any]] = []
+    client = await resolver.get_client()
+    if client is not None:
+        try:
+            raw_list = await client.lrange(LOGS_REDIS_KEY, 0, LOGS_RING_BUFFER_SIZE - 1) if hasattr(client, "lrange") else []
+            for raw in raw_list or []:
+                try:
+                    entry = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+                    if isinstance(entry, dict):
+                        combined.append(entry)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    local_entries = ring_buffer_handler.get_recent(limit=LOGS_RING_BUFFER_SIZE)
+    seen = set()
+    merged: List[Dict[str, Any]] = []
+    for item in local_entries + combined:
+        key = (item.get("timestamp"), item.get("correlation_id"), item.get("event"), item.get("message"))
+        if key not in seen:
+            seen.add(key)
+            if not include_pii and item.get("user_id") not in (None, "", "anonymous"):
+                sanitized = dict(item)
+                sanitized["user_id"] = "***"
+                merged.append(sanitized)
+            else:
+                merged.append(item)
+    merged.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
+    filtered = filter_log_entries(
+        merged,
+        limit=limit,
+        level=level,
+        correlation_id=correlation_id,
+        batch_id=batch_id,
+        q=q,
+    )
+    return {"total": len(filtered), "items": filtered}
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8080)
+    port = int(os.getenv("PORT", "8080"))
+    ssl_certfile = os.getenv("SSL_CERTFILE") or None
+    ssl_keyfile = os.getenv("SSL_KEYFILE") or None
+    uvicorn_kwargs: Dict[str, Any] = {"host": "0.0.0.0", "port": port}
+    if ssl_certfile and ssl_keyfile and os.path.isfile(ssl_certfile) and os.path.isfile(ssl_keyfile):
+        uvicorn_kwargs["ssl_certfile"] = ssl_certfile
+        uvicorn_kwargs["ssl_keyfile"] = ssl_keyfile
+    uvicorn.run(app, **uvicorn_kwargs)

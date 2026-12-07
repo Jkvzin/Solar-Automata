@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 # Ensure identical module identity across different sys.path import roots
@@ -37,6 +38,21 @@ try:
     from node2_worker.active_learning import active_learning_collector
 except ImportError:
     from active_learning import active_learning_collector
+
+try:
+    from node2_worker.observability import (
+        emit_event as obs_emit_event,
+        metrics_collector as obs_metrics_collector,
+    )
+except ImportError:
+    try:
+        from observability import (
+            emit_event as obs_emit_event,
+            metrics_collector as obs_metrics_collector,
+        )
+    except ImportError:
+        obs_emit_event = None
+        obs_metrics_collector = None
 
 logger = logging.getLogger("cv_engine")
 
@@ -97,6 +113,7 @@ class ModuleResult(BaseModel):
     replicated: bool = False
     consistency_model: str = "read-your-writes"
     cache_hit: bool = False
+    stage_latencies_ms: Optional[Dict[str, float]] = None
     cells: List[CellInspection]
 
 
@@ -1974,6 +1991,7 @@ def evaluate_module(
     if not image_bytes or len(image_bytes) < 32:
         raise ValueError("Empty or corrupted image byte stream.")
 
+    t_total_start = time.perf_counter()
     content_hash = hashlib.sha256(image_bytes).hexdigest()
 
     np_buffer = np.frombuffer(image_bytes, dtype=np.uint8)
@@ -1982,10 +2000,13 @@ def evaluate_module(
         raise ValueError(f"OpenCV failed to decode image '{filename}' as a valid graphical raster.")
 
     # 1. Perspective Normalization
+    t_homo_start = time.perf_counter()
     rectified = normalize_perspective(img)
+    homography_ms = round((time.perf_counter() - t_homo_start) * 1000.0, 2)
     h, w = rectified.shape[:2]
 
     # 2. Dynamic Grid Topology Detection (R rows x C cols)
+    t_grid_start = time.perf_counter()
     rows, cols, y_bounds, x_bounds = detect_grid_topology(rectified)
     total_cells = rows * cols
 
@@ -2032,7 +2053,9 @@ def evaluate_module(
             yolo_model = None
 
     segmented_cells = segment_panel_cells(rectified, y_bounds=y_bounds, x_bounds=x_bounds)
+    grid_segmentation_ms = round((time.perf_counter() - t_grid_start) * 1000.0, 2)
     active_threshold = get_yolo_defect_threshold()
+    t_infer_start = time.perf_counter()
 
     if yolo_model is not None and segmented_cells:
         if total_cells == 1:
@@ -2109,6 +2132,7 @@ def evaluate_module(
             r_idx, c_idx = int(item["row"]), int(item["col"])
             radiometric_support[(r_idx, c_idx)] = bool(h_def)
             raw_defect_probs[(r_idx, c_idx)] = float(h_conf) if h_def else float(1.0 - h_conf)
+    yolo_inference_ms = round((time.perf_counter() - t_infer_start) * 1000.0, 2)
 
     for cell_meta, (is_defective, defect_type, confidence) in zip(segmented_cells, batch_preds):
         idx = int(cell_meta["cell_id"])
@@ -2176,6 +2200,34 @@ def evaluate_module(
     annotated_panel = draw_defect_annotations(rectified, cells, draw_banner=False)
     _, buf = cv2.imencode('.jpg', annotated_panel, [cv2.IMWRITE_JPEG_QUALITY, 85])
     rectified_image = f"data:image/jpeg;base64,{base64.b64encode(buf).decode('ascii')}"
+    total_module_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+    stage_latencies = {
+        "homography_ms": homography_ms,
+        "grid_segmentation_ms": grid_segmentation_ms,
+        "yolo_inference_ms": yolo_inference_ms,
+        "total_module_ms": total_module_ms,
+        "per_cell_ms": round(total_module_ms / float(max(1, total_cells)), 2),
+    }
+
+    if obs_metrics_collector is not None:
+        obs_metrics_collector.record_module_inference(
+            total_ms=total_module_ms,
+            cell_count=total_cells,
+            stages=stage_latencies,
+            cache_hit=False,
+            failed=False,
+        )
+    if obs_emit_event is not None:
+        obs_emit_event(
+            logger,
+            "INFO",
+            "MODULE_INFERENCE_COMPLETED",
+            f"[{resolved_node_id}] Inferência concluída para '{filename}' ({rows}x{cols}, status={status}, dano={module_damage_pct}%)",
+            latency_ms=total_module_ms,
+            module_id=module_id,
+            service="node2_worker",
+            node_id=resolved_node_id,
+        )
 
     return ModuleResult(
         module_id=module_id,
@@ -2198,5 +2250,6 @@ def evaluate_module(
         replicated=False,
         consistency_model="read-your-writes",
         cache_hit=False,
+        stage_latencies_ms=stage_latencies,
         cells=cells
     )
