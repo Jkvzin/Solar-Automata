@@ -2093,21 +2093,43 @@ def evaluate_module(
                 model=yolo_model,
                 defect_threshold=active_threshold,
             )
-            inner_stds = [
-                float(np.std(_trim_cell_gap_margins(it["image"], trim_ratio=0.10)))
+            inner_crops = [
+                _trim_cell_gap_margins(it["image"], trim_ratio=0.10)
                 for it in segmented_cells
             ]
+            inner_stds = [float(np.std(ic)) for ic in inner_crops]
             median_cell_std = float(np.median(inner_stds)) if inner_stds else 15.0
             std_clean_limit = max(9.5, median_cell_std * 1.32)
 
+            # Diagonal edge energy min(|Gx|, |Gy|) isolates 45°/135° crystalline micro-cracks
+            # while suppressing purely horizontal busbars and purely vertical grid fingers
+            diag_p99_list: List[float] = []
+            diag_max_list: List[float] = []
+            for ic in inner_crops:
+                if ic.size > 0 and ic.shape[0] >= 5 and ic.shape[1] >= 5:
+                    sm = cv2.GaussianBlur(ic, (3, 3), 0.6)
+                    gx = np.abs(cv2.Sobel(sm, cv2.CV_32F, 1, 0, ksize=3))
+                    gy = np.abs(cv2.Sobel(sm, cv2.CV_32F, 0, 1, ksize=3))
+                    diag = np.minimum(gx, gy)
+                    diag_p99_list.append(float(np.percentile(diag, 99)))
+                    diag_max_list.append(float(np.max(diag)))
+                else:
+                    diag_p99_list.append(0.0)
+                    diag_max_list.append(0.0)
+            median_diag_p99 = float(np.median(diag_p99_list)) if diag_p99_list else 20.0
+            median_diag_max = float(np.median(diag_max_list)) if diag_max_list else 40.0
+            diag_p99_thresh = max(54.0, median_diag_p99 * 1.22)
+            diag_max_thresh = max(118.0, median_diag_max * 1.28)
+
             batch_preds = []
-            for item, (y_def, y_type, y_conf, prob_def) in zip(segmented_cells, raw_yolo_preds):
+            for item, inner, dp99, dmax, (y_def, y_type, y_conf, prob_def) in zip(
+                segmented_cells, inner_crops, diag_p99_list, diag_max_list, raw_yolo_preds
+            ):
                 cell_img = item["image"]
                 r_idx, c_idx = int(item["row"]), int(item["col"])
                 raw_defect_probs[(r_idx, c_idx)] = prob_def
 
                 h_def, h_type, h_conf = inspect_cell_region(cell_img, module_median_int, module_std_int)
-                inner = _trim_cell_gap_margins(cell_img, trim_ratio=0.10)
                 c_mean = float(np.mean(inner)) if inner.size > 0 else float(np.mean(cell_img))
                 c_std = float(np.std(inner)) if inner.size > 0 else float(np.std(cell_img))
                 rel_b = c_mean / max(module_median_int, 20.0)
@@ -2117,9 +2139,20 @@ def evaluate_module(
                 else:
                     drop_p2 = 0.0
 
-                has_rad_support = bool(h_def or drop_p2 >= 0.29 or rel_b < 0.85 or rel_b > 1.15)
+                has_diag_crack = bool(dp99 >= diag_p99_thresh and dmax >= diag_max_thresh)
+                has_diag_borderline = bool(
+                    dmax >= diag_max_thresh and (dp99 >= max(46.0, median_diag_p99 * 1.05) and c_std >= median_cell_std * 1.25)
+                )
+                has_rad_support = bool(
+                    h_def or has_diag_crack or drop_p2 >= 0.29 or rel_b < 0.85 or rel_b > 1.15
+                )
                 is_rad_clean_veto = bool(
-                    not h_def and c_std < std_clean_limit and drop_p2 < 0.29 and (0.85 <= rel_b <= 1.15)
+                    not h_def
+                    and not has_diag_crack
+                    and not has_diag_borderline
+                    and c_std < std_clean_limit
+                    and drop_p2 < 0.29
+                    and (0.85 <= rel_b <= 1.15)
                 )
                 radiometric_support[(r_idx, c_idx)] = has_rad_support
                 radiometric_veto[(r_idx, c_idx)] = is_rad_clean_veto
