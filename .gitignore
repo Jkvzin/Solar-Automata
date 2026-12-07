@@ -72,3 +72,8 @@ contexto*
 resultado_painel*.png
 deploy/tls/certs/
 
+# Active Learning local crops & YOLO training artifacts
+active_learning/
+runs/
+training_runs/
+

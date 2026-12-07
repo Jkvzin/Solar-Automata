@@ -34,6 +34,11 @@ from cv_engine import (
 )
 
 try:
+    from node2_worker.active_learning import active_learning_collector
+except ImportError:
+    from active_learning import active_learning_collector
+
+try:
     from node2_worker.sqs_task_consumer import (
         WorkerTaskConsumer,
         _SHARED_LOCAL_RAW_STORAGE,
@@ -691,6 +696,7 @@ async def lifespan(app: FastAPI):
     await task_consumer.start()
     yield
     await task_consumer.stop()
+    await asyncio.to_thread(active_learning_collector.shutdown, 3.0)
     await election_manager.stop()
     await registry.stop()
 
@@ -801,6 +807,7 @@ async def root_info():
             "registry_node": "/api/v1/registry/node",
             "replicas_stats": "/api/v1/replicas/stats",
             "cluster_election": "POST /api/v1/cluster/election",
+            "active_learning_queue": "GET /api/v1/ai/active-learning/queue",
             "process_module": "POST /api/v1/process-module",
             "docs": "/docs"
         }
@@ -834,6 +841,7 @@ async def health_check():
         "consistency_model": stats["consistency_model"],
         "replicated_modules_count": stats["total_replicated_modules"],
         "task_consumer": task_consumer.get_stats(),
+        "active_learning": active_learning_collector.get_stats(),
         "queue_metrics": queue_metrics,
         "pending_tasks": queue_metrics["pending_tasks"],
         "inflight_tasks": queue_metrics["inflight_tasks"],
@@ -886,6 +894,25 @@ async def get_replicated_module(content_sha256: str):
             detail=f"Replica with content_sha256 '{content_sha256}' not found."
         )
     return replica
+
+
+@app.get("/api/v1/ai/active-learning/queue", tags=["AI & Active Learning"])
+async def get_active_learning_queue(
+    review_status: Optional[str] = Query("pending", description="Filtrar por status: pending, reviewed, approved, curated ou all"),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    """
+    Lista amostras de células isoladas na zona cinzenta (0.50 <= P(defeituosa) <= 0.75)
+    para curadoria humana (Human-in-the-Loop / Active Learning) e métricas da fila.
+    """
+    return await asyncio.to_thread(
+        active_learning_collector.get_queue,
+        review_status=review_status,
+        limit=limit,
+        offset=offset,
+        flush_pending=False,
+    )
 
 
 @app.post(

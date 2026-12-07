@@ -33,6 +33,11 @@ import redis.asyncio as aioredis
 from cv_engine import evaluate_module, get_model_sha256, ModuleResult
 
 try:
+    from node2_worker.active_learning import active_learning_collector
+except ImportError:
+    from active_learning import active_learning_collector
+
+try:
     from node2_worker.observability import (
         correlation_context,
         emit_event,
@@ -385,10 +390,16 @@ class WorkerTaskConsumer:
         self.tasks_processed: int = 0
         self.tasks_failed: int = 0
         self.cache_hits: int = 0
+        self.active_learning_collector = active_learning_collector
         self.recovered_tasks_count: int = 0
         self._missing_inflight_seen: Dict[str, float] = {}
 
         self._init_aws_clients()
+        self.active_learning_collector.set_s3_client(
+            self._s3_client if self.aws_ingestion_enabled else None,
+            bucket_name=self.bucket_name,
+            aws_enabled=self.aws_ingestion_enabled,
+        )
 
     @property
     def processing_queue_key(self) -> str:
@@ -1533,6 +1544,7 @@ class WorkerTaskConsumer:
             "tasks_processed": self.tasks_processed,
             "tasks_failed": self.tasks_failed,
             "cache_hits": self.cache_hits,
+            "active_learning": self.active_learning_collector.get_stats(),
             "recovered_tasks_count": self.recovered_tasks_count,
             "dlq_count": len(_SHARED_LOCAL_DLQ),
             "task_timeout_seconds": self.task_timeout_seconds,
