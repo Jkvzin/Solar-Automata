@@ -5,18 +5,29 @@
 
 /* ---------- canvas & tooltip helpers ---------- */
 var tt = null;
+var _ttLastText = null;
+var _ttW = 0;
+var _ttH = 0;
 
 function showTip(text, x, y) {
   if (!tt) tt = $("#tt");
   if (!tt) return;
-  tt.textContent = text;
-  tt.classList.add("show");
-  var pad = 10, tw = tt.offsetWidth, th = tt.offsetHeight;
+  if (_ttLastText !== text) {
+    tt.textContent = text;
+    _ttLastText = text;
+    tt.classList.add("show");
+    _ttW = tt.offsetWidth;
+    _ttH = tt.offsetHeight;
+  } else if (!tt.classList.contains("show")) {
+    tt.classList.add("show");
+  }
+  var pad = 10;
   var left = x + 12, top = y + 12;
-  if (left + tw + pad > window.innerWidth) left = x - tw - 12;
-  if (top + th + pad > window.innerHeight) top = y - th - 12;
-  tt.style.left = Math.max(pad, left) + "px";
-  tt.style.top = Math.max(pad, top) + "px";
+  if (left + _ttW + pad > window.innerWidth) left = x - _ttW - 12;
+  if (top + _ttH + pad > window.innerHeight) top = y - _ttH - 12;
+  var tx = Math.max(pad, Math.round(left));
+  var ty = Math.max(pad, Math.round(top));
+  tt.style.transform = "translate3d(" + tx + "px, " + ty + "px, 0)";
 }
 
 function hideTip() {

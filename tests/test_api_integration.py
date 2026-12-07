@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -37,6 +38,23 @@ class TestDistributedAPIIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fixtures_dir = ROOT_DIR / "tests" / "fixtures"
+        cls._al_temp_dir = tempfile.TemporaryDirectory()
+        cls._orig_al_dir = os.environ.get("ACTIVE_LEARNING_DIR")
+        os.environ["ACTIVE_LEARNING_DIR"] = cls._al_temp_dir.name
+
+        def _cleanup_al_dir():
+            try:
+                worker_module.active_learning_collector.flush(timeout=2.0)
+            except Exception:
+                pass
+            if cls._orig_al_dir is None:
+                os.environ.pop("ACTIVE_LEARNING_DIR", None)
+            else:
+                os.environ["ACTIVE_LEARNING_DIR"] = cls._orig_al_dir
+            cls._al_temp_dir.cleanup()
+
+        cls.addClassCleanup(_cleanup_al_dir)
+
         # Mock AWS S3 & SQS clients to prevent network calls/timeouts in test environments
         patcher_s3 = patch.object(gateway_module, "s3_client")
         patcher_sqs = patch.object(gateway_module, "sqs_client")
@@ -1496,6 +1514,101 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(poll_resp.status_code, 200)
         self.assertEqual(poll_resp.json()["status"], "COMPLETED")
         self.assertEqual(consumer.tasks_processed, 1)
+
+    # -------------------------------------------------------------------------
+    # Issue #29: Active Learning Queue Endpoint & S3 Persistence Tests
+    # -------------------------------------------------------------------------
+    def test_worker_active_learning_queue_endpoint_and_pagination(self):
+        """Worker GET /api/v1/ai/active-learning/queue returns paginated pending samples and supports S3 upload."""
+        import numpy as np
+        from node2_worker.active_learning import ActiveLearningCollector
+
+        with tempfile.TemporaryDirectory() as tmp_al:
+            mock_s3_al = unittest.mock.MagicMock()
+            test_collector = ActiveLearningCollector(
+                base_dir=tmp_al,
+                min_conf=0.50,
+                max_conf=0.75,
+                enabled=True,
+                aws_ingestion_enabled=True,
+                bucket_name="test-al-bucket",
+                s3_client=mock_s3_al,
+            )
+            crop = np.full((48, 96), 155, dtype=np.uint8)
+
+            # Enqueue 3 uncertain samples and 1 certain sample (ignored)
+            self.assertTrue(test_collector.enqueue_if_uncertain(crop, "MOD-AL-1", "m1.png", 0, 1, 0.54, "boa", "sha-a"))
+            self.assertTrue(test_collector.enqueue_if_uncertain(crop, "MOD-AL-2", "m2.png", 2, 5, 0.67, "boa", "sha-a"))
+            self.assertTrue(test_collector.enqueue_if_uncertain(crop, "MOD-AL-3", "m3.png", 3, 8, 0.74, "defeituosa", "sha-a"))
+            self.assertFalse(test_collector.enqueue_if_uncertain(crop, "MOD-AL-4", "m4.png", 4, 0, 0.91, "defeituosa", "sha-a"))
+            test_collector.flush(timeout=5.0)
+
+            # Verify S3 put_object called with active_learning/uncertain_crops/ prefix and AES256
+            self.assertEqual(mock_s3_al.put_object.call_count, 3)
+            for call_item in mock_s3_al.put_object.call_args_list:
+                self.assertEqual(call_item.kwargs["Bucket"], "test-al-bucket")
+                self.assertTrue(call_item.kwargs["Key"].startswith("active_learning/uncertain_crops/"))
+                self.assertEqual(call_item.kwargs["ServerSideEncryption"], "AES256")
+
+            with patch.object(worker_module, "active_learning_collector", test_collector):
+                resp_p1 = self.worker_client.get("/api/v1/ai/active-learning/queue?review_status=pending&limit=2&offset=0")
+                self.assertEqual(resp_p1.status_code, 200)
+                d1 = resp_p1.json()
+                self.assertTrue(d1["enabled"])
+                self.assertEqual(d1["total_samples"], 3)
+                self.assertEqual(d1["pending_count"], 3)
+                self.assertNotIn("active_learning_dir", d1)
+                self.assertEqual(len(d1["items"]), 2)
+
+                resp_p2 = self.worker_client.get("/api/v1/ai/active-learning/queue?review_status=pending&limit=2&offset=2")
+                self.assertEqual(resp_p2.status_code, 200)
+                d2 = resp_p2.json()
+                self.assertEqual(len(d2["items"]), 1)
+                all_ids = {item["module_id"] for item in d1["items"]} | {item["module_id"] for item in d2["items"]}
+                self.assertEqual(all_ids, {"MOD-AL-1", "MOD-AL-2", "MOD-AL-3"})
+
+                # Gateway protected RBAC proxy tests: 401 unauthenticated, 403 operator, 200 engineer/admin
+                self.assertEqual(self.gateway_client.get("/api/v1/ai/active-learning/queue").status_code, 401)
+
+                admin_login = self.gateway_client.post(
+                    "/api/auth/login",
+                    json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+                )
+                self.assertEqual(admin_login.status_code, 200)
+                admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+                def _reg_or_login(name: str, email: str, role: str) -> str:
+                    hdr = admin_hdr if role in {"engineer", "auditor", "admin"} else None
+                    r = self.gateway_client.post(
+                        "/api/auth/register",
+                        json={"name": name, "email": email, "password": "StrongPassword!123", "role": role},
+                        headers=hdr,
+                    )
+                    if r.status_code == 201:
+                        return r.json()["access_token"]
+                    return self.gateway_client.post(
+                        "/api/auth/login",
+                        json={"email": email, "password": "StrongPassword!123"},
+                    ).json()["access_token"]
+
+                op_tok = _reg_or_login("Op AL", "al.op@luminapv.local", "operator")
+                eng_tok = _reg_or_login("Eng AL", "al.eng@luminapv.local", "engineer")
+
+                with patch.object(gateway_module, "_local_active_learning_collector", test_collector):
+                    forb = self.gateway_client.get(
+                        "/api/v1/ai/active-learning/queue",
+                        headers={"Authorization": f"Bearer {op_tok}"},
+                    )
+                    self.assertEqual(forb.status_code, 403)
+
+                    ok_gw = self.gateway_client.get(
+                        "/api/v1/ai/active-learning/queue?review_status=pending&limit=10&offset=0",
+                        headers={"Authorization": f"Bearer {eng_tok}"},
+                    )
+                    self.assertEqual(ok_gw.status_code, 200)
+                    gw_body = ok_gw.json()
+                    self.assertEqual(gw_body["total_samples"], 3)
+                    self.assertNotIn("active_learning_dir", gw_body)
 
     # -------------------------------------------------------------------------
     # Issue #32: TLS/HTTPS Headers, AES-256-GCM At-Rest Encryption, Redis JTI & RBAC
@@ -3379,6 +3492,114 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             if val:
                 self.assertFalse(str(val).startswith("enc:v1:"))
         _ = auth_mod
+
+    def test_sqs_audit_guard_reaper_set_skip_and_cache_hit_s3_dedup(self):
+        """
+        Verifies:
+        1. SQSAuditConsumer never steals or deletes INSPECT_MODULE tasks (and releases visibility to 0).
+        2. WorkerTaskConsumer skips redundant raw fetch/re-upload on cache hit when gateway already uploaded to S3.
+        3. WorkerTaskConsumer.reap_orphaned_tasks skips the 'luminapv:queue:processing:workers' SET key.
+        """
+        from node1_gateway.sqs_audit_consumer import SQSAuditConsumer
+        from node2_worker.sqs_task_consumer import WorkerTaskConsumer
+
+        # 1. SQS audit guard against stealing INSPECT_MODULE tasks
+        mock_sqs = unittest.mock.MagicMock()
+        audit = SQSAuditConsumer(
+            queue_url="https://sqs.us-east-2.amazonaws.com/123/shared",
+            sqs_client_provider=lambda: mock_sqs,
+            enabled=True,
+        )
+        res = asyncio.run(audit.process_message({
+            "MessageId": "m-task-1",
+            "ReceiptHandle": "rh-task-1",
+            "Body": json.dumps({"task_type": "INSPECT_MODULE", "batch_id": "b1", "scan_id": "s1"}),
+        }))
+        self.assertIsNone(res)
+        mock_sqs.delete_message.assert_not_called()
+        mock_sqs.change_message_visibility.assert_called_once()
+        self.assertEqual(audit.messages_processed, 0)
+        self.assertEqual(audit.messages_deleted, 0)
+
+        # 2. Cache hit with user_raw_uploaded_in_s3=True avoids redundant raw S3 get/put
+        mock_s3 = unittest.mock.MagicMock()
+        consumer = WorkerTaskConsumer(
+            node_id="worker-cache-dedup",
+            bucket_name="test-bucket",
+            aws_ingestion_enabled=False,
+            replicator=worker_module.replicator,
+        )
+        consumer._s3_client = mock_s3
+        fake_sha = "ab" * 32
+        cached_payload = {
+            "module_id": "MOD-CACHE-DEDUP",
+            "filename": "cached.png",
+            "status": "PASS",
+            "rows": 6,
+            "cols": 10,
+            "total_cells": 60,
+            "defective_cells_count": 0,
+            "module_damage_percentage": 0.0,
+            "rectified_image": "data:image/jpeg;base64,/9j/4AAQ",
+            "model_sha256": worker_module.get_model_sha256(),
+            "content_sha256": fake_sha,
+            "cells": [],
+        }
+        worker_module._LOCAL_REPLICA_STORE[fake_sha] = cached_payload
+        try:
+            ok = asyncio.run(consumer.process_task_payload({
+                "task_type": "INSPECT_MODULE",
+                "batch_id": "batch-dedup",
+                "scan_id": "scan-dedup",
+                "filename": "cached.png",
+                "s3_image_key": "raw_uploads/batch-dedup/scan-dedup.png",
+                "user_image_key": "users/usr-dedup/scans/scan-dedup_cached.png",
+                "user_raw_uploaded_in_s3": True,
+                "content_sha256": fake_sha,
+                "user_id": "usr-dedup",
+            }))
+            self.assertTrue(ok)
+            mock_s3.get_object.assert_not_called()
+            uploaded_keys = [c.kwargs["Key"] for c in mock_s3.put_object.call_args_list]
+            self.assertNotIn("users/usr-dedup/scans/scan-dedup_cached.png", uploaded_keys)
+            self.assertIn("users/usr-dedup/scans/scan-dedup_annotated.png", uploaded_keys)
+            self.assertTrue(any(k.startswith("users/usr-dedup/reports/scan-dedup_") for k in uploaded_keys))
+        finally:
+            worker_module._LOCAL_REPLICA_STORE.pop(fake_sha, None)
+
+        # 3. Reaper skips the workers SET key (luminapv:queue:processing:workers) without WRONGTYPE
+        class _StrictKeyTypeRedis:
+            async def keys(self, pattern):
+                return [b"luminapv:queue:processing:workers", b"luminapv:queue:processing:dead-worker"]
+
+            async def exists(self, key):
+                return 0
+
+            async def lrange(self, key, start, stop):
+                if key == "luminapv:queue:processing:workers":
+                    raise RuntimeError("WRONGTYPE Operation against a key holding the wrong kind of value")
+                return [json.dumps({"task_type": "INSPECT_MODULE", "batch_id": "b-r", "scan_id": "s-r", "attempt": 1}).encode("utf-8")]
+
+            async def get(self, key):
+                return None
+
+            async def lrem(self, key, count, item):
+                return 1
+
+            async def delete(self, key):
+                return 1
+
+            async def rpush(self, key, val):
+                return 1
+
+            async def incr(self, key):
+                return 1
+
+        reaper_consumer = WorkerTaskConsumer(node_id="leader-reaper-test", aws_ingestion_enabled=False)
+        reaper_consumer.redis_client = _StrictKeyTypeRedis()
+        reap_out = asyncio.run(reaper_consumer.reap_orphaned_tasks())
+        self.assertEqual(reap_out["requeued"], 1)
+        self.assertEqual(reap_out["inspected"], 1)
 
 
 if __name__ == "__main__":

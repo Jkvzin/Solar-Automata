@@ -37,6 +37,11 @@ services:
       - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-luminapv-dev-internal-service-token-2026-change-in-prod}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
+      - YOLO_DEFECT_THRESHOLD=${YOLO_DEFECT_THRESHOLD:-0.68}
+      - ACTIVE_LEARNING_ENABLED=${ACTIVE_LEARNING_ENABLED:-true}
+      - ACTIVE_LEARNING_MIN_CONF=${ACTIVE_LEARNING_MIN_CONF:-0.50}
+      - ACTIVE_LEARNING_MAX_CONF=${ACTIVE_LEARNING_MAX_CONF:-0.75}
+      - ACTIVE_LEARNING_DIR=/app/active_learning
       - TASK_PROCESSING_TIMEOUT_SECONDS=${TASK_PROCESSING_TIMEOUT_SECONDS:-60}
       - MAX_TASK_RETRIES=${MAX_TASK_RETRIES:-3}
       - REAPER_INTERVAL_SECONDS=${REAPER_INTERVAL_SECONDS:-4.0}
@@ -50,7 +55,10 @@ services:
       - ./node2_worker/cv_engine.py:/app/cv_engine.py
       - ./node2_worker/sqs_task_consumer.py:/app/sqs_task_consumer.py
       - ./node2_worker/observability.py:/app/observability.py
+      - ./node2_worker/active_learning.py:/app/active_learning.py
+      - ./node2_worker/training:/app/training
       - ./node2_worker/models:/app/models
+      - ./active_learning:/app/active_learning
     depends_on:
       luminapv-registry:
         condition: service_healthy
@@ -85,6 +93,11 @@ services:
       - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-luminapv-dev-internal-service-token-2026-change-in-prod}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
+      - YOLO_DEFECT_THRESHOLD=${YOLO_DEFECT_THRESHOLD:-0.68}
+      - ACTIVE_LEARNING_ENABLED=${ACTIVE_LEARNING_ENABLED:-true}
+      - ACTIVE_LEARNING_MIN_CONF=${ACTIVE_LEARNING_MIN_CONF:-0.50}
+      - ACTIVE_LEARNING_MAX_CONF=${ACTIVE_LEARNING_MAX_CONF:-0.75}
+      - ACTIVE_LEARNING_DIR=/app/active_learning
       - TASK_PROCESSING_TIMEOUT_SECONDS=${TASK_PROCESSING_TIMEOUT_SECONDS:-60}
       - MAX_TASK_RETRIES=${MAX_TASK_RETRIES:-3}
       - REAPER_INTERVAL_SECONDS=${REAPER_INTERVAL_SECONDS:-4.0}
@@ -98,7 +111,10 @@ services:
       - ./node2_worker/cv_engine.py:/app/cv_engine.py
       - ./node2_worker/sqs_task_consumer.py:/app/sqs_task_consumer.py
       - ./node2_worker/observability.py:/app/observability.py
+      - ./node2_worker/active_learning.py:/app/active_learning.py
+      - ./node2_worker/training:/app/training
       - ./node2_worker/models:/app/models
+      - ./active_learning:/app/active_learning
     depends_on:
       luminapv-registry:
         condition: service_healthy

@@ -17,8 +17,15 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+# Ensure identical module identity across different sys.path import roots
+if __name__ == "node2_worker.cv_engine" and "cv_engine" not in sys.modules:
+    sys.modules["cv_engine"] = sys.modules[__name__]
+elif __name__ == "cv_engine" and "node2_worker.cv_engine" not in sys.modules:
+    sys.modules["node2_worker.cv_engine"] = sys.modules[__name__]
 
 import cv2
 import numpy as np
@@ -26,6 +33,11 @@ from pydantic import BaseModel, Field
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
 from ultralytics import YOLO
+
+try:
+    from node2_worker.active_learning import active_learning_collector
+except ImportError:
+    from active_learning import active_learning_collector
 
 try:
     from node2_worker.observability import (
@@ -1181,7 +1193,7 @@ def inspect_cell_region(
         return True, DefectType.GRID_FAULT, round(confidence, 2)
 
     # 4. MICRO-CRACK:
-    # High-frequency dark lines traversing the crystalline silicon matrix
+    # High-frequency dark lines traversing the crystalline silicon matrix (both thick and 1-2px hairline cracks)
     laplacian_var = float(cv2.Laplacian(inner, cv2.CV_32F).var())
     crack_thresh = max(5.0, cell_mean - 1.8 * cell_std)
     dark_mask = (inner < crack_thresh).astype(np.uint8) * 255
@@ -1189,12 +1201,23 @@ def inspect_cell_region(
     dark_lines = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, kernel_line)
     crack_pixel_ratio = float(np.count_nonzero(dark_lines)) / float(inner.size)
 
-    if (laplacian_var > 350.0 and crack_pixel_ratio > 0.015) or (crack_pixel_ratio > 0.025 and cell_std > 18.0):
-        confidence = float(min(0.97, max(0.68, 0.65 + crack_pixel_ratio * 4.0)))
+    # Hairline crack detection via morphological black-hat (preserves 1-2px cracks erased by 3x3 opening)
+    bh_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    blackhat = cv2.morphologyEx(inner, cv2.MORPH_BLACKHAT, bh_kernel)
+    bh_thresh = max(42.0, cell_mean * 0.32)
+    hairline_ratio = float(np.count_nonzero(blackhat > bh_thresh)) / float(inner.size)
+
+    if (
+        (laplacian_var > 350.0 and crack_pixel_ratio > 0.015)
+        or (crack_pixel_ratio > 0.025 and cell_std > 18.0)
+        or (laplacian_var > 280.0 and hairline_ratio > 0.012 and cell_std > 15.0)
+    ):
+        effective_ratio = max(crack_pixel_ratio, hairline_ratio)
+        confidence = float(min(0.97, max(0.68, 0.65 + effective_ratio * 4.0)))
         return True, DefectType.MICRO_CRACK, round(confidence, 2)
 
-    # 5. DELAMINATION:
-    # Moisture ingress / encapsulant decay causing hazy contrast drops at edges/corners
+    # 5. DELAMINATION / SEVERELY DIMMED CELL:
+    # Moisture ingress / encapsulant decay causing hazy contrast drops at edges/corners or strong overall dimming
     corner_size = max(2, int(min(inner.shape) * 0.25))
     c_tl = np.mean(inner[:corner_size, :corner_size])
     c_tr = np.mean(inner[:corner_size, -corner_size:])
@@ -1203,8 +1226,8 @@ def inspect_cell_region(
     min_corner = min(c_tl, c_tr, c_bl, c_br)
     corner_drop = (cell_mean - min_corner) / (cell_mean + 1e-5)
 
-    if corner_drop > 0.35 and rel_brightness < 0.90:
-        confidence = float(min(0.94, max(0.65, 0.60 + corner_drop * 0.5)))
+    if (corner_drop > 0.35 and rel_brightness < 0.90) or rel_brightness < 0.68:
+        confidence = float(min(0.94, max(0.72, 0.60 + max(corner_drop, 1.0 - rel_brightness) * 0.5)))
         return True, DefectType.DELAMINATION, round(confidence, 2)
 
     # 6. NOMINAL / HEALTHY CELL
@@ -1216,8 +1239,49 @@ def inspect_cell_region(
 # -----------------------------------------------------------------------------
 # YOLOv8-cls Classification Engine (best.pt) & Model Hash Verification
 # -----------------------------------------------------------------------------
+DEFAULT_YOLO_DEFECT_THRESHOLD = 0.68
+_DEFECTIVE_CLASS_LABELS = frozenset({"defeituosa", "defeito", "defect", "defective"})
 _YOLO_CLASSIFIER: Optional[YOLO] = None
-_MODEL_SHA256: Optional[str] = None
+_MODEL_SHA256_CACHE: Dict[Tuple[str, float], str] = {}
+
+
+def get_yolo_defect_threshold(override: Optional[float] = None) -> float:
+    """
+    Retorna o limiar calibrado da classe 'defeituosa' (padrão 0.68, configurável
+    via variável de ambiente YOLO_DEFECT_THRESHOLD ou parâmetro explícito).
+    """
+    if override is not None:
+        try:
+            val = float(override)
+            if not math.isfinite(val):
+                raise ValueError("Non-finite threshold override")
+            return float(max(0.05, min(0.99, val)))
+        except (TypeError, ValueError):
+            logger.warning(
+                "Valor inválido para override de YOLO_DEFECT_THRESHOLD=%r; utilizando padrão %.2f.",
+                override,
+                DEFAULT_YOLO_DEFECT_THRESHOLD,
+            )
+            return DEFAULT_YOLO_DEFECT_THRESHOLD
+
+    raw_val = os.getenv("YOLO_DEFECT_THRESHOLD")
+    if raw_val is None or not str(raw_val).strip():
+        return DEFAULT_YOLO_DEFECT_THRESHOLD
+    try:
+        parsed = float(raw_val)
+        if not math.isfinite(parsed):
+            raise ValueError("Non-finite threshold env value")
+        return float(max(0.05, min(0.99, parsed)))
+    except (TypeError, ValueError):
+        logger.warning(
+            "Valor inválido para YOLO_DEFECT_THRESHOLD=%r; utilizando padrão %.2f.",
+            raw_val,
+            DEFAULT_YOLO_DEFECT_THRESHOLD,
+        )
+        return DEFAULT_YOLO_DEFECT_THRESHOLD
+
+
+YOLO_DEFECT_THRESHOLD = get_yolo_defect_threshold()
 
 
 def resolve_model_path(weights_path: Optional[str] = None) -> str:
@@ -1249,28 +1313,35 @@ def resolve_model_path(weights_path: Optional[str] = None) -> str:
 
 def get_model_sha256(weights_path: Optional[str] = None) -> str:
     """
-    Calcula e mantém em cache o hash SHA-256 combinado do arquivo de pesos 'best.pt'
-    e da revisão do motor de visão computacional ('cv_engine.py') para verificação
-    de integridade e invalidação automática de cache entre workers distribuídos.
+    Calcula e mantém em cache o hash SHA-256 combinado do arquivo de pesos 'best.pt',
+    da revisão do motor de visão computacional ('cv_engine.py') e dos parâmetros de
+    calibração (threshold/letterbox/consistência espacial) para invalidação automática
+    de cache distribuído no Redis.
     """
-    global _MODEL_SHA256
-    if _MODEL_SHA256 is not None and weights_path is None:
-        return _MODEL_SHA256
+    threshold = round(get_yolo_defect_threshold(), 4)
 
     try:
         path = resolve_model_path(weights_path)
+        cache_key = (path, threshold)
+        if weights_path is None and cache_key in _MODEL_SHA256_CACHE:
+            return _MODEL_SHA256_CACHE[cache_key]
+
         sha = hashlib.sha256()
         with open(path, "rb") as f:
             for chunk in iter(lambda: f.read(65536), b""):
                 sha.update(chunk)
-        # Inclui o código do pipeline CV para invalidar automaticamente caches Redis antigos quando a calibração mudar
+        # Inclui o código do pipeline CV e parâmetros ativos de calibração para invalidar
+        # automaticamente caches Redis antigos quando pesos ou calibração mudarem.
         try:
             sha.update(Path(__file__).resolve().read_bytes())
         except Exception:
             pass
+        sha.update(
+            f"|threshold={threshold:.4f}|letterbox=224|spatial=v2".encode("utf-8")
+        )
         digest = sha.hexdigest()
         if weights_path is None:
-            _MODEL_SHA256 = digest
+            _MODEL_SHA256_CACHE[cache_key] = digest
         return digest
     except Exception as exc:
         logger.warning(f"Não foi possível calcular SHA-256 do modelo: {exc}")
@@ -1308,31 +1379,189 @@ def _trim_cell_gap_margins(cell_crop: np.ndarray, trim_ratio: float = 0.05) -> n
     return np.ascontiguousarray(cell_crop[ty:h - ty, tx:w - tx])
 
 
-def _format_cell_crop_bgr(cell_crop: np.ndarray, trim_border: bool = True) -> np.ndarray:
+def _extract_border_median_value(img: np.ndarray) -> Union[int, List[int]]:
+    """Computa a mediana das bordas para padding constante sem artefatos abruptos."""
+    top = img[0, :]
+    bottom = img[-1, :]
+    left = img[:, 0]
+    right = img[:, -1]
+    if img.ndim == 2:
+        border = np.concatenate([top, bottom, left, right])
+        return int(round(float(np.median(border))))
+    border = np.concatenate([top, bottom, left, right], axis=0)
+    return [int(round(float(v))) for v in np.median(border, axis=0)]
+
+
+def letterbox_square_pad(
+    cell_crop: np.ndarray,
+    target_size: int = 224,
+    border_mode: int = cv2.BORDER_CONSTANT
+) -> np.ndarray:
     """
-    Garante que o crop da célula tenha as margens de fresta aparadas, possua 3 canais (BGR)
-    e tipo uint8 para entrada no YOLOv8-cls.
+    Redimensiona um recorte de célula mantendo a razão de aspecto original (escala
+    isotrópica s = target_size / max(h, w)) e aplica padding simétrico até
+    target_size x target_size x 3 (uint8) sem distorção geométrica (stretch),
+    preservando ângulos de microfissuras em meias-células Half-Cut (6x24 e 12x10).
+    """
+    if cell_crop is None or cell_crop.size == 0:
+        raise ValueError("Cannot apply letterbox_square_pad to an empty cell crop.")
+    if target_size <= 0:
+        raise ValueError("target_size must be a positive integer.")
+    if border_mode not in (cv2.BORDER_CONSTANT, cv2.BORDER_REFLECT_101, cv2.BORDER_REPLICATE):
+        raise ValueError(f"Unsupported border_mode: {border_mode}")
+
+    img = cell_crop
+    if img.dtype != np.uint8:
+        img = np.clip(img, 0, 255).astype(np.uint8)
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    elif img.ndim == 3 and img.shape[2] == 4:
+        img = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    elif img.ndim != 3 or img.shape[2] != 3:
+        raise ValueError(f"Unsupported image shape for letterbox_square_pad: {img.shape}")
+
+    h, w = img.shape[:2]
+    scale = float(target_size) / float(max(h, w))
+    new_w = max(1, min(target_size, int(round(w * scale))))
+    new_h = max(1, min(target_size, int(round(h * scale))))
+
+    if new_w != w or new_h != h:
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+        resized = cv2.resize(img, (new_w, new_h), interpolation=interp)
+    else:
+        resized = img.copy()
+
+    pad_h = target_size - new_h
+    pad_w = target_size - new_w
+    rem_top = pad_h // 2
+    rem_bottom = pad_h - rem_top
+    rem_left = pad_w // 2
+    rem_right = pad_w - rem_left
+
+    if rem_top == 0 and rem_bottom == 0 and rem_left == 0 and rem_right == 0:
+        return np.ascontiguousarray(resized, dtype=np.uint8)
+
+    if border_mode == cv2.BORDER_CONSTANT:
+        fill_val = _extract_border_median_value(resized)
+        padded = cv2.copyMakeBorder(
+            resized,
+            rem_top,
+            rem_bottom,
+            rem_left,
+            rem_right,
+            borderType=cv2.BORDER_CONSTANT,
+            value=fill_val,
+        )
+        return np.ascontiguousarray(padded, dtype=np.uint8)
+
+    # cv2.BORDER_REFLECT_101 exige padding < dimensão atual e dimensão > 1.
+    # Aplicamos em passos iterativos para suportar razões de aspecto extremas.
+    padded = resized
+    while rem_top > 0 or rem_bottom > 0 or rem_left > 0 or rem_right > 0:
+        curr_h, curr_w = padded.shape[:2]
+        if border_mode == cv2.BORDER_REFLECT_101 and curr_h > 1 and curr_w > 1:
+            step_t = min(rem_top, curr_h - 1)
+            step_b = min(rem_bottom, curr_h - 1)
+            step_l = min(rem_left, curr_w - 1)
+            step_r = min(rem_right, curr_w - 1)
+            padded = cv2.copyMakeBorder(
+                padded,
+                step_t,
+                step_b,
+                step_l,
+                step_r,
+                borderType=cv2.BORDER_REFLECT_101,
+            )
+        else:
+            step_t, step_b, step_l, step_r = rem_top, rem_bottom, rem_left, rem_right
+            padded = cv2.copyMakeBorder(
+                padded,
+                step_t,
+                step_b,
+                step_l,
+                step_r,
+                borderType=cv2.BORDER_REPLICATE,
+            )
+        rem_top -= step_t
+        rem_bottom -= step_b
+        rem_left -= step_l
+        rem_right -= step_r
+
+    return np.ascontiguousarray(padded, dtype=np.uint8)
+
+
+def _format_cell_crop_bgr(
+    cell_crop: np.ndarray,
+    trim_border: bool = True,
+    apply_letterbox: bool = True,
+    target_size: int = 224
+) -> np.ndarray:
+    """
+    Garante que o crop da célula tenha as margens de fresta aparadas, possua 3 canais (BGR),
+    tipo uint8 e opcionalmente padronização isotrópica 224x224 via letterbox_square_pad.
     """
     if trim_border:
         cell_crop = _trim_cell_gap_margins(cell_crop)
     if cell_crop.dtype != np.uint8:
         cell_crop = np.clip(cell_crop, 0, 255).astype(np.uint8)
     if len(cell_crop.shape) == 2:
-        return cv2.cvtColor(cell_crop, cv2.COLOR_GRAY2BGR)
-    if cell_crop.shape[2] == 4:
-        return cv2.cvtColor(cell_crop, cv2.COLOR_BGRA2BGR)
-    return cell_crop
+        bgr = cv2.cvtColor(cell_crop, cv2.COLOR_GRAY2BGR)
+    elif cell_crop.shape[2] == 4:
+        bgr = cv2.cvtColor(cell_crop, cv2.COLOR_BGRA2BGR)
+    else:
+        bgr = cell_crop
+
+    if apply_letterbox:
+        bgr = letterbox_square_pad(bgr, target_size=target_size)
+    return np.ascontiguousarray(bgr, dtype=np.uint8)
+
+
+def _extract_defect_probability(res: Any) -> float:
+    """
+    Extrai explicitamente probs.data[def_idx] correspondente à classe 'defeituosa'
+    na saída do classificador YOLOv8-cls, com fallback seguro para top1/top1conf.
+    """
+    probs = res.probs
+    names = getattr(res, "names", {}) or {}
+    def_idx = next(
+        (
+            int(k) for k, v in names.items()
+            if str(v).strip().lower() in _DEFECTIVE_CLASS_LABELS
+        ),
+        None
+    )
+    if def_idx is not None and getattr(probs, "data", None) is not None:
+        raw_prob = probs.data[int(def_idx)]
+        prob_val = float(raw_prob.item() if hasattr(raw_prob, "item") else raw_prob)
+        return float(max(0.0, min(1.0, prob_val)))
+
+    top1_idx = int(probs.top1)
+    pred_label = str(names.get(top1_idx, names.get(str(top1_idx), ""))).strip().lower()
+    conf = float(max(0.0, min(1.0, float(probs.top1conf))))
+    raw_fallback = conf if pred_label in _DEFECTIVE_CLASS_LABELS else (1.0 - conf)
+    return float(max(0.0, min(1.0, raw_fallback)))
+
+
+def _decision_from_defect_prob(
+    prob_def: float,
+    threshold: float
+) -> Tuple[bool, DefectType, float]:
+    """Converte probabilidade bruta P(defeituosa) em decisão calibrada pelo limiar."""
+    is_defective = prob_def >= threshold
+    defect_type = DefectType.DEFEITUOSA if is_defective else DefectType.NONE
+    confidence = prob_def if is_defective else (1.0 - prob_def)
+    return is_defective, defect_type, round(float(confidence), 4)
 
 
 def classify_cell_yolo(
     cell_crop: np.ndarray,
-    model: Optional[YOLO] = None
+    model: Optional[YOLO] = None,
+    defect_threshold: Optional[float] = None,
+    apply_letterbox: bool = True
 ) -> Tuple[bool, DefectType, float]:
     """
-    Classifica uma célula solar cortada (crop) utilizando a API de classificação YOLOv8-cls.
-    Extrai:
-      - Predição da classe: results[0].names[results[0].probs.top1]
-      - Confiança: float(results[0].probs.top1conf)
+    Classifica uma célula solar cortada (crop) utilizando a API de classificação YOLOv8-cls,
+    padronização letterbox 224x224 sem distorção e limiar calibrado (probs.data[def_idx] >= threshold).
 
     Retorna:
       Tuple[bool, DefectType, float]: (is_defective, defect_type, confidence)
@@ -1340,30 +1569,35 @@ def classify_cell_yolo(
     if model is None:
         model = get_yolo_classifier()
 
-    cell_input = _format_cell_crop_bgr(cell_crop)
+    threshold = get_yolo_defect_threshold(defect_threshold)
+    cell_input = _format_cell_crop_bgr(
+        cell_crop,
+        trim_border=True,
+        apply_letterbox=apply_letterbox
+    )
 
-    # Inferência Ultralytics YOLOv8-cls
     results = model(cell_input, verbose=False)
-    probs = results[0].probs
-    top1_idx = probs.top1
-    pred_label = str(results[0].names[top1_idx]).strip().lower()
-    confidence = float(probs.top1conf)
+    prob_def = _extract_defect_probability(results[0])
+    is_defective, defect_type, confidence = _decision_from_defect_prob(prob_def, threshold)
 
-    # Identificação da classe: 'boa' vs 'defeituosa'
-    is_defective = (pred_label in ["defeituosa", "defeito", "defect", "defective"])
-    defect_type = DefectType.DEFEITUOSA if is_defective else DefectType.NONE
+    if 0.50 <= prob_def < threshold:
+        logger.debug(
+            "YOLO threshold calibration suppressed borderline cell: P(defeituosa)=%.4f < threshold=%.4f",
+            prob_def,
+            threshold,
+        )
 
-    return is_defective, defect_type, round(confidence, 4)
+    return is_defective, defect_type, confidence
 
 
-def classify_cells_batch_yolo(
+def _classify_cells_batch_yolo_detailed(
     cell_crops: List[np.ndarray],
-    model: Optional[YOLO] = None
-) -> List[Tuple[bool, DefectType, float]]:
+    model: Optional[YOLO] = None,
+    defect_threshold: Optional[float] = None,
+    apply_letterbox: bool = True
+) -> List[Tuple[bool, DefectType, float, float]]:
     """
-    Realiza inferência vetorizada em lote (Batch Inference) sobre todas as células
-    recortadas de um módulo fotovoltaico em uma única chamada ao motor YOLOv8-cls,
-    reduzindo significativamente o overhead de invocação por célula em sistemas distribuídos.
+    Executa inferência em lote retornando (is_defective, defect_type, confidence, prob_defeituosa).
     """
     if not cell_crops:
         return []
@@ -1371,62 +1605,280 @@ def classify_cells_batch_yolo(
     if model is None:
         model = get_yolo_classifier()
 
-    batch_inputs = [_format_cell_crop_bgr(crop) for crop in cell_crops]
+    threshold = get_yolo_defect_threshold(defect_threshold)
+    batch_inputs = [
+        _format_cell_crop_bgr(crop, trim_border=True, apply_letterbox=apply_letterbox)
+        for crop in cell_crops
+    ]
     results = model(batch_inputs, verbose=False)
 
-    predictions: List[Tuple[bool, DefectType, float]] = []
+    detailed_preds: List[Tuple[bool, DefectType, float, float]] = []
+    suppressed_count = 0
     for res in results:
-        probs = res.probs
-        top1_idx = probs.top1
-        pred_label = str(res.names[top1_idx]).strip().lower()
-        confidence = float(probs.top1conf)
-        is_defective = (pred_label in ["defeituosa", "defeito", "defect", "defective"])
-        defect_type = DefectType.DEFEITUOSA if is_defective else DefectType.NONE
-        predictions.append((is_defective, defect_type, round(confidence, 4)))
+        prob_def = _extract_defect_probability(res)
+        if 0.50 <= prob_def < threshold:
+            suppressed_count += 1
+        is_defective, defect_type, confidence = _decision_from_defect_prob(prob_def, threshold)
+        detailed_preds.append((is_defective, defect_type, confidence, round(prob_def, 4)))
 
-    return predictions
+    if suppressed_count > 0:
+        logger.debug(
+            "Batch YOLO threshold calibration suppressed %d borderline cell(s) in [0.50, %.2f).",
+            suppressed_count,
+            threshold,
+        )
+
+    return detailed_preds
+
+
+def classify_cells_batch_yolo(
+    cell_crops: List[np.ndarray],
+    model: Optional[YOLO] = None,
+    defect_threshold: Optional[float] = None,
+    apply_letterbox: bool = True
+) -> List[Tuple[bool, DefectType, float]]:
+    """
+    Realiza inferência vetorizada em lote (Batch Inference) sobre todas as células
+    recortadas de um módulo fotovoltaico com letterbox 224x224 e limiar calibrado.
+    """
+    detailed = _classify_cells_batch_yolo_detailed(
+        cell_crops,
+        model=model,
+        defect_threshold=defect_threshold,
+        apply_letterbox=apply_letterbox,
+    )
+    return [(is_def, dtype, conf) for is_def, dtype, conf, _ in detailed]
+
+
+def _classify_single_cell_tta_detailed(
+    cell_crop: np.ndarray,
+    model: Optional[YOLO] = None,
+    defect_threshold: Optional[float] = None,
+    apply_letterbox: bool = True
+) -> Tuple[bool, DefectType, float, float]:
+    """
+    TTA para células unitárias (1x1) retornando também a probabilidade média bruta P(defeituosa).
+    """
+    if model is None:
+        model = get_yolo_classifier()
+
+    threshold = get_yolo_defect_threshold(defect_threshold)
+    orig_bgr = _format_cell_crop_bgr(cell_crop, trim_border=False, apply_letterbox=apply_letterbox)
+    hflip_bgr = _format_cell_crop_bgr(cv2.flip(cell_crop, 1), trim_border=False, apply_letterbox=apply_letterbox)
+    vflip_bgr = _format_cell_crop_bgr(cv2.flip(cell_crop, 0), trim_border=False, apply_letterbox=apply_letterbox)
+
+    results = model([orig_bgr, hflip_bgr, vflip_bgr], verbose=False)
+    def_probs = [_extract_defect_probability(res) for res in results]
+
+    mean_def_prob = float(np.mean(def_probs)) if def_probs else 0.0
+    if 0.50 <= mean_def_prob < threshold:
+        logger.debug(
+            "TTA YOLO threshold calibration suppressed borderline 1x1 cell: P(defeituosa)=%.4f < threshold=%.4f",
+            mean_def_prob,
+            threshold,
+        )
+    is_defective, defect_type, confidence = _decision_from_defect_prob(mean_def_prob, threshold)
+    return is_defective, defect_type, confidence, round(mean_def_prob, 4)
 
 
 def classify_single_cell_tta_yolo(
     cell_crop: np.ndarray,
     model: Optional[YOLO] = None,
-    defect_threshold: float = 0.55
+    defect_threshold: Optional[float] = None,
+    apply_letterbox: bool = True
 ) -> Tuple[bool, DefectType, float]:
     """
     Executa inferência com Test-Time Augmentation (TTA: original + espelhamento
     horizontal + espelhamento vertical) para células unitárias (1x1).
-    Consolida a probabilidade média da classe defeituosa, aumentando a robustez
-    contra artefatos de orientação ou iluminação em imagens de células isoladas.
+    Consolida a probabilidade média da classe defeituosa utilizando o limiar calibrado.
     """
-    if model is None:
-        model = get_yolo_classifier()
+    is_defective, defect_type, confidence, _ = _classify_single_cell_tta_detailed(
+        cell_crop,
+        model=model,
+        defect_threshold=defect_threshold,
+        apply_letterbox=apply_letterbox,
+    )
+    return is_defective, defect_type, confidence
 
-    orig_bgr = _format_cell_crop_bgr(cell_crop, trim_border=False)
-    hflip_bgr = _format_cell_crop_bgr(cv2.flip(cell_crop, 1), trim_border=False)
-    vflip_bgr = _format_cell_crop_bgr(cv2.flip(cell_crop, 0), trim_border=False)
 
-    results = model([orig_bgr, hflip_bgr, vflip_bgr], verbose=False)
-    def_probs: List[float] = []
-    for res in results:
-        probs = res.probs
-        # Localiza o índice da classe defeituosa no dicionário de nomes do modelo
-        def_idx = next(
-            (k for k, v in res.names.items() if str(v).strip().lower() in ["defeituosa", "defeito", "defect", "defective"]),
-            None
+def _resolve_spatial_partitions(rows: int, cols: int) -> List[Tuple[int, int, int, int]]:
+    """
+    Retorna sub-grades independentes (r0, r1, c0, c1) respeitando a divisão física
+    do barramento central em painéis Half-Cut (>= 108 células: 6x18/6x24 paisagem ou
+    12x10/18x6 retrato), mantendo painéis Full-Cell (< 108 células) como grade única.
+    """
+    if (rows * cols) >= 108:
+        if cols >= 18 and cols % 2 == 0 and cols > rows:
+            mid_c = cols // 2
+            return [(0, rows, 0, mid_c), (0, rows, mid_c, cols)]
+        if rows >= 18 and rows % 2 == 0 and rows > cols:
+            mid_r = rows // 2
+            return [(0, mid_r, 0, cols), (mid_r, rows, 0, cols)]
+        if rows >= 12 and rows % 2 == 0 and rows >= cols:
+            mid_r = rows // 2
+            return [(0, mid_r, 0, cols), (mid_r, rows, 0, cols)]
+        if cols >= 12 and cols % 2 == 0 and cols > rows:
+            mid_c = cols // 2
+            return [(0, rows, 0, mid_c), (0, rows, mid_c, cols)]
+    return [(0, rows, 0, cols)]
+
+
+def apply_spatial_grid_consistency(
+    cells: List[CellInspection],
+    rows: int,
+    cols: int,
+    raw_defect_probs: Optional[Dict[Tuple[int, int], float]] = None,
+    radiometric_support: Optional[Dict[Tuple[int, int], bool]] = None,
+    defect_threshold: Optional[float] = None,
+    radiometric_veto: Optional[Dict[Tuple[int, int], bool]] = None,
+) -> List[CellInspection]:
+    """
+    Valida consistência morfológica e topológica de vizinhança (4/8-vizinhos) sobre
+    a grade reconstruída R x C em 2 passos (1: supressão de FPs isolados; 2: recálculo
+    morfológico + reforço de vizinhos contíguos), respeitando a barreira física do
+    barramento central em painéis Half-Cut:
+    - Filtra falsos positivos isolados limítrofes sem suporte radiométrico ou espacial;
+    - Reforça células adjacentes com score limítrofe alinhadas a fissuras/strings contíguas;
+    - Preserva integralmente células DEAD, hot-spots, grid-faults e detecções de alta confiança.
+    """
+    if not cells or rows <= 0 or cols <= 0 or (rows * cols) <= 1 or len(cells) != (rows * cols):
+        return cells
+
+    threshold = get_yolo_defect_threshold(defect_threshold)
+    strong_conf_floor = min(0.95, max(threshold + 0.10, 0.78))
+    borderline_reinforce_floor = max(0.52, threshold - 0.14)
+    rad_support = radiometric_support or {}
+    rad_veto = radiometric_veto or {}
+    probs_map = raw_defect_probs or {}
+
+    grid: List[List[Optional[CellInspection]]] = [[None for _ in range(cols)] for _ in range(rows)]
+    for cell in cells:
+        if 0 <= cell.row < rows and 0 <= cell.col < cols:
+            grid[cell.row][cell.col] = cell
+
+    updated_map: Dict[Tuple[int, int], CellInspection] = {
+        (cell.row, cell.col): cell for cell in cells
+    }
+
+    kernel_8 = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]], dtype=np.float32)
+    kernel_4 = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]], dtype=np.float32)
+    kernel_h = np.ones((1, 3), dtype=np.uint8)
+    kernel_v = np.ones((3, 1), dtype=np.uint8)
+
+    for r0, r1, c0, c1 in _resolve_spatial_partitions(rows, cols):
+        sub_h = r1 - r0
+        sub_w = c1 - c0
+        if sub_h <= 0 or sub_w <= 0:
+            continue
+
+        binary_mat = np.zeros((sub_h, sub_w), dtype=np.uint8)
+        prob_mat = np.zeros((sub_h, sub_w), dtype=np.float32)
+        anchor_mat = np.zeros((sub_h, sub_w), dtype=np.uint8)
+
+        for lr in range(sub_h):
+            gr = r0 + lr
+            for lc in range(sub_w):
+                gc = c0 + lc
+                cell = grid[gr][gc]
+                if cell is None:
+                    continue
+                p_val = probs_map.get(
+                    (gr, gc),
+                    float(cell.confidence) if cell.is_defective else float(1.0 - cell.confidence),
+                )
+                prob_mat[lr, lc] = float(max(0.0, min(1.0, p_val)))
+                if cell.is_defective:
+                    binary_mat[lr, lc] = 1
+                    has_physical_type = cell.defect_type != DefectType.DEFEITUOSA
+                    has_rad = bool(rad_support.get((gr, gc), False))
+                    if has_physical_type or has_rad or p_val >= strong_conf_floor:
+                        anchor_mat[lr, lc] = 1
+
+        # Passo 1: suprimir falsos positivos isolados antes de computar conectividade de reforço
+        neighbors_8_init = cv2.filter2D(
+            binary_mat.astype(np.float32),
+            cv2.CV_32F,
+            kernel_8,
+            borderType=cv2.BORDER_CONSTANT,
         )
-        if def_idx is not None:
-            def_probs.append(float(probs.data[def_idx].item()))
-        else:
-            top1_idx = probs.top1
-            pred_label = str(res.names[top1_idx]).strip().lower()
-            conf = float(probs.top1conf)
-            def_probs.append(conf if pred_label in ["defeituosa", "defeito", "defect", "defective"] else (1.0 - conf))
+        for lr in range(sub_h):
+            gr = r0 + lr
+            for lc in range(sub_w):
+                gc = c0 + lc
+                cell = grid[gr][gc]
+                if cell is None or binary_mat[lr, lc] != 1:
+                    continue
+                n8_init = int(round(float(neighbors_8_init[lr, lc])))
+                if n8_init == 0 and anchor_mat[lr, lc] == 0:
+                    p_val = float(prob_mat[lr, lc])
+                    binary_mat[lr, lc] = 0
+                    new_conf = round(max(0.50, 1.0 - p_val), 4)
+                    updated_map[(gr, gc)] = cell.model_copy(
+                        update={
+                            "is_defective": False,
+                            "defect_type": DefectType.NONE,
+                            "confidence": new_conf,
+                        }
+                    )
 
-    mean_def_prob = float(np.mean(def_probs)) if def_probs else 0.0
-    is_defective = mean_def_prob >= defect_threshold
-    defect_type = DefectType.DEFEITUOSA if is_defective else DefectType.NONE
-    confidence = mean_def_prob if is_defective else (1.0 - mean_def_prob)
-    return is_defective, defect_type, round(confidence, 4)
+        # Passo 2: recalcular vizinhança e fechamentos morfológicos sobre binary_mat já limpo
+        neighbors_8 = cv2.filter2D(
+            binary_mat.astype(np.float32),
+            cv2.CV_32F,
+            kernel_8,
+            borderType=cv2.BORDER_CONSTANT,
+        )
+        neighbors_4_anchor = cv2.filter2D(
+            anchor_mat.astype(np.float32),
+            cv2.CV_32F,
+            kernel_4,
+            borderType=cv2.BORDER_CONSTANT,
+        )
+        closed_h = cv2.morphologyEx(
+            binary_mat,
+            cv2.MORPH_CLOSE,
+            kernel_h,
+            borderType=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        closed_v = cv2.morphologyEx(
+            binary_mat,
+            cv2.MORPH_CLOSE,
+            kernel_v,
+            borderType=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+
+        for lr in range(sub_h):
+            gr = r0 + lr
+            for lc in range(sub_w):
+                gc = c0 + lc
+                cell = grid[gr][gc]
+                if cell is None or cell.is_defective:
+                    continue
+
+                p_val = float(prob_mat[lr, lc])
+                n8 = int(round(float(neighbors_8[lr, lc])))
+                n4_anc = int(round(float(neighbors_4_anchor[lr, lc])))
+                is_vetoed = bool(rad_veto.get((gr, gc), False))
+                has_pos_rad = bool(rad_support.get((gr, gc), False))
+
+                if not is_vetoed and p_val >= borderline_reinforce_floor:
+                    bridged = (closed_h[lr, lc] == 1) or (closed_v[lr, lc] == 1)
+                    adjacent_to_anchor = n4_anc >= 1 and (
+                        p_val >= (threshold - 0.08) or has_pos_rad
+                    )
+                    if bridged or n8 >= 2 or adjacent_to_anchor:
+                        new_conf = round(max(p_val, 0.65), 4)
+                        updated_map[(gr, gc)] = cell.model_copy(
+                            update={
+                                "is_defective": True,
+                                "defect_type": DefectType.DEFEITUOSA,
+                                "confidence": new_conf,
+                            }
+                        )
+
+    return [updated_map[(cell.row, cell.col)] for cell in cells]
 
 
 def draw_defect_annotations(
@@ -1597,7 +2049,9 @@ def evaluate_module(
 
     # 3. Adaptive Cell Slicing and Batch YOLOv8-cls Inspection
     cells: List[CellInspection] = []
-    defective_count = 0
+    raw_defect_probs: Dict[Tuple[int, int], float] = {}
+    radiometric_support: Dict[Tuple[int, int], bool] = {}
+    radiometric_veto: Dict[Tuple[int, int], bool] = {}
     yolo_model: Optional[YOLO] = model
 
     if use_yolo and yolo_model is None:
@@ -1611,30 +2065,71 @@ def evaluate_module(
 
     segmented_cells = segment_panel_cells(rectified, y_bounds=y_bounds, x_bounds=x_bounds)
     grid_segmentation_ms = round((time.perf_counter() - t_grid_start) * 1000.0, 2)
+    active_threshold = get_yolo_defect_threshold()
     t_infer_start = time.perf_counter()
 
     if yolo_model is not None and segmented_cells:
         if total_cells == 1:
-            batch_preds = [
-                classify_single_cell_tta_yolo(segmented_cells[0]["image"], model=yolo_model)
-            ]
-        else:
-            raw_yolo_preds = classify_cells_batch_yolo(
-                [item["image"] for item in segmented_cells],
-                model=yolo_model
+            single_img = segmented_cells[0]["image"]
+            is_def_tta, dtype_tta, conf_tta, prob_tta = _classify_single_cell_tta_detailed(
+                single_img,
+                model=yolo_model,
+                defect_threshold=active_threshold,
             )
-            inner_stds = [
-                float(np.std(_trim_cell_gap_margins(it["image"], trim_ratio=0.10)))
+            if not is_def_tta and prob_tta >= max(0.54, active_threshold - 0.14):
+                inner_single = _trim_cell_gap_margins(single_img, trim_ratio=0.10)
+                if inner_single.size > 0:
+                    p2_s, p50_s = np.percentile(inner_single, [2, 50])
+                    drop_p2_s = float(p50_s - p2_s) / max(float(p50_s), 1.0)
+                    if drop_p2_s >= 0.35:
+                        is_def_tta = True
+                        dtype_tta = DefectType.DEFEITUOSA
+                        conf_tta = round(float(prob_tta), 4)
+            batch_preds = [(is_def_tta, dtype_tta, conf_tta)]
+            raw_defect_probs[(int(segmented_cells[0]["row"]), int(segmented_cells[0]["col"]))] = prob_tta
+        else:
+            raw_yolo_preds = _classify_cells_batch_yolo_detailed(
+                [item["image"] for item in segmented_cells],
+                model=yolo_model,
+                defect_threshold=active_threshold,
+            )
+            inner_crops = [
+                _trim_cell_gap_margins(it["image"], trim_ratio=0.10)
                 for it in segmented_cells
             ]
+            inner_stds = [float(np.std(ic)) for ic in inner_crops]
             median_cell_std = float(np.median(inner_stds)) if inner_stds else 15.0
             std_clean_limit = max(9.5, median_cell_std * 1.32)
 
+            # Diagonal edge energy min(|Gx|, |Gy|) isolates 45°/135° crystalline micro-cracks
+            # while suppressing purely horizontal busbars and purely vertical grid fingers
+            diag_p99_list: List[float] = []
+            diag_max_list: List[float] = []
+            for ic in inner_crops:
+                if ic.size > 0 and ic.shape[0] >= 5 and ic.shape[1] >= 5:
+                    sm = cv2.GaussianBlur(ic, (3, 3), 0.6)
+                    gx = np.abs(cv2.Sobel(sm, cv2.CV_32F, 1, 0, ksize=3))
+                    gy = np.abs(cv2.Sobel(sm, cv2.CV_32F, 0, 1, ksize=3))
+                    diag = np.minimum(gx, gy)
+                    diag_p99_list.append(float(np.percentile(diag, 99)))
+                    diag_max_list.append(float(np.max(diag)))
+                else:
+                    diag_p99_list.append(0.0)
+                    diag_max_list.append(0.0)
+            median_diag_p99 = float(np.median(diag_p99_list)) if diag_p99_list else 20.0
+            median_diag_max = float(np.median(diag_max_list)) if diag_max_list else 40.0
+            diag_p99_thresh = max(54.0, median_diag_p99 * 1.22)
+            diag_max_thresh = max(118.0, median_diag_max * 1.28)
+
             batch_preds = []
-            for item, (y_def, y_type, y_conf) in zip(segmented_cells, raw_yolo_preds):
+            for item, inner, dp99, dmax, (y_def, y_type, y_conf, prob_def) in zip(
+                segmented_cells, inner_crops, diag_p99_list, diag_max_list, raw_yolo_preds
+            ):
                 cell_img = item["image"]
+                r_idx, c_idx = int(item["row"]), int(item["col"])
+                raw_defect_probs[(r_idx, c_idx)] = prob_def
+
                 h_def, h_type, h_conf = inspect_cell_region(cell_img, module_median_int, module_std_int)
-                inner = _trim_cell_gap_margins(cell_img, trim_ratio=0.10)
                 c_mean = float(np.mean(inner)) if inner.size > 0 else float(np.mean(cell_img))
                 c_std = float(np.std(inner)) if inner.size > 0 else float(np.std(cell_img))
                 rel_b = c_mean / max(module_median_int, 20.0)
@@ -1644,24 +2139,71 @@ def evaluate_module(
                 else:
                     drop_p2 = 0.0
 
+                has_diag_crack = bool(dp99 >= diag_p99_thresh and dmax >= diag_max_thresh)
+                has_diag_borderline = bool(
+                    dmax >= diag_max_thresh and (dp99 >= max(46.0, median_diag_p99 * 1.05) and c_std >= median_cell_std * 1.25)
+                )
+                has_rad_support = bool(
+                    h_def or has_diag_crack or drop_p2 >= 0.29 or rel_b < 0.85 or rel_b > 1.15
+                )
+                is_rad_clean_veto = bool(
+                    not h_def
+                    and not has_diag_crack
+                    and not has_diag_borderline
+                    and c_std < std_clean_limit
+                    and drop_p2 < 0.29
+                    and (0.85 <= rel_b <= 1.15)
+                )
+                radiometric_support[(r_idx, c_idx)] = has_rad_support
+                radiometric_veto[(r_idx, c_idx)] = is_rad_clean_veto
+
                 if y_def:
                     # Cross-validate with radiometric & gradient consistency to suppress false alarms
                     # caused by perspective warp interpolation, half-cut aspect ratios, or borderline scores
-                    if not h_def and c_std < std_clean_limit and drop_p2 < 0.29 and (0.85 <= rel_b <= 1.15):
-                        batch_preds.append((False, DefectType.NONE, h_conf))
-                    elif not h_def and y_conf < 0.72 and (0.90 <= rel_b <= 1.10):
+                    if is_rad_clean_veto:
                         batch_preds.append((False, DefectType.NONE, h_conf))
                     else:
+                        # Delega filtragem de falsos positivos isolados limítrofes em [active_threshold, strong_conf_floor)
+                        # para apply_spatial_grid_consistency, preservando active_threshold em defeitos contíguos.
                         batch_preds.append((True, y_type, y_conf))
                 else:
-                    # Recover subtle & severe physical defects (dead cells, grid-faults, delamination, micro-cracks)
+                    # Recover subtle & severe physical defects missed by YOLO (dead cells, hot-spots,
+                    # grid-faults, delamination, high-contrast micro-cracks, and radiometrically supported gray-zone cells)
                     if h_def and (
-                        h_type in (DefectType.DEAD, DefectType.GRID_FAULT, DefectType.DELAMINATION)
-                        or rel_b < 0.84
+                        h_type in (DefectType.DEAD, DefectType.HOT_SPOT, DefectType.GRID_FAULT, DefectType.DELAMINATION)
+                        or rel_b < 0.85
+                        or rel_b > 1.15
+                        or (
+                            h_type == DefectType.MICRO_CRACK
+                            and (
+                                h_conf >= 0.72
+                                or drop_p2 >= 0.35
+                                or prob_def >= max(0.45, active_threshold - 0.18)
+                                or c_std >= max(24.0, median_cell_std * 1.45)
+                            )
+                        )
                         or (median_cell_std < 13.5 and h_conf >= 0.65)
                         or (c_std < 17.5 and h_conf >= 0.65)
                     ):
-                        batch_preds.append((True, DefectType.DEFEITUOSA, h_conf))
+                        resolved_type = (
+                            h_type
+                            if h_type in (
+                                DefectType.DEAD,
+                                DefectType.HOT_SPOT,
+                                DefectType.GRID_FAULT,
+                                DefectType.DELAMINATION,
+                                DefectType.MICRO_CRACK,
+                            )
+                            else DefectType.DEFEITUOSA
+                        )
+                        batch_preds.append((True, resolved_type, round(max(h_conf, prob_def), 4)))
+                    elif (
+                        prob_def >= max(0.54, active_threshold - 0.12)
+                        and has_rad_support
+                        and not is_rad_clean_veto
+                        and (drop_p2 >= 0.32 or rel_b < 0.82 or rel_b > 1.18)
+                    ):
+                        batch_preds.append((True, DefectType.DEFEITUOSA, round(prob_def, 4)))
                     else:
                         batch_preds.append((False, DefectType.NONE, y_conf))
     else:
@@ -1669,12 +2211,13 @@ def evaluate_module(
             inspect_cell_region(item["image"], module_median_int, module_std_int)
             for item in segmented_cells
         ]
+        for item, (h_def, _, h_conf) in zip(segmented_cells, batch_preds):
+            r_idx, c_idx = int(item["row"]), int(item["col"])
+            radiometric_support[(r_idx, c_idx)] = bool(h_def)
+            raw_defect_probs[(r_idx, c_idx)] = float(h_conf) if h_def else float(1.0 - h_conf)
     yolo_inference_ms = round((time.perf_counter() - t_infer_start) * 1000.0, 2)
 
     for cell_meta, (is_defective, defect_type, confidence) in zip(segmented_cells, batch_preds):
-        if is_defective:
-            defective_count += 1
-
         idx = int(cell_meta["cell_id"])
         r = int(cell_meta["row"])
         c = int(cell_meta["col"])
@@ -1703,12 +2246,38 @@ def evaluate_module(
             )
         )
 
+    # 3.1 Consistência espacial na grade R x C (respeitando barramento central Half-Cut)
+    cells = apply_spatial_grid_consistency(
+        cells,
+        rows=rows,
+        cols=cols,
+        raw_defect_probs=raw_defect_probs,
+        radiometric_support=radiometric_support,
+        defect_threshold=active_threshold,
+        radiometric_veto=radiometric_veto,
+    )
+    defective_count = sum(1 for cell in cells if cell.is_defective)
+
     # 4. Classification & Metrics
     module_damage_pct = round((defective_count / float(total_cells)) * 100.0, 1) if total_cells > 0 else 0.0
     status = "FAIL" if module_damage_pct >= 5.0 else "PASS"
     module_id = generate_module_id(filename, fallback_idx)
     resolved_node_id = node_id or os.getenv("NODE_ID", "worker-1")
     model_hash = get_model_sha256()
+
+    # 3.2 Coleta assíncrona (não-bloqueante) de Active Learning na zona cinzenta [0.50, 0.75]
+    if yolo_model is not None and segmented_cells and raw_defect_probs:
+        try:
+            active_learning_collector.collect_module_uncertain_cells(
+                segmented_cells=segmented_cells,
+                raw_defect_probs=raw_defect_probs,
+                cells=cells,
+                module_id=module_id,
+                filename=filename,
+                model_sha256=model_hash,
+            )
+        except Exception as al_exc:
+            logger.debug("ActiveLearning hook skipped safely: %s", al_exc)
 
     # Reconstructed / visual raster with bounding boxes highlighting defective cells
     annotated_panel = draw_defect_annotations(rectified, cells, draw_banner=False)

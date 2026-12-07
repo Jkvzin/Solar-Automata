@@ -25,7 +25,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import redis.asyncio as aioredis
 
-from cv_engine import evaluate_module, generate_module_id, get_model_sha256, ModuleResult
+from cv_engine import (
+    evaluate_module,
+    generate_module_id,
+    get_model_sha256,
+    get_yolo_defect_threshold,
+    ModuleResult,
+)
+
+try:
+    from node2_worker.active_learning import active_learning_collector
+except ImportError:
+    from active_learning import active_learning_collector
 
 try:
     from node2_worker.sqs_task_consumer import (
@@ -186,6 +197,7 @@ class WorkerServiceRegistry:
             "leader_id": leader_id,
             "status": "ONLINE",
             "model_sha256": get_model_sha256(),
+            "yolo_defect_threshold": get_yolo_defect_threshold(),
             "last_seen": now_iso,
             "ttl_seconds": HEARTBEAT_TTL_SECONDS,
             "heartbeat_count": self.heartbeat_count,
@@ -395,8 +407,11 @@ class DistributedResultReplicator:
 
     async def get_replica_by_sha256(self, content_sha256: str) -> Optional[Dict[str, Any]]:
         """
-        Recupera uma réplica específica pelo seu hash SHA-256 de conteúdo.
+        Recupera uma réplica específica pelo seu hash SHA-256 de conteúdo,
+        validando model_sha256 para evitar servir inferências obsoletas (model drift).
         """
+        current_model_hash = get_model_sha256()
+        data: Optional[Dict[str, Any]] = None
         client = self.registry.redis_client
         if client is not None:
             try:
@@ -404,10 +419,17 @@ class DistributedResultReplicator:
                 if raw:
                     data = json.loads(raw)
                     _LOCAL_REPLICA_STORE[content_sha256] = data
-                    return data
             except Exception:
                 pass
-        return _LOCAL_REPLICA_STORE.get(content_sha256)
+        if data is None:
+            data = _LOCAL_REPLICA_STORE.get(content_sha256)
+        if not isinstance(data, dict):
+            return None
+        cached_model_hash = data.get("model_sha256")
+        if cached_model_hash and cached_model_hash != current_model_hash:
+            _LOCAL_REPLICA_STORE.pop(content_sha256, None)
+            return None
+        return data
 
     async def get_replication_stats(self) -> Dict[str, Any]:
         """
@@ -684,6 +706,7 @@ async def lifespan(app: FastAPI):
     await task_consumer.start()
     yield
     await task_consumer.stop()
+    await asyncio.to_thread(active_learning_collector.shutdown, 3.0)
     await election_manager.stop()
     await registry.stop()
 
@@ -794,6 +817,7 @@ async def root_info():
             "registry_node": "/api/v1/registry/node",
             "replicas_stats": "/api/v1/replicas/stats",
             "cluster_election": "POST /api/v1/cluster/election",
+            "active_learning_queue": "GET /api/v1/ai/active-learning/queue",
             "process_module": "POST /api/v1/process-module",
             "docs": "/docs"
         }
@@ -822,10 +846,12 @@ async def health_check():
         "term": election_manager.term,
         "leader_id": election_manager.leader_id,
         "model_sha256": meta["model_sha256"],
+        "yolo_defect_threshold": meta["yolo_defect_threshold"],
         "model_consistent": stats["model_consistent"],
         "consistency_model": stats["consistency_model"],
         "replicated_modules_count": stats["total_replicated_modules"],
         "task_consumer": task_consumer.get_stats(),
+        "active_learning": active_learning_collector.get_stats(),
         "queue_metrics": queue_metrics,
         "pending_tasks": queue_metrics["pending_tasks"],
         "inflight_tasks": queue_metrics["inflight_tasks"],
@@ -878,6 +904,25 @@ async def get_replicated_module(content_sha256: str):
             detail=f"Replica with content_sha256 '{content_sha256}' not found."
         )
     return replica
+
+
+@app.get("/api/v1/ai/active-learning/queue", tags=["AI & Active Learning"])
+async def get_active_learning_queue(
+    review_status: Optional[str] = Query("pending", description="Filtrar por status: pending, reviewed, approved, curated ou all"),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    """
+    Lista amostras de células isoladas na zona cinzenta (0.50 <= P(defeituosa) <= 0.75)
+    para curadoria humana (Human-in-the-Loop / Active Learning) e métricas da fila.
+    """
+    return await asyncio.to_thread(
+        active_learning_collector.get_queue,
+        review_status=review_status,
+        limit=limit,
+        offset=offset,
+        flush_pending=False,
+    )
 
 
 @app.post(
@@ -944,12 +989,13 @@ async def process_module(
                 await metrics_collector.publish_worker_metrics(registry.redis_client, registry.node_id)
                 return cached
 
-        # Run computer vision evaluation pipeline tagged with current worker node_id
-        result = evaluate_module(
+        # Run computer vision evaluation pipeline off the event loop so heartbeats & leases remain responsive
+        result = await asyncio.to_thread(
+            evaluate_module,
             image_bytes,
             filename=filename,
             use_yolo=use_yolo,
-            node_id=registry.node_id
+            node_id=registry.node_id,
         )
         result = await replicator.replicate_result(result, use_yolo=use_yolo)
         await metrics_collector.publish_worker_metrics(registry.redis_client, registry.node_id)

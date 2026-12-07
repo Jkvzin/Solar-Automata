@@ -252,6 +252,8 @@
   border: 1px solid var(--border-strong);
   padding: 14px 0 0 18px;
   cursor: grab;
+  will-change: transform;
+  contain: layout style;
 }
 
 .plate.grabbing {
@@ -872,8 +874,11 @@ canvas.dist {
 /* ---------- tooltip & zoom modal ---------- */
 .tooltip {
   position: fixed;
+  top: 0;
+  left: 0;
   z-index: 120;
   pointer-events: none;
+  will-change: transform;
   background: var(--surface2);
   border: 1px solid var(--border-strong);
   border-radius: 2px;
