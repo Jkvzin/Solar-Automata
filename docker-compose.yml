@@ -33,8 +33,14 @@ services:
       - SERVICE_NAME=service://luminapv-vision-worker
       - WORKER_DNS_NAME=worker-1.luminapv.local
       - REDIS_URL=redis://state.luminapv.local:6379/0
+      - LUMINAPV_ENV=${LUMINAPV_ENV:-development}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-luminapv-dev-internal-service-token-2026-change-in-prod}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
       - YOLO_DEFECT_THRESHOLD=${YOLO_DEFECT_THRESHOLD:-0.68}
+      - TASK_PROCESSING_TIMEOUT_SECONDS=${TASK_PROCESSING_TIMEOUT_SECONDS:-60}
+      - MAX_TASK_RETRIES=${MAX_TASK_RETRIES:-3}
+      - REAPER_INTERVAL_SECONDS=${REAPER_INTERVAL_SECONDS:-4.0}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-2}
       - AWS_S3_BUCKET=${AWS_S3_BUCKET:-dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026}
@@ -44,6 +50,7 @@ services:
       - ./node2_worker/main.py:/app/main.py
       - ./node2_worker/cv_engine.py:/app/cv_engine.py
       - ./node2_worker/sqs_task_consumer.py:/app/sqs_task_consumer.py
+      - ./node2_worker/observability.py:/app/observability.py
       - ./node2_worker/models:/app/models
     depends_on:
       luminapv-registry:
@@ -75,8 +82,14 @@ services:
       - SERVICE_NAME=service://luminapv-vision-worker
       - WORKER_DNS_NAME=worker-2.luminapv.local
       - REDIS_URL=redis://state.luminapv.local:6379/0
+      - LUMINAPV_ENV=${LUMINAPV_ENV:-development}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-luminapv-dev-internal-service-token-2026-change-in-prod}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - MAX_LOCAL_REPLICAS=${MAX_LOCAL_REPLICAS:-500}
       - YOLO_DEFECT_THRESHOLD=${YOLO_DEFECT_THRESHOLD:-0.68}
+      - TASK_PROCESSING_TIMEOUT_SECONDS=${TASK_PROCESSING_TIMEOUT_SECONDS:-60}
+      - MAX_TASK_RETRIES=${MAX_TASK_RETRIES:-3}
+      - REAPER_INTERVAL_SECONDS=${REAPER_INTERVAL_SECONDS:-4.0}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-2}
       - AWS_S3_BUCKET=${AWS_S3_BUCKET:-dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026}
@@ -86,6 +99,7 @@ services:
       - ./node2_worker/main.py:/app/main.py
       - ./node2_worker/cv_engine.py:/app/cv_engine.py
       - ./node2_worker/sqs_task_consumer.py:/app/sqs_task_consumer.py
+      - ./node2_worker/observability.py:/app/observability.py
       - ./node2_worker/models:/app/models
     depends_on:
       luminapv-registry:
@@ -117,12 +131,26 @@ services:
       - REDIS_URL=redis://state.luminapv.local:6379/0
       - AUTH_STORAGE_BACKEND=${AUTH_STORAGE_BACKEND:-memory}
       - AUTH_ENFORCE_PROTECTED_ROUTES=${AUTH_ENFORCE_PROTECTED_ROUTES:-false}
+      - LUMINAPV_ENV=${LUMINAPV_ENV:-development}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-luminapv-industrial-secret-key-2026-hs256-solar-automata}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:-luminapv-dev-data-encryption-key-2026-change-in-prod}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-luminapv-dev-internal-service-token-2026-change-in-prod}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      - LUMINAPV_HTTPS_ENABLED=${LUMINAPV_HTTPS_ENABLED:-false}
+      - OAUTH_MOCK_ENABLED=${OAUTH_MOCK_ENABLED:-false}
+      - OAUTH_REDIRECT_BASE_URL=${OAUTH_REDIRECT_BASE_URL:-http://localhost:8080}
+      - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
+      - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:-}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
       - PYTHONUNBUFFERED=1
     volumes:
       - ./node1_gateway/main.py:/app/main.py
       - ./node1_gateway/auth.py:/app/auth.py
       - ./node1_gateway/history.py:/app/history.py
+      - ./node1_gateway/security.py:/app/security.py
+      - ./node1_gateway/observability.py:/app/observability.py
       - ./node1_gateway/sqs_audit_consumer.py:/app/sqs_audit_consumer.py
       - ./luminapv-el-console.html:/app/luminapv-el-console.html
       - ./frontend:/app/frontend
@@ -144,6 +172,25 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+
+  luminapv-tls-proxy:
+    build:
+      context: ./deploy/tls
+      dockerfile: Dockerfile
+    container_name: luminapv-tls-proxy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/tls/certs:/etc/nginx/certs
+    depends_on:
+      node1_gateway:
+        condition: service_healthy
+    networks:
+      luminapv-network:
+        aliases:
+          - tls.luminapv.local
 
 networks:
   luminapv-network:
