@@ -1193,7 +1193,7 @@ def inspect_cell_region(
         return True, DefectType.GRID_FAULT, round(confidence, 2)
 
     # 4. MICRO-CRACK:
-    # High-frequency dark lines traversing the crystalline silicon matrix
+    # High-frequency dark lines traversing the crystalline silicon matrix (both thick and 1-2px hairline cracks)
     laplacian_var = float(cv2.Laplacian(inner, cv2.CV_32F).var())
     crack_thresh = max(5.0, cell_mean - 1.8 * cell_std)
     dark_mask = (inner < crack_thresh).astype(np.uint8) * 255
@@ -1201,12 +1201,23 @@ def inspect_cell_region(
     dark_lines = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, kernel_line)
     crack_pixel_ratio = float(np.count_nonzero(dark_lines)) / float(inner.size)
 
-    if (laplacian_var > 350.0 and crack_pixel_ratio > 0.015) or (crack_pixel_ratio > 0.025 and cell_std > 18.0):
-        confidence = float(min(0.97, max(0.68, 0.65 + crack_pixel_ratio * 4.0)))
+    # Hairline crack detection via morphological black-hat (preserves 1-2px cracks erased by 3x3 opening)
+    bh_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    blackhat = cv2.morphologyEx(inner, cv2.MORPH_BLACKHAT, bh_kernel)
+    bh_thresh = max(42.0, cell_mean * 0.32)
+    hairline_ratio = float(np.count_nonzero(blackhat > bh_thresh)) / float(inner.size)
+
+    if (
+        (laplacian_var > 350.0 and crack_pixel_ratio > 0.015)
+        or (crack_pixel_ratio > 0.025 and cell_std > 18.0)
+        or (laplacian_var > 280.0 and hairline_ratio > 0.012 and cell_std > 15.0)
+    ):
+        effective_ratio = max(crack_pixel_ratio, hairline_ratio)
+        confidence = float(min(0.97, max(0.68, 0.65 + effective_ratio * 4.0)))
         return True, DefectType.MICRO_CRACK, round(confidence, 2)
 
-    # 5. DELAMINATION:
-    # Moisture ingress / encapsulant decay causing hazy contrast drops at edges/corners
+    # 5. DELAMINATION / SEVERELY DIMMED CELL:
+    # Moisture ingress / encapsulant decay causing hazy contrast drops at edges/corners or strong overall dimming
     corner_size = max(2, int(min(inner.shape) * 0.25))
     c_tl = np.mean(inner[:corner_size, :corner_size])
     c_tr = np.mean(inner[:corner_size, -corner_size:])
@@ -1215,8 +1226,8 @@ def inspect_cell_region(
     min_corner = min(c_tl, c_tr, c_bl, c_br)
     corner_drop = (cell_mean - min_corner) / (cell_mean + 1e-5)
 
-    if corner_drop > 0.35 and rel_brightness < 0.90:
-        confidence = float(min(0.94, max(0.65, 0.60 + corner_drop * 0.5)))
+    if (corner_drop > 0.35 and rel_brightness < 0.90) or rel_brightness < 0.68:
+        confidence = float(min(0.94, max(0.72, 0.60 + max(corner_drop, 1.0 - rel_brightness) * 0.5)))
         return True, DefectType.DELAMINATION, round(confidence, 2)
 
     # 6. NOMINAL / HEALTHY CELL
@@ -2059,11 +2070,21 @@ def evaluate_module(
 
     if yolo_model is not None and segmented_cells:
         if total_cells == 1:
+            single_img = segmented_cells[0]["image"]
             is_def_tta, dtype_tta, conf_tta, prob_tta = _classify_single_cell_tta_detailed(
-                segmented_cells[0]["image"],
+                single_img,
                 model=yolo_model,
                 defect_threshold=active_threshold,
             )
+            if not is_def_tta and prob_tta >= max(0.54, active_threshold - 0.14):
+                inner_single = _trim_cell_gap_margins(single_img, trim_ratio=0.10)
+                if inner_single.size > 0:
+                    p2_s, p50_s = np.percentile(inner_single, [2, 50])
+                    drop_p2_s = float(p50_s - p2_s) / max(float(p50_s), 1.0)
+                    if drop_p2_s >= 0.35:
+                        is_def_tta = True
+                        dtype_tta = DefectType.DEFEITUOSA
+                        conf_tta = round(float(prob_tta), 4)
             batch_preds = [(is_def_tta, dtype_tta, conf_tta)]
             raw_defect_probs[(int(segmented_cells[0]["row"]), int(segmented_cells[0]["col"]))] = prob_tta
         else:
@@ -2113,14 +2134,43 @@ def evaluate_module(
                         # para apply_spatial_grid_consistency, preservando active_threshold em defeitos contíguos.
                         batch_preds.append((True, y_type, y_conf))
                 else:
-                    # Recover subtle & severe physical defects (dead cells, grid-faults, delamination, micro-cracks)
+                    # Recover subtle & severe physical defects missed by YOLO (dead cells, hot-spots,
+                    # grid-faults, delamination, high-contrast micro-cracks, and radiometrically supported gray-zone cells)
                     if h_def and (
-                        h_type in (DefectType.DEAD, DefectType.GRID_FAULT, DefectType.DELAMINATION)
+                        h_type in (DefectType.DEAD, DefectType.HOT_SPOT, DefectType.GRID_FAULT, DefectType.DELAMINATION)
                         or rel_b < 0.85
+                        or rel_b > 1.15
+                        or (
+                            h_type == DefectType.MICRO_CRACK
+                            and (
+                                h_conf >= 0.72
+                                or drop_p2 >= 0.35
+                                or prob_def >= max(0.45, active_threshold - 0.18)
+                                or c_std >= max(24.0, median_cell_std * 1.45)
+                            )
+                        )
                         or (median_cell_std < 13.5 and h_conf >= 0.65)
                         or (c_std < 17.5 and h_conf >= 0.65)
                     ):
-                        batch_preds.append((True, h_type if h_type == DefectType.DEAD else DefectType.DEFEITUOSA, h_conf))
+                        resolved_type = (
+                            h_type
+                            if h_type in (
+                                DefectType.DEAD,
+                                DefectType.HOT_SPOT,
+                                DefectType.GRID_FAULT,
+                                DefectType.DELAMINATION,
+                                DefectType.MICRO_CRACK,
+                            )
+                            else DefectType.DEFEITUOSA
+                        )
+                        batch_preds.append((True, resolved_type, round(max(h_conf, prob_def), 4)))
+                    elif (
+                        prob_def >= max(0.54, active_threshold - 0.12)
+                        and has_rad_support
+                        and not is_rad_clean_veto
+                        and (drop_p2 >= 0.32 or rel_b < 0.82 or rel_b > 1.18)
+                    ):
+                        batch_preds.append((True, DefectType.DEFEITUOSA, round(prob_def, 4)))
                     else:
                         batch_preds.append((False, DefectType.NONE, y_conf))
     else:

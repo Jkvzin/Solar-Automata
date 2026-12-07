@@ -1438,6 +1438,36 @@ class TestCVEngine(unittest.TestCase):
                 self.assertTrue(ft_rep["trained_weights"].endswith("best.pt"))
                 self.assertIsNotNone(ft_rep["evaluation"])
 
+    def test_false_negative_recovery_across_all_defect_categories(self):
+        """
+        Verifies that evaluate_module(..., use_yolo=True) recovers all 5 physical defect
+        categories (dead, hot-spot, grid-fault, micro-crack, delamination) without dropping
+        high-contrast micro-cracks or hot-spots and without introducing false positives.
+        """
+        np.random.seed(77)
+        defect_map = {
+            (0, 2): "dead",
+            (1, 5): "hot-spot",
+            (2, 3): "grid-fault",
+            (3, 7): "micro-crack",
+            (4, 1): "micro-crack",
+            (5, 8): "delamination",
+        }
+        img = generate_module_image(6, 10, defect_map=defect_map)
+        _, buf = cv2.imencode(".png", img)
+        res = evaluate_module(buf.tobytes(), filename="recall_all_categories.png", use_yolo=True)
+        by_rc = {(c.row, c.col): c for c in res.cells}
+
+        for rc, kind in defect_map.items():
+            self.assertTrue(
+                by_rc[rc].is_defective,
+                f"Expected defect '{kind}' at {rc} was missed (false negative)",
+            )
+        false_positives = [
+            (c.row, c.col) for c in res.cells if c.is_defective and (c.row, c.col) not in defect_map
+        ]
+        self.assertEqual(false_positives, [])
+        self.assertEqual(res.status, "FAIL")
 
 
 if __name__ == "__main__":
