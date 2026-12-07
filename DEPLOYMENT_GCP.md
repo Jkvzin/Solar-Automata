@@ -1,37 +1,40 @@
 # Google Cloud Run Distributed Deployment Guide
 ## LuminaPV Two-Node Optical Inspection Backend
 
-This document details the complete, step-by-step production deployment workflow for the LuminaPV distributed architecture on **Google Cloud Run**, satisfying rigorous academic and industrial criteria for containerized microservice orchestration, service discovery, and secure inter-service REST communication.
+This document details the complete, step-by-step production deployment workflow for the LuminaPV distributed architecture on **Google Cloud Run**, covering containerized microservice orchestration, Redis/SQS async Work Queue connectivity, end-to-end security (OAuth 2.0, TLS/HTTPS, AES-256-GCM, RBAC, `X-Internal-Service-Token`), and authenticated smoke testing.
 
 ---
 
 ## 1. Architectural Topology on Google Cloud
 
-> 📄 **Full Final Architecture & Technical Report:** See **[docs/entrega_5_relatorio_final.md](docs/entrega_5_relatorio_final.md)** for the consolidated Delivery 4/5 distributed architecture, security model (OAuth 2.0, TLS/RBAC, AES-256-GCM), reliable queue recovery, and calibrated AI metrics.
+> 📄 **Related Technical Documentation:**
+> - **[docs/entrega_5_relatorio_final.md](docs/entrega_5_relatorio_final.md)** — Consolidated Delivery 4/5 distributed architecture, security model, reliable queue recovery, and calibrated AI metrics.
+> - **[docs/roteiro_demonstracao_entrega_5.md](docs/roteiro_demonstracao_entrega_5.md)** — Reproducible Delivery 5 demonstration runbook and zero-loss failover simulation.
 
-```
+```text
 [ Web Browser Client ]
           │
           │ HTTPS (Public Port 443, TLS 1.2/1.3, OAuth 2.0 + Bearer JWT)
           ▼
 ┌────────────────────────────────────────────────────────────────────────┐
 │ Cloud Run Service 1: `luminapv-gateway` (Node 1)                       │
-│ - Ingress: All (Publicly accessible)                                   │
+│ - Ingress: All (Publicly accessible, TLS terminated by Cloud Run)      │
 │ - Serves: LuminaPV Console (`frontend/`) & Static Assets               │
-│ - Auth/Security: JWT + RBAC + Anti-IDOR + AES-GCM + X-Correlation-ID   │
+│ - Auth/Security: JWT + OAuth2 + RBAC + Anti-IDOR + AES-256-GCM         │
 │ - Ingests: POST /api/v1/analyze/bulk -> HTTP 202 + SQS/Redis WorkQueue │
 │ - Persistence: AWS S3 (`users/{user_id}/`, SSE-AES256) & Redis State   │
 └────────────────────────────────────────────────────────────────────────┘
           │
-          │ Async SQS/Redis Work Queue & Internal Service-to-Service REST
-          │ Destination: $WORKER_SERVICE_URL/api/v1/process-module
+          │ Shared Redis (`$REDIS_URL`) + AWS SQS (`$AWS_SQS_QUEUE_URL`)
+          │ + Internal REST (`$WORKER_SERVICE_URL` + `X-Internal-Service-Token`)
           ▼
 ┌────────────────────────────────────────────────────────────────────────┐
 │ Cloud Run Service 2: `luminapv-worker` (Node 2)                        │
 │ - Ingress: Internal / IAM-protected                                    │
 │ - Compute: 2 vCPU, 2 GiB RAM (OpenCV / SciPy / PyTorch YOLOv8-cls)     │
+│ - Consumes: AWS SQS / Redis Reliable Queue (`LMOVE` + Reaper + DLQ)    │
 │ - Pipeline: CLAHE + Homography -> Letterbox 224x224 -> Batch YOLO      │
-│   (`YOLO_DEFECT_THRESHOLD=0.68`) -> Spatial 6x24 -> Active Learning    │
+│   (`YOLO_DEFECT_THRESHOLD=0.68`) -> 2-Pass Spatial 6x24 -> Active Lrn. │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -72,6 +75,24 @@ gcloud artifacts repositories create luminapv-repo \
     --description="Docker repository for LuminaPV microservices"
 ```
 
+### 2.4 Required Shared State & Security Secrets (`LUMINAPV_ENV=production`)
+Because LuminaPV runs an asynchronous **Work Queue** architecture, both `luminapv-gateway` and `luminapv-worker` must share the same Redis state store (`REDIS_URL` — e.g., Google Cloud Memorystore for Redis via Serverless VPC Access, or managed TLS Redis) and, when cloud persistence is enabled, the same AWS S3 bucket and SQS queue (`AWS_INGESTION_ENABLED=true`, `AWS_S3_BUCKET`, `AWS_SQS_QUEUE_URL`).
+
+> **Mandatory Production Security Guard (`node1_gateway/security.py`):** When `LUMINAPV_ENV=production`, the gateway enforces strict startup validation (`validate_production_security_config`) and refuses to boot unless **all three** secrets below are explicitly configured (not dev defaults) with **at least 32 characters (`>= 32` chars)** each:
+> - `JWT_SECRET_KEY` (`>= 32` chars) — HS256 JWT signing key.
+> - `DATA_ENCRYPTION_KEY` (`>= 32` chars) — Master secret used for **AES-256-GCM (`AESGCM`)** at-rest encryption of OAuth tokens and sensitive user fields.
+> - `INTERNAL_SERVICE_TOKEN` (`>= 32` chars) — Shared secret sent via `X-Internal-Service-Token` between `node1_gateway` and `node2_worker`.
+
+```bash
+# Example strong secret generation (64 hex characters each)
+export REDIS_URL="rediss://default:<REDIS_PASSWORD>@<REDIS_HOST>:6379/0"
+export AWS_S3_BUCKET="dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026"
+export AWS_SQS_QUEUE_URL="https://sqs.us-east-2.amazonaws.com/058835009582/fila-imagens-paineis-solares"
+export JWT_SECRET_KEY="$(openssl rand -hex 32)"
+export DATA_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+export INTERNAL_SERVICE_TOKEN="$(openssl rand -hex 32)"
+```
+
 ---
 
 ## 3. Step 1: Build & Deploy Node 2 (CV Worker) First
@@ -87,7 +108,7 @@ gcloud builds submit ./node2_worker \
 ```
 
 ### 3.2 Deploy Node 2 Worker on Cloud Run
-Deploy with adequate memory and CPU to handle high-resolution image processing and matrix transformations:
+Deploy with adequate memory, CPU, shared `REDIS_URL`, AWS Work Queue variables, and `INTERNAL_SERVICE_TOKEN`:
 
 ```bash
 gcloud run deploy luminapv-worker \
@@ -96,13 +117,14 @@ gcloud run deploy luminapv-worker \
     --region $REGION \
     --cpu 2 \
     --memory 2Gi \
+    --min-instances 1 \
     --concurrency 10 \
     --timeout 120s \
-    --set-env-vars "YOLO_DEFECT_THRESHOLD=0.68,ACTIVE_LEARNING_ENABLED=true,ACTIVE_LEARNING_MIN_CONF=0.50,ACTIVE_LEARNING_MAX_CONF=0.75,AWS_INGESTION_ENABLED=false" \
+    --set-env-vars "LUMINAPV_ENV=production,REDIS_URL=$REDIS_URL,INTERNAL_SERVICE_TOKEN=$INTERNAL_SERVICE_TOKEN,AWS_INGESTION_ENABLED=true,AWS_DEFAULT_REGION=us-east-2,AWS_S3_BUCKET=$AWS_S3_BUCKET,AWS_SQS_QUEUE_URL=$AWS_SQS_QUEUE_URL,YOLO_DEFECT_THRESHOLD=0.68,ACTIVE_LEARNING_ENABLED=true,ACTIVE_LEARNING_MIN_CONF=0.50,ACTIVE_LEARNING_MAX_CONF=0.75,TASK_PROCESSING_TIMEOUT_SECONDS=60,MAX_TASK_RETRIES=3,REAPER_INTERVAL_SECONDS=4.0" \
     --allow-unauthenticated
 ```
 
-> **Note on Service-to-Service Security**: For enterprise zero-trust deployments where the worker is private (without `--allow-unauthenticated`), see Section 5 below.
+> **Note on Background Consumers & Security**: Setting `--min-instances 1` keeps the Competing Consumer and Leader Orphan Task Reaper active on Cloud Run. For zero-trust private deployments (without `--allow-unauthenticated`), see Section 5 below. Prefer Google Secret Manager (`--set-secrets`) over plain `--set-env-vars` for sensitive credentials in production.
 
 ### 3.3 Capture and Export the Generated Worker HTTPS URL
 Capture the dynamic service URL assigned by Google Cloud Run:
@@ -129,24 +151,17 @@ Write-Host "Worker deployed at: $WORKER_SERVICE_URL"
 
 ## 4. Step 2: Build & Deploy Node 1 (API Gateway)
 
-Now build and deploy Node 1, injecting `$WORKER_SERVICE_URL` as an environment variable.
+Now build and deploy Node 1, injecting `$WORKER_SERVICE_URL`, `$REDIS_URL`, AWS SQS/S3 variables, and the production security keys (`>= 32` chars).
 
 ### 4.1 Build and Push Node 1 Gateway Image
-From the repository root (including `luminapv-el-console.html` and `fixtures/`):
+From the repository root (including `frontend/`, `luminapv-el-console.html`, and `fixtures/`):
 
-```bash
-gcloud builds submit . \
-    --config=cloudbuild-gateway.yaml \
-    --substitutions=_REGION=$REGION,_PROJECT_ID=$PROJECT_ID
-```
-
-*(Alternatively, build directly using Docker and push to Artifact Registry:)*
 ```bash
 docker build -f node1_gateway/Dockerfile -t $REGION-docker.pkg.dev/$PROJECT_ID/luminapv-repo/node1-gateway:latest .
 docker push $REGION-docker.pkg.dev/$PROJECT_ID/luminapv-repo/node1-gateway:latest
 ```
 
-### 4.2 Deploy Node 1 Gateway with Injected Worker URL & Security Variables
+### 4.2 Deploy Node 1 Gateway with Work Queue & Security Variables
 ```bash
 gcloud run deploy luminapv-gateway \
     --image $REGION-docker.pkg.dev/$PROJECT_ID/luminapv-repo/node1-gateway:latest \
@@ -157,7 +172,7 @@ gcloud run deploy luminapv-gateway \
     --concurrency 80 \
     --timeout 90s \
     --allow-unauthenticated \
-    --set-env-vars "WORKER_SERVICE_URL=$WORKER_SERVICE_URL,LUMINAPV_ENV=production,AUTH_STORAGE_BACKEND=s3,AUTH_ENFORCE_PROTECTED_ROUTES=true,JWT_SECRET_KEY=<SECRET>,DATA_ENCRYPTION_KEY=<FERNET_OR_AES_KEY>,ALLOWED_ORIGINS=https://your-console-domain"
+    --set-env-vars "WORKER_SERVICE_URL=$WORKER_SERVICE_URL,REDIS_URL=$REDIS_URL,AWS_INGESTION_ENABLED=true,AWS_DEFAULT_REGION=us-east-2,AWS_S3_BUCKET=$AWS_S3_BUCKET,AWS_SQS_QUEUE_URL=$AWS_SQS_QUEUE_URL,LUMINAPV_ENV=production,LUMINAPV_HTTPS_ENABLED=true,AUTH_STORAGE_BACKEND=s3,AUTH_ENFORCE_PROTECTED_ROUTES=true,JWT_SECRET_KEY=$JWT_SECRET_KEY,DATA_ENCRYPTION_KEY=$DATA_ENCRYPTION_KEY,INTERNAL_SERVICE_TOKEN=$INTERNAL_SERVICE_TOKEN,ALLOWED_ORIGINS=https://your-console-domain,OAUTH_REDIRECT_BASE_URL=https://your-console-domain"
 ```
 
 ### 4.3 Obtain the Public LuminaPV Console URL
@@ -175,7 +190,7 @@ Open `$CONSOLE_URL` in any modern web browser to access the live console.
 
 ## 5. Enterprise Service-to-Service IAM Authentication (Optional)
 
-In academic or enterprise zero-trust configurations, Node 2 should reject all public traffic and only accept authenticated requests signed by Node 1's Service Account.
+In academic or enterprise zero-trust configurations, Node 2 should reject all public traffic and only accept authenticated requests signed by Node 1's Service Account (in addition to `X-Internal-Service-Token`).
 
 ### 5.1 Create a Dedicated Gateway Service Account
 ```bash
@@ -210,11 +225,12 @@ gcloud run services update luminapv-gateway \
 
 ## 6. Verification and Smoke Testing
 
-### 6.1 Test Gateway Health Endpoint
+### 6.1 Test Gateway Health & Detailed Observability Endpoints
 ```bash
-curl -i $CONSOLE_URL/health
+curl -i "$CONSOLE_URL/health"
+curl -s "$CONSOLE_URL/api/v1/health/detailed"
 ```
-Expected output:
+Expected `/health` output:
 ```json
 {
   "status": "healthy",
@@ -224,11 +240,28 @@ Expected output:
 }
 ```
 
-### 6.2 Test Bulk Ingestion via CLI
+### 6.2 Test Authenticated Bulk Ingestion & Async Batch Polling via CLI
+Because Section 4.2 enables `AUTH_ENFORCE_PROTECTED_ROUTES=true`, authenticate first to obtain a Bearer JWT token before invoking `POST /api/v1/analyze/bulk`:
+
 ```bash
-curl -X POST "$CONSOLE_URL/api/v1/analyze/bulk" \
+# 1. Authenticate and capture Bearer JWT token
+TOKEN=$(curl -s -X POST "$CONSOLE_URL/api/auth/login" \
+    -H "Content-Type: application/json" \
+    -d '{"email":"operador@luminapv.local","password":"LuminaPV@2026"}' \
+    | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
+
+# 2. Submit bulk inspection batch (returns HTTP 202 Accepted + batch_id)
+BATCH_ID=$(curl -s -X POST "$CONSOLE_URL/api/v1/analyze/bulk" \
+    -H "Authorization: Bearer $TOKEN" \
     -F "files=@tests/fixtures/scan_module_6x10_pass.png" \
-    -F "files=@tests/fixtures/scan_module_6x12_fail.png"
+    -F "files=@tests/fixtures/scan_module_6x12_fail.png" \
+    | python3 -c "import sys, json; print(json.load(sys.stdin)['batch_id'])")
+
+echo "Submitted batch: $BATCH_ID"
+
+# 3. Poll consolidated batch result until status == COMPLETED
+curl -s "$CONSOLE_URL/api/v1/batches/$BATCH_ID" \
+    -H "Authorization: Bearer $TOKEN"
 ```
 
 ---
