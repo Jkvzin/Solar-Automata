@@ -251,17 +251,17 @@ Antes da Issue `#28`, os recortes de células eram enviados ao `YOLOv8-cls` sofr
 
 ## 5. Resultados dos Testes Consolidados (Entrega 5)
 
-Todas as execuções foram validadas em **Python 3.11** localmente (`python -m unittest discover -s tests -v`) e no pipeline CI oficial do GitHub Actions (**`LuminaPV CI Consolidation`** em `.github/workflows/ci.yml`), atingindo **123/123 testes automatizados aprovados (`100%`)** na `main` após o merge conjunto das PRs `#57`, `#59`, `#60`, `#61`, `#62` e `#63`:
+Todas as execuções foram validadas em **Python 3.11** localmente (`python -m unittest discover -s tests -v`) e no pipeline CI oficial do GitHub Actions (**`LuminaPV CI Consolidation`** em `.github/workflows/ci.yml`), atingindo **126/126 testes automatizados aprovados (`100%`)** na `main` após o merge conjunto das PRs `#57`, `#59`–`#65`:
 
 | Módulo de Teste | Qtd. | Status | Principais Cenários Validados |
 | :--- | :---: | :---: | :--- |
 | `tests/test_cv_engine.py` | **33** | **33/33 OK** | Homografia (rotações `±10°`, distorção trapezoidal, bordas escuras), Half-Cut `6x24` / `12x10`, **painéis reais PVEL (`20x6`, `24x6`, `12x6` MBB e LRF)**, edge case `< 32px`, **concorrência multi-thread `_YOLO_LOCK`**, célula única `1x1` TTA, `letterbox_square_pad`, calibração `YOLO_DEFECT_THRESHOLD`, recuperação de falsos negativos + energia diagonal `min(\|Gx\|,\|Gy\|)`, consistência espacial 2-passos + veto MBB, `datasets/amostra`, **Active Learning `review_sample()` append-only → ingestão em `train_yolo_cls.py`**. |
-| `tests/test_api_integration.py` | **68** | **68/68 OK** | Service discovery, eleição de líder, locks distribuídos Lua, cache RYW + isolamento `use_yolo=true/false` + invalidação `model_sha256`, Auth JWT + OAuth 2.0 (PKCE/state/mock), persistência particionada por usuário, paginação S3 via `ContinuationToken`, sanitização de `user_id`/`scan_id`, *poison-pill* SQS, unificação de `X-Correlation-ID`, `/metrics`, `/logs/recent` RBAC e proxy Active Learning. |
+| `tests/test_api_integration.py` | **71** | **71/71 OK** | Isolamento padrão de `REDIS_URL` (`.invalid` fail-fast), service discovery, eleição de líder, locks distribuídos Lua, cache RYW + isolamento `use_yolo=true/false` + invalidação `model_sha256`, Auth JWT + OAuth 2.0 (PKCE/state/mock), persistência particionada por usuário, **reconciliação de histórico assíncrono Redis sem S3 + anti-ressurreição**, paginação S3 via `ContinuationToken`, sanitização de `user_id`/`scan_id`, *poison-pill* SQS, unificação de `X-Correlation-ID`, `/metrics`, `/logs/recent` RBAC e **proxy Active Learning com failover multi-worker `404`/`502`**. |
 | `tests/test_issue_51_fault_tolerance.py` | **8** | **8/8 OK** | Atomicidade Lua em eleição (`_LUA_RENEW_LEADER` com `_held_lease_term`, `_LUA_STEP_DOWN_LEADER` sem colisão `worker-1`/`worker-10`), zero-loss em falha de `rpush` (retry/Reaper/recovery), `analyze_bulk` ordenado + sem vazamento de RAM, leitura/fechamento S3 fora do *event loop*, contagem real `LLEN` + rollback `LPUSH` na DLQ e MIME JPEG. |
 | `tests/test_issue_52_security_hardening.py` | **5** | **5/5 OK** | Rejeição de senha padrão/fraca em `LUMINAPV_ENV=production`, desabilitação do seed `admin` e `NoSuchKey` sem fallback no `S3UserRepository`, RBAC (`401`/`403`) + mascaramento PII em `/api/v1/logs/recent`, JWT não-ASCII (`401`), corrida em `/register` (`409`), paginação/decriptação S3 sem vazamento em `/api/auth/status`, erro upstream OAuth (`502`) e fechamento do pool Redis de auth. |
 | `tests/test_demo_entrega_5.py` | **6** | **6/6 OK** | Integridade do sample pack curado (`fixtures/demo_sample_pack/manifest.json`), execução ponta a ponta do roteiro `scripts/demo_entrega_5.py --no-docker` com failover sem perda, restauração garantida de container no `finally` sob `TimeoutError` e transição Active Learning `pending -> reviewed` (e degradação `404`). |
 | `tests/test_e2e_system_consolidation.py` | **3** | **3/3 OK** | **Fluxo 1:** OAuth 2.0 + rotas protegidas + RBAC/anti-IDOR; **Fluxo 2:** Persistência de lotes particionados por usuário + sincronização de histórico + cache RYW; **Fluxo 3:** Queda real do worker líder + reeleição + *Orphan Task Reaper* + conclusão `COMPLETED` sem perda + rastreio autenticado por `correlation_id` em `/logs/recent` e `/metrics`. |
-| **Total Consolidado (`main`)** | **123** | **123/123 (`100%`)** | **Tempo local:** `~66s` \| **GitHub Actions CI (`ubuntu-latest`, Python 3.11):** Verde. |
+| **Total Consolidado (`main`)** | **126** | **126/126 (`100%`)** | **GitHub Actions CI (`ubuntu-latest`, Python 3.11):** Verde (`~1m40s`). |
 
 ### Evolução Histórica da Cobertura
 - **Baseline pré-Entrega 4 (`b035751`):** `57` testes (`test_cv_engine` + `test_api_integration`).
@@ -269,7 +269,7 @@ Todas as execuções foram validadas em **Python 3.11** localmente (`python -m u
 - **Pós-PR `#37` (Issue `#28` — Calibração IA):** `94` testes.
 - **Pós-PR `#38` (Issue `#29` — Active Learning & Treinamento):** `100` testes.
 - **Pós-Refinamentos de Performance AWS/Cache, Fluidez UI e Recall Real:** `102` testes.
-- **Consolidação Final Entrega 5 (PRs `#57`, `#59`, `#60`, `#61`, `#62`, `#63` na `main`):** **`123` testes (`100%` aprovados)**.
+- **Consolidação Final Entrega 5 (PRs `#57`, `#59`–`#65` na `main`):** **`126` testes (`100%` aprovados)**.
 
 ---
 
@@ -293,6 +293,8 @@ Todas as execuções foram validadas em **Python 3.11** localmente (`python -m u
 | **Issue `#53` / PR `#63`** | Roteiro reproduzível Entrega 5, restauração garantida Docker (`finally`), passo Active Learning + painel real em `scripts/demo_entrega_5.py` | `@JoaoGarciaM` | `MERGED` |
 | **Issue `#54` / PR `#61`** | Estabilização do console web (escopo `.seg`, cancelamento assíncrono `AbortSignal`, `safeCssUrl`, statusbar, `401`/`403` em logs e `gridDims` `6x20`) | `@GrouwBer` | `MERGED` |
 | **Issue `#55` / PR `#62`** | Unificação `X-Correlation-ID`, paginação S3 via `ContinuationToken`, sanitização `user_id`/`scan_id`, MIME `/image`, *poison-pill* SQS e alinhamento `/metrics` | `@GrouwBer` | `MERGED` |
+| **PR `#64`** | Reconciliação de lotes assíncronos no histórico Redis sem S3 (com anti-ressurreição), retomada automática `resumePendingBatch()` no frontend e `flush_pending=True` na fila Active Learning | `@Jkvzin` | `MERGED` |
+| **Issue `#56` / PR `#65`** | Isolamento padrão de `REDIS_URL` (`.invalid` fail-fast) em `test_api_integration.py`, failover multi-worker `404`/`502` em `proxy_active_learning_review` e consolidação CI **126/126** | `@Jkvzin` / `@GrouwBer` | `MERGED` |
 | **Issue `#50` / PR `#58`** | Atualização final dos diagramas arquiteturais, calibração PVEL e consolidação deste Relatório Técnico Final da Entrega 5 | `@Jkvzin` | **Consolidação Final** |
 
 ### Documentos Relacionados

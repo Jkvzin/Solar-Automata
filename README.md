@@ -7,7 +7,7 @@
 [![SciPy](https://img.shields.io/badge/SciPy-1.12+-8CAAE6.svg?logo=scipy)](https://scipy.org/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg?logo=docker)](https://www.docker.com/)
 [![Google Cloud Run](https://img.shields.io/badge/GCP-Cloud_Run-4285F4.svg?logo=googlecloud)](https://cloud.google.com/run)
-[![Tests Passing](https://img.shields.io/badge/tests-123%2F123%20passing-brightgreen.svg)]()
+[![Tests Passing](https://img.shields.io/badge/tests-126%2F126%20passing-brightgreen.svg)]()
 [![Status](https://img.shields.io/badge/status-production--ready-success.svg)]()
 
 **Solar-Automata** is a high-performance, distributed computer vision platform designed for automated optical quality assurance (QA) and electroluminescence (EL) diagnostic inspection of solar photovoltaic (PV) modules.
@@ -215,7 +215,7 @@ Solar-Automata/
 │   ├── luminapv-batch-sample.json     # Pre-analyzed batch dataset
 │   └── demo_sample_pack/              # Curated 5-scenario EL sample pack + manifest.json + generator
 │
-├── tests/                             # Consolidated automated test suite (123 tests)
+├── tests/                             # Consolidated automated test suite (126 tests)
 │   ├── fixtures/                      # Synthetic & real EL/PVEL reference imagery
 │   │   ├── scan_module_6x10_pass.png
 │   │   ├── scan_module_6x12_fail.png
@@ -225,7 +225,7 @@ Solar-Automata/
 │   │   └── 04022_*_PVEL_opt.jpeg      # Real PVEL Half-Cut (20x6, 24x6), 5-Busbar MBB & LRF panels
 │   ├── generate_test_modules.py       # Deterministic EL solar panel scan generator
 │   ├── test_cv_engine.py              # 33 unit tests (CV, PVEL/MBB grid divider, _YOLO_LOCK, AL review -> training)
-│   ├── test_api_integration.py        # 68 integration tests (coordination, auth/OAuth, RBAC, TLS, S3 pagination, SQS/DLQ, metrics)
+│   ├── test_api_integration.py        # 71 integration tests (isolated REDIS_URL, coordination, auth/OAuth, RBAC, TLS, Redis/S3 history, AL failover, SQS/DLQ, metrics)
 │   ├── test_issue_51_fault_tolerance.py   # 8 tests (Lua atomic election, zero-loss queues/Reaper, RAM bounds, S3/DLQ)
 │   ├── test_issue_52_security_hardening.py # 5 tests (prod secrets/admin, /logs/recent RBAC+PII, non-ASCII JWT, S3 auth)
 │   ├── test_demo_entrega_5.py         # 6 tests (demo sample pack, zero-loss failover, Docker finally recovery, AL curation)
@@ -407,14 +407,14 @@ curl -X POST "http://localhost:8080/api/v1/analyze/bulk" \
 
 ## 6. Automated Testing & Verification
 
-The repository includes a consolidated **123-test** multi-layer suite executed automatically on GitHub Actions (`.github/workflows/ci.yml` — **LuminaPV CI Consolidation**):
+The repository includes a consolidated **126-test** multi-layer suite executed automatically on GitHub Actions (`.github/workflows/ci.yml` — **LuminaPV CI Consolidation**):
 
 ### 1. Run Computer Vision & AI Calibration Unit Tests (33 tests)
 ```bash
 python -m unittest tests/test_cv_engine.py -v
 ```
 
-### 2. Run Distributed Integration, Fault-Tolerance & Security Tests (81 tests)
+### 2. Run Distributed Integration, Fault-Tolerance & Security Tests (84 tests)
 ```bash
 python -m unittest tests/test_api_integration.py tests/test_issue_51_fault_tolerance.py tests/test_issue_52_security_hardening.py -v
 ```
@@ -424,7 +424,7 @@ python -m unittest tests/test_api_integration.py tests/test_issue_51_fault_toler
 python -m unittest tests/test_demo_entrega_5.py tests/test_e2e_system_consolidation.py -v
 ```
 
-### 4. Run the Full Consolidated Test Suite (123/123 tests)
+### 4. Run the Full Consolidated Test Suite (126/126 tests)
 ```bash
 python -m unittest discover -s tests -v
 ```
