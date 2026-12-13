@@ -304,7 +304,8 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next) -> Response:
         correlation_id = (
-            self._sanitize_correlation_id(request.headers.get("X-Correlation-ID"))
+            getattr(request.state, "correlation_id", None)
+            or self._sanitize_correlation_id(request.headers.get("X-Correlation-ID"))
             or f"corr-{uuid.uuid4().hex[:12]}"
         )
         request.state.correlation_id = correlation_id
