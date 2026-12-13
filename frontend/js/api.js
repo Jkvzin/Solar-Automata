@@ -372,6 +372,10 @@ function postBulk(files) {
       pollClusterStatus();
       if (state.auth && state.auth.authenticated && typeof fetchUserHistory === "function") {
         fetchUserHistory();
+        if (typeof fetchUserBatches === "function") fetchUserBatches();
+      }
+      if (typeof canAccessActiveLearning === "function" && canAccessActiveLearning() && typeof fetchActiveLearningQueue === "function") {
+        fetchActiveLearningQueue();
       }
       return data;
     });
@@ -502,6 +506,9 @@ function pollBatchAsync(batchId, pollUrl, t0, signal) {
             if (state.auth && state.auth.authenticated && typeof fetchUserHistory === "function") {
               fetchUserHistory();
               if (typeof fetchUserBatches === "function") fetchUserBatches();
+            }
+            if (typeof canAccessActiveLearning === "function" && canAccessActiveLearning() && typeof fetchActiveLearningQueue === "function") {
+              fetchActiveLearningQueue();
             }
             resolve(bData);
           } else {
@@ -810,6 +817,7 @@ function clearAuthSession() {
     state.history.error = null;
     state.history.selectedItem = null;
   }
+  if (typeof stopPendingBatchResume === "function") stopPendingBatchResume();
   if (state.al) {
     state.al.items = [];
     state.al.pendingCount = 0;
@@ -1142,6 +1150,9 @@ function syncAndLoadUserHistory() {
     state.history.loading = false;
     state.history.error = null;
     if (typeof fetchUserBatches === "function") fetchUserBatches();
+    if (typeof canAccessActiveLearning === "function" && canAccessActiveLearning() && typeof fetchActiveLearningQueue === "function") {
+      fetchActiveLearningQueue();
+    }
     if (typeof renderHistory === "function") renderHistory();
 
     // Populate the main client interface (Explorer, Optical Viewport, Inspector, JSON Payload)
@@ -1157,8 +1168,87 @@ function syncAndLoadUserHistory() {
   });
 }
 
+var _pendingBatchResumeTimer = null;
+var _pendingBatchResumeId = null;
+
+function stopPendingBatchResume() {
+  if (_pendingBatchResumeTimer) {
+    clearTimeout(_pendingBatchResumeTimer);
+    _pendingBatchResumeTimer = null;
+  }
+  _pendingBatchResumeId = null;
+}
+
+function resumePendingBatch(batch) {
+  if (!batch || !batch.batch_id) return;
+  if (!state.auth || !state.auth.authenticated || !state.auth.token) return;
+  var batchId = String(batch.batch_id);
+  if (_pendingBatchResumeId === batchId && _pendingBatchResumeTimer) return;
+  stopPendingBatchResume();
+  _pendingBatchResumeId = batchId;
+
+  var attempts = 0;
+  var maxAttempts = 180;
+  log("info", "Retomando acompanhamento automático do lote assíncrono " + batchId + " em andamento...");
+
+  function checkOnce() {
+    if (_pendingBatchResumeId !== batchId) return;
+    if (!state.auth || !state.auth.authenticated || !state.auth.token) {
+      stopPendingBatchResume();
+      return;
+    }
+    attempts++;
+    fetch("/api/v1/batches/" + encodeURIComponent(batchId), {
+      method: "GET",
+      headers: { "Authorization": "Bearer " + state.auth.token },
+      cache: "no-store"
+    })
+      .then(function(r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function(bData) {
+        if (_pendingBatchResumeId !== batchId) return;
+        var st = String(bData.status || "").toUpperCase();
+        var completed = +bData.completed_modules || 0;
+        var failed = +bData.failed_modules || 0;
+        var total = +bData.total_modules || 0;
+        var finished = (st === "COMPLETED" || st === "COMPLETED_WITH_ERRORS") || (total > 0 && (completed + failed) >= total);
+        if (finished) {
+          stopPendingBatchResume();
+          if (Array.isArray(bData.modules) && bData.modules.length) {
+            ingestPayload(bData, "Lote assíncrono concluído (" + batchId + ")", { fromUpload: true });
+          }
+          log("ok", "Lote assíncrono " + batchId + " concluído em segundo plano (" + completed + "/" + (total || completed) + " módulos).");
+          if (typeof fetchUserHistory === "function") fetchUserHistory(100);
+          if (typeof fetchUserBatches === "function") fetchUserBatches();
+          if (typeof canAccessActiveLearning === "function" && canAccessActiveLearning() && typeof fetchActiveLearningQueue === "function") {
+            fetchActiveLearningQueue();
+          }
+          return;
+        }
+        if (attempts < maxAttempts) {
+          _pendingBatchResumeTimer = setTimeout(checkOnce, 1500);
+        } else {
+          stopPendingBatchResume();
+        }
+      })
+      .catch(function() {
+        if (_pendingBatchResumeId !== batchId) return;
+        if (attempts < maxAttempts) {
+          _pendingBatchResumeTimer = setTimeout(checkOnce, 2500);
+        } else {
+          stopPendingBatchResume();
+        }
+      });
+  }
+
+  _pendingBatchResumeTimer = setTimeout(checkOnce, 1200);
+}
+
 function fetchUserBatches(limit) {
   if (!state.auth || !state.auth.authenticated || !state.auth.token) {
+    stopPendingBatchResume();
     if (state.history) state.history.batches = [];
     if (typeof renderHistory === "function") renderHistory();
     return Promise.resolve([]);
@@ -1177,6 +1267,22 @@ function fetchUserBatches(limit) {
       var list = (body && Array.isArray(body.batches)) ? body.batches : [];
       if (state.history) state.history.batches = list;
       if (typeof renderHistory === "function") renderHistory();
+      if (!state.loading) {
+        var activeBatch = null;
+        for (var i = 0; i < list.length; i++) {
+          var b = list[i];
+          var bStatus = String((b && b.status) || "").toUpperCase();
+          var bDone = (+(b && b.completed_modules) || 0) + (+(b && b.failed_modules) || 0);
+          var bTotal = +(b && b.total_modules) || 0;
+          if ((bStatus === "QUEUED" || bStatus === "PROCESSING") && (bTotal === 0 || bDone < bTotal)) {
+            activeBatch = b;
+            break;
+          }
+        }
+        if (activeBatch) {
+          resumePendingBatch(activeBatch);
+        }
+      }
       return list;
     })
     .catch(function() {
@@ -1402,6 +1508,12 @@ function fetchObservabilityData() {
 }
 
 /* ---------- active learning (human-in-the-loop) ---------- */
+function canAccessActiveLearning() {
+  if (!state.auth || !state.auth.authenticated || !state.auth.token || !state.auth.user) return false;
+  var role = String(state.auth.user.role || "").trim().toLowerCase();
+  return role === "admin" || role === "engineer" || role === "auditor";
+}
+
 function fetchActiveLearningQueue() {
   if (!state.al) return Promise.resolve(null);
   var endpoint = (typeof ACTIVE_LEARNING_QUEUE_ENDPOINT !== "undefined")

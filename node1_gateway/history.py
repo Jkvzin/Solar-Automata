@@ -185,6 +185,8 @@ class InMemoryHistoryRepository:
         self._images_by_user_mod: Dict[Tuple[str, str], Tuple[bytes, str]] = {}
         # Maps user_id -> { batch_id -> batch_dict }
         self._batches_by_user: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        # Tracks explicitly deleted module_id/scan_id per user to prevent Redis batch resurrection
+        self._deleted_keys_by_user: Dict[str, set] = {}
         self._lock = asyncio.Lock()
 
     async def save_batch(self, user_id: str, batch_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -229,6 +231,12 @@ class InMemoryHistoryRepository:
         async with self._lock:
             user_bucket = self._reports_by_user.setdefault(uid, {})
             user_bucket[module_id] = record_copy
+            deleted = self._deleted_keys_by_user.get(uid)
+            if deleted:
+                deleted.discard(module_id)
+                sid_val = record_copy.get("scan_id")
+                if sid_val:
+                    deleted.discard(str(sid_val))
             if image_bytes is not None:
                 self._images_by_user_mod[(uid, module_id)] = (image_bytes, content_type or "image/png")
         return record_copy
@@ -266,7 +274,24 @@ class InMemoryHistoryRepository:
                         module_id = k
                         break
             self._images_by_user_mod.pop((uid, module_id), None)
+            if removed is not None:
+                del_set = self._deleted_keys_by_user.setdefault(uid, set())
+                del_set.add(module_id)
+                if removed.get("scan_id"):
+                    del_set.add(str(removed["scan_id"]))
             return removed
+
+    async def is_deleted(self, user_id: str, module_id: Optional[str], scan_id: Optional[str] = None) -> bool:
+        uid = user_id or "anonymous"
+        async with self._lock:
+            del_set = self._deleted_keys_by_user.get(uid)
+            if not del_set:
+                return False
+            if module_id and str(module_id) in del_set:
+                return True
+            if scan_id and str(scan_id) in del_set:
+                return True
+        return False
 
     async def get_image(self, user_id: str, module_id: str) -> Optional[Tuple[bytes, str]]:
         uid = user_id or "anonymous"
@@ -285,6 +310,7 @@ class InMemoryHistoryRepository:
             self._reports_by_user.clear()
             self._images_by_user_mod.clear()
             self._batches_by_user.clear()
+            self._deleted_keys_by_user.clear()
 
 
 class UserHistoryService:
@@ -594,6 +620,72 @@ class UserHistoryService:
                 records_by_key[mid] = rec
                 if sid:
                     seen_scan_ids.add(sid)
+
+        # 1.5 Reconcile completed modules from user's asynchronous batches (Redis / memory fallback)
+        # Ensures browser-close -> background worker completion -> reopen restores history even without S3
+        batch_sources: Dict[str, Dict[str, Any]] = {}
+        for b in await self.memory_repo.list_batches(user_id):
+            bid = b.get("batch_id")
+            if bid:
+                batch_sources[bid] = self._pick_fresher_batch(batch_sources.get(bid), b)
+        try:
+            from node2_worker.sqs_task_consumer import _SHARED_LOCAL_BATCH_STORE
+            for bid, b in list(_SHARED_LOCAL_BATCH_STORE.items()):
+                if b.get("user_id") == user_id:
+                    batch_sources[bid] = self._pick_fresher_batch(batch_sources.get(bid), json.loads(json.dumps(b)))
+        except Exception:
+            pass
+        redis_client = await self.get_redis_client()
+        if redis_client is not None:
+            try:
+                user_bids: set = set(batch_sources.keys())
+                if hasattr(redis_client, "smembers"):
+                    raw_bids = await redis_client.smembers(f"luminapv:user:{user_id}:batches") or []
+                    for rb in raw_bids:
+                        user_bids.add(rb.decode("utf-8") if isinstance(rb, (bytes, bytearray)) else str(rb))
+                for bid in list(user_bids):
+                    raw_b = await redis_client.get(f"luminapv:batch:{bid}")
+                    if raw_b:
+                        r_batch = json.loads(raw_b.decode("utf-8") if isinstance(raw_b, (bytes, bytearray)) else raw_b)
+                        if isinstance(r_batch, dict) and r_batch.get("user_id") == user_id:
+                            batch_sources[bid] = self._pick_fresher_batch(batch_sources.get(bid), r_batch)
+            except Exception as rb_exc:
+                logger.debug(f"Redis batch history reconciliation fallback for '{user_id}': {rb_exc}")
+
+        for b in batch_sources.values():
+            b_ts = str(b.get("updated_at") or b.get("created_at") or "")
+            b_id = b.get("batch_id")
+            for mod in list(b.get("results") or b.get("modules") or []):
+                if not isinstance(mod, dict):
+                    continue
+                mid = str(mod.get("module_id") or "").strip()
+                sid = str(mod.get("scan_id") or "").strip()
+                if not mid:
+                    continue
+                if await self.memory_repo.is_deleted(user_id, mid, sid):
+                    continue
+                if sid and sid in seen_scan_ids:
+                    continue
+                rec = dict(mod)
+                rec.setdefault("user_id", user_id)
+                if b_ts and not rec.get("timestamp"):
+                    rec["timestamp"] = b_ts
+                if b_id and not rec.get("batch_id"):
+                    rec["batch_id"] = b_id
+                if mid in records_by_key and sid:
+                    existing_sid = records_by_key[mid].get("scan_id")
+                    if existing_sid and existing_sid != sid:
+                        mid = f"{mid}-{sid[:4].upper()}"
+                        rec["module_id"] = mid
+                if mid not in records_by_key:
+                    records_by_key[mid] = rec
+                    if sid:
+                        seen_scan_ids.add(sid)
+                    await self.memory_repo.save_record(
+                        user_id=user_id,
+                        module_id=mid,
+                        report=rec,
+                    )
 
         # 2. Attempt to list from S3 under users/{user_id}/reports/ if S3 client is configured
         s3_total_reports = 0
@@ -1153,7 +1245,8 @@ async def get_user_history_image(
             rect_b64 = str(detail["rectified_image"])
             raw_b64 = rect_b64.split(",", 1)[1] if "," in rect_b64 else rect_b64
             img_bytes = base64.b64decode(raw_b64)
-            return Response(content=img_bytes, media_type="image/png")
+            is_jpeg = rect_b64.lower().startswith("data:image/jpeg") or img_bytes.startswith(b"\xff\xd8\xff")
+            return Response(content=img_bytes, media_type="image/jpeg" if is_jpeg else "image/png")
         except Exception:
             pass
 
