@@ -305,6 +305,49 @@ class FakeCoordinatorRedis:
         if "redis.call('GET', KEYS[1])" in script and "redis.call('DEL', KEYS[1])" in script and numkeys == 1:
             return await self.getdel(args[0])
 
+        # LeaderElectionManager compare-and-renew Lua script
+        if 'tostring(parsed["leader_id"] or "")' in script and 'redis.call("SET"' in script and numkeys == 1 and len(args) >= 5:
+            leader_key, expected_node_id, expected_term_str, renew_payload, ttl_str = args[:5]
+            raw = await self.get(leader_key)
+            if not raw:
+                return 0
+            try:
+                raw_s = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                parsed = json.loads(raw_s)
+                if not isinstance(parsed, dict):
+                    return 0
+                if (
+                    str(parsed.get("leader_id") or "") == str(expected_node_id)
+                    and int(parsed.get("term", -1)) == int(expected_term_str)
+                ):
+                    await self.set(leader_key, renew_payload, ex=int(ttl_str))
+                    return 1
+            except Exception:
+                return 0
+            return 0
+
+        # LeaderElectionManager compare-and-delete (step_down) Lua script
+        if 'tostring(parsed["leader_id"] or "")' in script and 'redis.call("DEL"' in script and numkeys == 1 and len(args) >= 3:
+            leader_key, expected_node_id, expected_term_str = args[:3]
+            raw = await self.get(leader_key)
+            if not raw:
+                return 0
+            raw_s = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            try:
+                parsed = json.loads(raw_s)
+                if isinstance(parsed, dict):
+                    if str(parsed.get("leader_id") or "") == str(expected_node_id):
+                        if str(expected_term_str) == "" or int(parsed.get("term", -1)) == int(expected_term_str):
+                            await self.delete(leader_key)
+                            return 1
+                    return 0
+            except Exception:
+                pass
+            if raw_s == str(expected_node_id):
+                await self.delete(leader_key)
+                return 1
+            return 0
+
         if "processed_scan_ids" in script and numkeys >= 1 and len(args) >= 8:
             batch_key = args[0]
             scan_id, is_fail_str, res_json, err_msg, now_iso, uid, ttl_str = args[1:8]

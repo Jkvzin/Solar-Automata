@@ -189,6 +189,19 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://state.luminapv.local:6379/0")
 GATEWAY_TIMEOUT_SECONDS = float(os.getenv("GATEWAY_TIMEOUT_SECONDS", "60.0"))
 DEFAULT_LOCK_TTL_SECONDS = int(os.getenv("DEFAULT_LOCK_TTL_SECONDS", "30"))
 MAX_TASK_RETRIES = int(os.getenv("MAX_TASK_RETRIES", "3"))
+MAX_LOCAL_RAW_STORAGE_ITEMS = int(os.getenv("MAX_LOCAL_RAW_STORAGE_ITEMS", "128"))
+MAX_LOCAL_BATCH_STORE_ITEMS = int(os.getenv("MAX_LOCAL_BATCH_STORE_ITEMS", "256"))
+
+
+def _bounded_store_put(store: Dict[str, Any], key: str, value: Any, max_items: int) -> None:
+    """Inserts/refreshes key in dict while enforcing a strict upper bound via FIFO/LRU eviction."""
+    if key in store:
+        store.pop(key, None)
+    store[key] = value
+    limit = max(1, int(max_items))
+    while len(store) > limit:
+        oldest_key = next(iter(store))
+        store.pop(oldest_key, None)
 
 # AWS Ingestion Configuration (protected and resilient)
 AWS_INGESTION_ENABLED = os.getenv("AWS_INGESTION_ENABLED", "false").lower() in ("true", "1", "yes")
@@ -925,6 +938,7 @@ async def analyze_bulk(
         "errors": [],
         "processed_scan_ids": {},
     }
+    redis_batch_saved = False
     if client is not None:
         try:
             await client.set(f"luminapv:batch:{batch_id}", json.dumps(initial_tracker), ex=86400)
@@ -932,10 +946,21 @@ async def analyze_bulk(
                 await client.sadd(f"luminapv:user:{user_id}:batches", batch_id)
                 if hasattr(client, "expire"):
                     await client.expire(f"luminapv:user:{user_id}:batches", 86400)
+            redis_batch_saved = True
         except Exception as e:
             logger.debug(f"Redis batch tracker init fallback for '{batch_id}': {e}")
 
-    _SHARED_LOCAL_BATCH_STORE[batch_id] = initial_tracker
+    if not redis_batch_saved:
+        _bounded_store_put(
+            _SHARED_LOCAL_BATCH_STORE,
+            batch_id,
+            initial_tracker,
+            MAX_LOCAL_BATCH_STORE_ITEMS,
+        )
+
+    # Persist initial batch metadata BEFORE publishing worker tasks to avoid overwriting COMPLETED status
+    if is_authenticated:
+        await history_service.save_user_batch(user_id, initial_tracker)
 
     # 2. Read uploads and persist/enqueue all files concurrently (eliminating sequential S3/SQS RTT bottleneck)
     file_entries: List[Tuple[bytes, str, str]] = []
@@ -953,6 +978,7 @@ async def analyze_bulk(
             content_sha256 = hashlib.sha256(content).hexdigest()
             s3_image_key = f"raw_uploads/{batch_id}/{scan_id}.png"
             user_image_key = f"users/{user_id}/scans/{scan_id}_{safe_filename}" if is_authenticated else None
+            raw_s3_ok = False
             user_raw_uploaded_in_s3 = False
 
             # Save raw image to S3 if enabled (in parallel when both raw_uploads & users/{uid}/scans are needed)
@@ -973,25 +999,46 @@ async def analyze_bulk(
                         return False
 
                 if user_image_key:
-                    _, user_raw_uploaded_in_s3 = await asyncio.gather(
+                    raw_s3_ok, user_raw_uploaded_in_s3 = await asyncio.gather(
                         _put_s3(s3_image_key),
                         _put_s3(user_image_key),
                     )
                 else:
-                    await _put_s3(s3_image_key)
+                    raw_s3_ok = await _put_s3(s3_image_key)
 
             # Save raw image to Redis buffer cache for worker container retrieval
+            redis_raw_saved = False
             if client is not None:
                 try:
                     await client.set(f"luminapv:raw:{s3_image_key}", content, ex=86400)
                     if user_image_key:
                         await client.set(f"luminapv:raw:{user_image_key}", content, ex=86400)
+                    redis_raw_saved = True
                 except Exception:
                     pass
 
-            _SHARED_LOCAL_RAW_STORAGE[s3_image_key] = content
-            if user_image_key:
-                _SHARED_LOCAL_RAW_STORAGE[user_image_key] = content
+            need_local_raw = not redis_raw_saved and not (AWS_INGESTION_ENABLED and raw_s3_ok)
+            need_local_user_raw = (
+                bool(user_image_key)
+                and not redis_raw_saved
+                and not (AWS_INGESTION_ENABLED and user_raw_uploaded_in_s3)
+            )
+            if need_local_raw or need_local_user_raw:
+                async with _SHARED_LOCK:
+                    if need_local_raw:
+                        _bounded_store_put(
+                            _SHARED_LOCAL_RAW_STORAGE,
+                            s3_image_key,
+                            content,
+                            MAX_LOCAL_RAW_STORAGE_ITEMS,
+                        )
+                    if need_local_user_raw:
+                        _bounded_store_put(
+                            _SHARED_LOCAL_RAW_STORAGE,
+                            user_image_key,
+                            content,
+                            MAX_LOCAL_RAW_STORAGE_ITEMS,
+                        )
 
             # Task message contract
             task_msg = {
@@ -1024,21 +1071,22 @@ async def analyze_bulk(
 
             # Enqueue into Redis/memory fallback queue ONLY when AWS SQS is disabled or publish failed
             if not AWS_INGESTION_ENABLED or not sqs_published:
+                redis_task_enqueued = False
                 if client is not None:
                     try:
                         await client.rpush(TASK_QUEUE_KEY, json.dumps(task_msg))
+                        redis_task_enqueued = True
                     except Exception:
                         pass
 
-                async with _SHARED_LOCK:
-                    _SHARED_LOCAL_TASK_QUEUE.append(task_msg)
+                if not redis_task_enqueued:
+                    async with _SHARED_LOCK:
+                        _SHARED_LOCAL_TASK_QUEUE.append(task_msg)
 
     ingest_coros = [
         _ingest_single_file(content, safe_fn, ctype)
         for content, safe_fn, ctype in file_entries
     ]
-    if is_authenticated:
-        ingest_coros.append(history_service.save_user_batch(user_id, initial_tracker))
     await asyncio.gather(*ingest_coros)
 
     return BatchCreatedResponse(
@@ -1335,71 +1383,86 @@ async def proxy_active_learning_queue(
 
 @app.get("/api/v1/cluster/dlq", tags=["Security & Administration"])
 async def list_dlq_tasks_protected(
-    limit: int = 50,
+    limit: int = Query(default=50, ge=0, le=500),
     current_user: UserRecord = Depends(require_scopes("dlq:admin")),
 ):
     """Inspect Dead-Letter Queue (DLQ) tasks. Protected by RBAC scope 'dlq:admin'."""
-    if limit <= 0:
-        return {
-            "status": "ok",
-            "requested_by": current_user.user_id,
-            "dlq_count": 0,
-            "items": [],
-        }
-
     client = await resolver.get_client()
     items: List[Dict[str, Any]] = []
+    dlq_count = 0
     used_redis = False
     if client is not None:
         try:
-            raw_items = await client.lrange(DLQ_KEY, 0, limit - 1)
-            used_redis = True
-            for raw in raw_items or []:
-                s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-                try:
-                    items.append(json.loads(s))
-                except Exception:
-                    items.append({"raw": s})
+            raw_len = await client.llen(DLQ_KEY) if hasattr(client, "llen") else None
+            has_real_len = isinstance(raw_len, int) and not isinstance(raw_len, bool)
+            if has_real_len:
+                dlq_count = int(raw_len)
+            if limit > 0:
+                raw_items = await client.lrange(DLQ_KEY, 0, limit - 1)
+                used_redis = True
+                for raw in raw_items or []:
+                    s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                    try:
+                        items.append(json.loads(s))
+                    except Exception:
+                        items.append({"raw": s})
+                if not has_real_len:
+                    dlq_count = len(items)
+            elif has_real_len:
+                used_redis = True
         except Exception:
             used_redis = False
     if not used_redis:
         async with _SHARED_LOCK:
-            items = list(_SHARED_LOCAL_DLQ[:limit])
+            dlq_count = len(_SHARED_LOCAL_DLQ)
+            items = list(_SHARED_LOCAL_DLQ[:limit]) if limit > 0 else []
     return {
         "status": "ok",
         "requested_by": current_user.user_id,
-        "dlq_count": len(items),
+        "dlq_count": dlq_count,
         "items": items,
     }
 
 
 @app.post("/api/v1/cluster/dlq/reprocess", tags=["Security & Administration"])
 async def reprocess_dlq_tasks_protected(
-    max_items: int = 10,
+    max_items: int = Query(default=10, ge=1, le=500),
     current_user: UserRecord = Depends(require_scopes("dlq:admin")),
 ):
-    """Re-enqueue failed DLQ items back into the active worker queue. Protected by 'dlq:admin'."""
+    """Re-enqueue failed DLQ items back into the active worker queue atomically via LPOP. Protected by 'dlq:admin'."""
     client = await resolver.get_client()
     requeued = 0
     skipped_malformed = 0
     used_redis = False
     if client is not None:
         try:
-            idx = 0
-            for _ in range(max(1, max_items)):
-                raw = await client.lindex(DLQ_KEY, idx)
+            raw_len = await client.llen(DLQ_KEY) if hasattr(client, "llen") else None
+            if isinstance(raw_len, int) and not isinstance(raw_len, bool):
+                limit_scans = max(0, int(raw_len))
+                if limit_scans == 0:
+                    used_redis = True
+            else:
+                limit_scans = max_items
+
+            inspected = 0
+            while requeued < max_items and inspected < limit_scans:
+                raw = await client.lpop(DLQ_KEY)
                 used_redis = True
-                if not raw:
+                if raw is None:
                     break
+                inspected += 1
                 s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
                 try:
                     payload = json.loads(s)
                     if not isinstance(payload, dict):
                         raise ValueError("DLQ payload is not a JSON object")
                 except (json.JSONDecodeError, ValueError, TypeError) as parse_err:
-                    logger.warning(f"Skipping malformed DLQ item at index {idx}: {parse_err}")
+                    logger.warning(f"Skipping malformed DLQ item during reprocess: {parse_err}")
                     skipped_malformed += 1
-                    idx += 1
+                    try:
+                        await client.rpush(DLQ_KEY, raw)
+                    except Exception:
+                        pass
                     continue
 
                 payload["attempt"] = 1
@@ -1407,8 +1470,15 @@ async def reprocess_dlq_tasks_protected(
                 payload.pop("moved_to_dlq_at", None)
                 payload["reprocessed_from_dlq"] = True
                 payload["reprocessed_at"] = datetime.now(timezone.utc).isoformat()
-                await client.rpush(TASK_QUEUE_KEY, json.dumps(payload))
-                await client.lrem(DLQ_KEY, 1, raw)
+                try:
+                    await client.rpush(TASK_QUEUE_KEY, json.dumps(payload))
+                except Exception as push_err:
+                    logger.error(f"Failed to push DLQ item to {TASK_QUEUE_KEY} ({push_err}); rolling back to {DLQ_KEY}.")
+                    try:
+                        await client.lpush(DLQ_KEY, raw)
+                    except Exception:
+                        pass
+                    break
                 requeued += 1
         except Exception:
             if not used_redis:
