@@ -52,6 +52,17 @@ var state = {
     query: "",
     loading: false
   },
+  al: {
+    items: [],
+    pendingCount: 0,
+    reviewedCount: 0,
+    totalSamples: 0,
+    grayZone: { min_conf: 0.50, max_conf: 0.75 },
+    statusFilter: "pending",
+    loading: false,
+    error: null,
+    reviewingId: null
+  },
   data: null
 };
 
