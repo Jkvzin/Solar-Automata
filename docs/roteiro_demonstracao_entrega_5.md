@@ -78,14 +78,16 @@ curl -ks -H "X-Correlation-ID: $CORR" https://localhost/api/v1/cluster/status | 
 
 **PowerShell (compatível com Windows PowerShell 5.1):**
 ```powershell
-$opAuth = curl.exe -k -s -X POST https://localhost/api/auth/register `
+$opAuth = (@{ name = "Operador Campo"; email = "op.campo@luminapv.local"; password = "OperatorDemo!2026"; role = "operator" } | ConvertTo-Json -Compress) | `
+  curl.exe -k -s -X POST https://localhost/api/auth/register `
   -H "Content-Type: application/json" `
-  -d '{"name":"Operador Campo","email":"op.campo@luminapv.local","password":"OperatorDemo!2026","role":"operator"}' | ConvertFrom-Json
+  --data-binary "@-" | ConvertFrom-Json
 if (-not $opAuth.access_token) {
   # Fallback caso a conta já exista (HTTP 409 Conflict em reexecuções)
-  $opAuth = curl.exe -k -s -X POST https://localhost/api/auth/login `
+  $opAuth = (@{ email = "op.campo@luminapv.local"; password = "OperatorDemo!2026" } | ConvertTo-Json -Compress) | `
+    curl.exe -k -s -X POST https://localhost/api/auth/login `
     -H "Content-Type: application/json" `
-    -d '{"email":"op.campo@luminapv.local","password":"OperatorDemo!2026"}' | ConvertFrom-Json
+    --data-binary "@-" | ConvertFrom-Json
 }
 $OP_TOKEN = $opAuth.access_token
 
@@ -148,21 +150,23 @@ curl -ks -H "Authorization: Bearer $OP_TOKEN" -H "X-Correlation-ID: $CORR" \
    - No Console Web, abra a aba **Active Learning**, filtre por **PENDENTES**, inspecione o recorte da célula incerta (`P(def)` entre `50%` e `75%`) e clique em **✓ Boa** ou **✕ Defeituosa**.
    - Via CLI (usando token de administrador/engenheiro `$ADM_TOKEN`):
 
-**PowerShell:**
+**PowerShell (compatível com Windows PowerShell 5.1):**
 ```powershell
-$admAuth = curl.exe -k -s -X POST https://localhost/api/auth/login `
+$admAuth = (@{ email = "operador@luminapv.local"; password = "LuminaPV@2026" } | ConvertTo-Json -Compress) | `
+  curl.exe -k -s -X POST https://localhost/api/auth/login `
   -H "Content-Type: application/json" `
-  -d '{"email":"operador@luminapv.local","password":"LuminaPV@2026"}' | ConvertFrom-Json
+  --data-binary "@-" | ConvertFrom-Json
 $ADM_TOKEN = $admAuth.access_token
 
 $alQueue = curl.exe -k -s -H "Authorization: Bearer $ADM_TOKEN" `
   "https://localhost/api/v1/ai/active-learning/queue?review_status=pending&limit=10&include_thumbs=true" | ConvertFrom-Json
 $SAMPLE_ID = $alQueue.items[0].sample_id
 
-curl.exe -k -s -X POST https://localhost/api/v1/ai/active-learning/review `
+(@{ sample_id = $SAMPLE_ID; human_label = "defeituosa" } | ConvertTo-Json -Compress) | `
+  curl.exe -k -s -X POST https://localhost/api/v1/ai/active-learning/review `
   -H "Authorization: Bearer $ADM_TOKEN" `
   -H "Content-Type: application/json" `
-  -d "{`"sample_id`":`"$SAMPLE_ID`",`"human_label`":`"defeituosa`"}"
+  --data-binary "@-"
 
 curl.exe -k -s -H "Authorization: Bearer $ADM_TOKEN" `
   "https://localhost/api/v1/ai/active-learning/queue?review_status=reviewed&limit=10"
@@ -253,9 +257,10 @@ $syncBody = @{ modules = $batchFinal.modules } | ConvertTo-Json -Depth 8 -Compre
 $syncBody | curl.exe -k -s -X POST -H "Authorization: Bearer $OP_TOKEN" -H "Content-Type: application/json" --data-binary "@-" https://localhost/api/v1/user/history/sync
 
 curl.exe -k -s -X POST -H "Authorization: Bearer $OP_TOKEN" https://localhost/api/auth/logout
-$relogin = curl.exe -k -s -X POST https://localhost/api/auth/login `
+$relogin = (@{ email = "op.campo@luminapv.local"; password = "OperatorDemo!2026" } | ConvertTo-Json -Compress) | `
+  curl.exe -k -s -X POST https://localhost/api/auth/login `
   -H "Content-Type: application/json" `
-  -d '{"email":"op.campo@luminapv.local","password":"OperatorDemo!2026"}' | ConvertFrom-Json
+  --data-binary "@-" | ConvertFrom-Json
 curl.exe -k -s -H "Authorization: Bearer $($relogin.access_token)" "https://localhost/api/v1/user/history?limit=20"
 ```
 
