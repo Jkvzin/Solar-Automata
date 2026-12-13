@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
@@ -90,6 +91,7 @@ class TestDelivery5Demo(unittest.TestCase):
             report_file = Path(tmpdir) / "demo_report.json"
             self.assertTrue(report_file.is_file(), "demo_report.json was not generated.")
             report = json.loads(report_file.read_text(encoding="utf-8"))
+            self.assertEqual(report.get("overall_status"), "PASS")
             self.assertTrue(report["correlation_id"].startswith("corr-demo5-"))
             act4 = report["acts"]["act_4_failover"]
             self.assertEqual(act4["completed_modules"], act4["total_modules"])
@@ -118,6 +120,169 @@ class TestDelivery5Demo(unittest.TestCase):
         self.assertIsNotNone(img2)
         self.assertTrue(np.array_equal(img0, img1))
         self.assertTrue(np.array_equal(img0, img2))
+
+    def test_docker_failover_always_restarts_killed_container_on_poll_timeout(self):
+        from scripts import demo_entrega_5
+
+        docker_calls = []
+
+        def fake_docker(args):
+            docker_calls.append(list(args))
+            return (0, "ok", "")
+
+        def fake_resp(status_code, payload):
+            r = MagicMock()
+            r.status_code = status_code
+            r.text = json.dumps(payload)
+            r.json.return_value = payload
+            return r
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, method, path, **kwargs):
+                if path.startswith("/api/v1/health/detailed"):
+                    return fake_resp(200, {"status": "healthy"})
+                if path.startswith("/api/v1/cluster/status"):
+                    leader = "worker-2" if ["kill", "luminapv-node2-worker-1"] in docker_calls else "worker-1"
+                    return fake_resp(200, {"leader_id": leader, "term": 2 if leader == "worker-2" else 1, "total_nodes": 2, "inflight_tasks": 1})
+                if path == "/api/auth/login":
+                    return fake_resp(200, {"access_token": "tok-adm"})
+                if path == "/api/auth/me":
+                    return fake_resp(200, {"user_id": "u1", "email": "op@luminapv.local", "role": "admin"})
+                if path == "/api/auth/register":
+                    return fake_resp(201, {"access_token": "tok-op"})
+                if path.startswith("/api/v1/cluster/election"):
+                    return fake_resp(403, {"detail": "forbidden"})
+                if path == "/api/v1/analyze/bulk":
+                    return fake_resp(202, {"batch_id": "b-docker-1"})
+                if path.startswith("/api/v1/ai/active-learning/queue"):
+                    return fake_resp(200, {"pending_count": 0, "items": []})
+                return fake_resp(200, {})
+
+            def close(self):
+                pass
+
+        act3_done = {
+            "batch_id": "b-docker-1",
+            "total_modules": 5,
+            "completed_modules": 5,
+            "failed_modules": 0,
+            "status": "COMPLETED",
+            "modules": [
+                {"filename": f, "rows": 6, "cols": 10, "total_cells": 60, "defective_cells_count": 0, "module_damage_percentage": 0.0, "status": "PASS", "cells": []}
+                for f in demo_entrega_5.DEFAULT_SAMPLE_FILES
+            ],
+        }
+
+        poll_calls = {"count": 0}
+
+        def fake_poll(client, batch_id, headers, timeout_s=120.0):
+            poll_calls["count"] += 1
+            if poll_calls["count"] == 1:
+                return act3_done
+            raise TimeoutError("Simulated polling timeout during failover")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = demo_entrega_5.parse_args(["--simulate-failover", "--output-dir", tmpdir])
+            with (
+                patch.object(demo_entrega_5, "HttpClusterClient", _FakeClient),
+                patch.object(demo_entrega_5, "_run_docker_command", side_effect=fake_docker),
+                patch.object(demo_entrega_5, "_poll_batch_http", side_effect=fake_poll),
+                patch.object(demo_entrega_5.time, "sleep", return_value=None),
+            ):
+                with self.assertRaises(TimeoutError):
+                    demo_entrega_5.run_demo(args)
+
+        self.assertIn(["kill", "luminapv-node2-worker-1"], docker_calls)
+        self.assertIn(["start", "luminapv-node2-worker-1"], docker_calls)
+
+    def test_active_learning_curation_transition_and_404_fallback(self):
+        from scripts import demo_entrega_5
+
+        def fake_resp(status_code, payload):
+            r = MagicMock()
+            r.status_code = status_code
+            r.text = json.dumps(payload)
+            r.json.return_value = payload
+            return r
+
+        for review_status_code in (200, 404):
+            with self.subTest(review_status_code=review_status_code):
+                reviewed_items = []
+
+                class _FakeAlClient:
+                    def __init__(self, *args, **kwargs):
+                        pass
+
+                    def request(self, method, path, **kwargs):
+                        if path.startswith("/api/v1/health/detailed"):
+                            return fake_resp(200, {"status": "healthy"})
+                        if path.startswith("/api/v1/cluster/status"):
+                            return fake_resp(200, {"leader_id": "worker-1", "term": 1, "total_nodes": 2})
+                        if path == "/api/auth/login":
+                            return fake_resp(200, {"access_token": "tok-adm"})
+                        if path == "/api/auth/me":
+                            return fake_resp(200, {"user_id": "u1", "email": "op@luminapv.local", "role": "admin"})
+                        if path == "/api/auth/register":
+                            return fake_resp(201, {"access_token": "tok-op"})
+                        if path.startswith("/api/v1/cluster/election"):
+                            return fake_resp(403, {"detail": "forbidden"})
+                        if path == "/api/v1/analyze/bulk":
+                            return fake_resp(202, {"batch_id": "b-al-1"})
+                        if path.startswith("/api/v1/ai/active-learning/queue") and "review_status=pending" in path:
+                            return fake_resp(200, {"pending_count": 1, "items": [{"sample_id": "al-samp-1"}]})
+                        if path == "/api/v1/ai/active-learning/review":
+                            if review_status_code == 200:
+                                reviewed_items.append({"sample_id": "al-samp-1", "review_status": "reviewed"})
+                                return fake_resp(200, {"status": "reviewed"})
+                            return fake_resp(404, {"detail": "Not Found"})
+                        if path.startswith("/api/v1/ai/active-learning/queue") and "review_status=reviewed" in path:
+                            return fake_resp(200, {"reviewed_count": len(reviewed_items), "items": reviewed_items})
+                        if path == "/api/v1/user/history/sync":
+                            return fake_resp(200, {"status": "ok"})
+                        if path == "/api/auth/logout":
+                            return fake_resp(200, {"status": "logged_out"})
+                        if path.startswith("/api/v1/user/history"):
+                            return fake_resp(200, {"total": 5, "items": []})
+                        if path.startswith("/api/v1/logs/recent"):
+                            return fake_resp(200, {"total": 2, "items": []})
+                        return fake_resp(200, {})
+
+                    def close(self):
+                        pass
+
+                act_done = {
+                    "batch_id": "b-al-1",
+                    "total_modules": 5,
+                    "completed_modules": 5,
+                    "failed_modules": 0,
+                    "status": "COMPLETED",
+                    "modules": [
+                        {"filename": f, "rows": 6, "cols": 10, "total_cells": 60, "defective_cells_count": 0, "module_damage_percentage": 0.0, "status": "PASS", "cells": []}
+                        for f in demo_entrega_5.DEFAULT_SAMPLE_FILES
+                    ],
+                }
+                act4_done = {**act_done, "total_modules": 6, "completed_modules": 6}
+                polls = iter([act_done, act4_done])
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    args = demo_entrega_5.parse_args(["--output-dir", tmpdir])
+                    with (
+                        patch.object(demo_entrega_5, "HttpClusterClient", _FakeAlClient),
+                        patch.object(demo_entrega_5, "_poll_batch_http", side_effect=lambda *a, **kw: next(polls)),
+                    ):
+                        rep = demo_entrega_5.run_demo(args)
+
+                self.assertEqual(rep["overall_status"], "PASS")
+                al = rep["acts"]["act_3_inspection"]["active_learning"]
+                if review_status_code == 200:
+                    self.assertEqual(al["review_status"], "reviewed")
+                    self.assertTrue(al["verified_transition"])
+                else:
+                    self.assertEqual(al["review_status"], "pending_issue_49_pr57")
+                    self.assertFalse(al["verified_transition"])
 
 
 if __name__ == "__main__":

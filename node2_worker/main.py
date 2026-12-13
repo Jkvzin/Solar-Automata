@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 import redis.asyncio as aioredis
 
 from cv_engine import (
@@ -107,6 +108,44 @@ LEADER_KEY = "luminapv:leader"
 LEADER_TERM_KEY = "luminapv:leader:term"
 LEADER_LEASE_TTL_SECONDS = int(os.getenv("LEADER_LEASE_TTL_SECONDS", "8"))
 ELECTION_CHECK_INTERVAL_SECONDS = float(os.getenv("ELECTION_CHECK_INTERVAL_SECONDS", "2.0"))
+
+_LUA_RENEW_LEADER = """
+local raw = redis.call("GET", KEYS[1])
+if not raw then
+    return 0
+end
+local ok, parsed = pcall(cjson.decode, raw)
+if not ok or type(parsed) ~= "table" then
+    return 0
+end
+if tostring(parsed["leader_id"] or "") == ARGV[1] and tonumber(parsed["term"] or -1) == tonumber(ARGV[2]) then
+    redis.call("SET", KEYS[1], ARGV[3], "EX", tonumber(ARGV[4]))
+    return 1
+end
+return 0
+"""
+
+_LUA_STEP_DOWN_LEADER = """
+local raw = redis.call("GET", KEYS[1])
+if not raw then
+    return 0
+end
+local ok, parsed = pcall(cjson.decode, raw)
+if ok and type(parsed) == "table" then
+    if tostring(parsed["leader_id"] or "") == ARGV[1] then
+        if ARGV[2] == "" or tonumber(parsed["term"] or -1) == tonumber(ARGV[2]) then
+            redis.call("DEL", KEYS[1])
+            return 1
+        end
+    end
+    return 0
+end
+if raw == ARGV[1] then
+    redis.call("DEL", KEYS[1])
+    return 1
+end
+return 0
+"""
 
 AWS_INGESTION_ENABLED = os.getenv("AWS_INGESTION_ENABLED", "false").lower() in ("true", "1", "yes")
 AWS_REGION = os.getenv("AWS_DEFAULT_REGION", os.getenv("AWS_REGION", "us-east-2"))
@@ -309,7 +348,7 @@ class DistributedResultReplicator:
 
         # 1. Atualiza réplica local em memória (garantindo Read-Your-Writes local imediato)
         _LOCAL_REPLICA_STORE[content_key] = payload_dict
-        if result.content_sha256:
+        if use_yolo and result.content_sha256:
             _LOCAL_REPLICA_STORE[result.content_sha256] = payload_dict
 
         # 2. Propaga para o store distribuído Redis (Primary-Backup store compartilhado)
@@ -322,11 +361,12 @@ class DistributedResultReplicator:
                     ex=REPLICA_TTL_SECONDS
                 )
                 if result.content_sha256:
-                    await client.set(
-                        f"{REPLICA_KEY_PREFIX}:{result.content_sha256}",
-                        json.dumps(payload_dict),
-                        ex=REPLICA_TTL_SECONDS
-                    )
+                    if use_yolo:
+                        await client.set(
+                            f"{REPLICA_KEY_PREFIX}:{result.content_sha256}",
+                            json.dumps(payload_dict),
+                            ex=REPLICA_TTL_SECONDS
+                        )
                     await client.sadd(REPLICA_INDEX_KEY, result.content_sha256)
                 if result.model_sha256:
                     await client.set(MODEL_HASH_KEY, result.model_sha256)
@@ -362,7 +402,8 @@ class DistributedResultReplicator:
                     raw_data = json.loads(cached_str)
                     # Sincroniza réplica local (Consistência Eventual)
                     _LOCAL_REPLICA_STORE[content_key] = raw_data
-                    _LOCAL_REPLICA_STORE[content_sha256] = raw_data
+                    if use_yolo:
+                        _LOCAL_REPLICA_STORE[content_sha256] = raw_data
             except Exception:
                 raw_data = None
 
@@ -405,29 +446,54 @@ class DistributedResultReplicator:
         self.cache_hits += 1
         return result_obj
 
-    async def get_replica_by_sha256(self, content_sha256: str) -> Optional[Dict[str, Any]]:
+    async def get_replica_by_sha256(
+        self,
+        content_sha256: str,
+        use_yolo: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         Recupera uma réplica específica pelo seu hash SHA-256 de conteúdo,
         validando model_sha256 para evitar servir inferências obsoletas (model drift).
+        Quando use_yolo é informado, consulta prioritariamente a chave qualificada `:yolo=<0|1>`.
         """
         current_model_hash = get_model_sha256()
+        if use_yolo is True:
+            lookup_keys = [f"{content_sha256}:yolo=1", content_sha256]
+        elif use_yolo is False:
+            lookup_keys = [f"{content_sha256}:yolo=0"]
+        else:
+            lookup_keys = [
+                content_sha256,
+                f"{content_sha256}:yolo=1",
+                f"{content_sha256}:yolo=0",
+            ]
         data: Optional[Dict[str, Any]] = None
+        matched_key: Optional[str] = None
         client = self.registry.redis_client
         if client is not None:
-            try:
-                raw = await client.get(f"{REPLICA_KEY_PREFIX}:{content_sha256}")
-                if raw:
-                    data = json.loads(raw)
-                    _LOCAL_REPLICA_STORE[content_sha256] = data
-            except Exception:
-                pass
+            for lk in lookup_keys:
+                try:
+                    raw = await client.get(f"{REPLICA_KEY_PREFIX}:{lk}")
+                    if raw:
+                        data = json.loads(raw)
+                        _LOCAL_REPLICA_STORE[lk] = data
+                        matched_key = lk
+                        break
+                except Exception:
+                    pass
         if data is None:
-            data = _LOCAL_REPLICA_STORE.get(content_sha256)
+            for lk in lookup_keys:
+                candidate = _LOCAL_REPLICA_STORE.get(lk)
+                if isinstance(candidate, dict):
+                    data = candidate
+                    matched_key = lk
+                    break
         if not isinstance(data, dict):
             return None
         cached_model_hash = data.get("model_sha256")
         if cached_model_hash and cached_model_hash != current_model_hash:
-            _LOCAL_REPLICA_STORE.pop(content_sha256, None)
+            if matched_key:
+                _LOCAL_REPLICA_STORE.pop(matched_key, None)
             return None
         return data
 
@@ -439,9 +505,9 @@ class DistributedResultReplicator:
         """
         local_hash = get_model_sha256()
         cluster_model_hash = local_hash
-        replicated_keys: List[str] = [
-            k for k in _LOCAL_REPLICA_STORE.keys() if ":yolo=" not in k
-        ]
+        replicated_keys: List[str] = sorted(
+            {k.split(":yolo=", 1)[0] for k in _LOCAL_REPLICA_STORE.keys()}
+        )
 
         client = self.registry.redis_client
         if client is not None:
@@ -453,16 +519,22 @@ class DistributedResultReplicator:
                 if members:
                     valid_members: List[str] = []
                     for member in members:
-                        exists = await client.exists(f"{REPLICA_KEY_PREFIX}:{member}")
+                        exists = (
+                            await client.exists(f"{REPLICA_KEY_PREFIX}:{member}")
+                            or await client.exists(f"{REPLICA_KEY_PREFIX}:{member}:yolo=1")
+                            or await client.exists(f"{REPLICA_KEY_PREFIX}:{member}:yolo=0")
+                        )
                         if exists:
                             valid_members.append(member)
                         else:
                             await client.srem(REPLICA_INDEX_KEY, member)
                             _LOCAL_REPLICA_STORE.pop(member, None)
-                    replicated_keys = [
-                        k for k in _LOCAL_REPLICA_STORE.keys() if ":yolo=" not in k
-                    ]
-                    replicated_keys = sorted(list(set(replicated_keys) | set(valid_members)))
+                            _LOCAL_REPLICA_STORE.pop(f"{member}:yolo=1", None)
+                            _LOCAL_REPLICA_STORE.pop(f"{member}:yolo=0", None)
+                    replicated_keys = sorted(
+                        {k.split(":yolo=", 1)[0] for k in _LOCAL_REPLICA_STORE.keys()}
+                        | set(valid_members)
+                    )
             except Exception:
                 pass
 
@@ -500,6 +572,7 @@ class LeaderElectionManager:
         self.term: int = 1
         self.leader_id: Optional[str] = None
         self.lease_ttl: int = LEADER_LEASE_TTL_SECONDS
+        self._held_lease_term: Optional[int] = None
         self._task: Optional[asyncio.Task] = None
         self.elected_at: Optional[str] = None
 
@@ -513,50 +586,114 @@ class LeaderElectionManager:
 
         if client is not None:
             try:
-                # 1. Recupera o termo atual
-                raw_term = await client.get(LEADER_TERM_KEY)
-                if raw_term:
-                    self.term = max(self.term, int(raw_term))
-
-                # 2. Verifica se já existe um líder com lease válido
+                # 1. Verifica primeiro se já existe um líder com lease válido em LEADER_KEY
+                # (não sobrescrever self.term com LEADER_TERM_KEY enquanto o nó detém o lease,
+                # pois disputas concorrentes que perderam SET NX podem ter incrementado LEADER_TERM_KEY).
                 raw_leader = await client.get(LEADER_KEY)
 
                 if raw_leader:
+                    leader_str = (
+                        raw_leader.decode("utf-8")
+                        if isinstance(raw_leader, (bytes, bytearray))
+                        else str(raw_leader)
+                    )
                     current_leader_id = None
+                    leader_term: Optional[int] = None
                     try:
-                        leader_dict = json.loads(raw_leader)
-                        current_leader_id = leader_dict.get("leader_id")
-                        if "term" in leader_dict:
-                            self.term = max(self.term, int(leader_dict["term"]))
+                        leader_dict = json.loads(leader_str)
+                        if isinstance(leader_dict, dict):
+                            current_leader_id = leader_dict.get("leader_id")
+                            if "term" in leader_dict:
+                                leader_term = int(leader_dict["term"])
+                        else:
+                            current_leader_id = leader_str
                     except Exception:
-                        current_leader_id = raw_leader
+                        current_leader_id = leader_str
 
                     self.leader_id = current_leader_id
 
                     if current_leader_id == self.node_id:
-                        # Este nó é o líder: renova o lease no Redis
-                        self.role = "LEADER"
+                        expected_term = (
+                            self._held_lease_term
+                            if self._held_lease_term is not None
+                            else (leader_term if leader_term is not None else self.term)
+                        )
+                        self.term = expected_term
+                        # Este nó é o líder: renova o lease no Redis atomicamente via Lua (compare-and-renew)
                         renew_payload = json.dumps({
                             "leader_id": self.node_id,
                             "dns_name": self.registry.dns_name,
                             "endpoint": f"http://{self.registry.dns_name}:{self.registry.port}",
-                            "term": self.term,
+                            "term": expected_term,
                             "renewed_at": now_iso,
                         })
-                        await client.set(LEADER_KEY, renew_payload, ex=self.lease_ttl)
+                        renewed_via_lua: Optional[int] = None
+                        if hasattr(client, "eval"):
+                            try:
+                                lua_res = await client.eval(
+                                    _LUA_RENEW_LEADER,
+                                    1,
+                                    LEADER_KEY,
+                                    self.node_id,
+                                    str(expected_term),
+                                    renew_payload,
+                                    str(self.lease_ttl),
+                                )
+                                if isinstance(lua_res, int) and not isinstance(lua_res, bool):
+                                    renewed_via_lua = lua_res
+                            except Exception as lua_err:
+                                logger.debug(f"[{self.node_id}] Lua leader renew fallback: {lua_err}")
+
+                        if renewed_via_lua is not None:
+                            if renewed_via_lua == 1:
+                                self.role = "LEADER"
+                                self._held_lease_term = expected_term
+                            else:
+                                self.role = "FOLLOWER"
+                                self._held_lease_term = None
+                                winner_raw = await client.get(LEADER_KEY)
+                                if winner_raw:
+                                    winner_str = (
+                                        winner_raw.decode("utf-8")
+                                        if isinstance(winner_raw, (bytes, bytearray))
+                                        else str(winner_raw)
+                                    )
+                                    try:
+                                        w_dict = json.loads(winner_str)
+                                        self.leader_id = w_dict.get("leader_id")
+                                        if "term" in w_dict:
+                                            self.term = max(self.term, int(w_dict["term"]))
+                                    except Exception:
+                                        self.leader_id = winner_str
+                                else:
+                                    self.leader_id = None
+                                raw_term = await client.get(LEADER_TERM_KEY)
+                                if raw_term:
+                                    self.term = max(self.term, int(raw_term))
+                        else:
+                            await client.set(LEADER_KEY, renew_payload, ex=self.lease_ttl)
+                            self.role = "LEADER"
+                            self._held_lease_term = expected_term
                     else:
-                        # Outro worker detém o lease: manter-se como seguidor
+                        # Outro worker detém o lease: manter-se como seguidor e sincronizar termo
                         self.role = "FOLLOWER"
+                        self._held_lease_term = None
+                        if leader_term is not None:
+                            self.term = max(self.term, leader_term)
+                        raw_term = await client.get(LEADER_TERM_KEY)
+                        if raw_term:
+                            self.term = max(self.term, int(raw_term))
                 else:
                     # Nenhum líder ativo (primeiro boot ou líder anterior caiu):
                     # Disputa atômica do lease com NX
-                    new_term = await client.incr(LEADER_TERM_KEY)
-                    self.term = int(new_term)
+                    self._held_lease_term = None
+                    new_term = int(await client.incr(LEADER_TERM_KEY))
+                    self.term = new_term
                     candidate_payload = json.dumps({
                         "leader_id": self.node_id,
                         "dns_name": self.registry.dns_name,
                         "endpoint": f"http://{self.registry.dns_name}:{self.registry.port}",
-                        "term": self.term,
+                        "term": new_term,
                         "elected_at": now_iso,
                     })
 
@@ -570,6 +707,7 @@ class LeaderElectionManager:
                     if acquired:
                         self.role = "LEADER"
                         self.leader_id = self.node_id
+                        self._held_lease_term = new_term
                         self.elected_at = now_iso
                         emit_event(
                             logger,
@@ -581,12 +719,21 @@ class LeaderElectionManager:
                         )
                     else:
                         self.role = "FOLLOWER"
+                        self._held_lease_term = None
                         winner_raw = await client.get(LEADER_KEY)
                         if winner_raw:
+                            winner_str = (
+                                winner_raw.decode("utf-8")
+                                if isinstance(winner_raw, (bytes, bytearray))
+                                else str(winner_raw)
+                            )
                             try:
-                                self.leader_id = json.loads(winner_raw).get("leader_id")
+                                w_dict = json.loads(winner_str)
+                                self.leader_id = w_dict.get("leader_id") if isinstance(w_dict, dict) else winner_str
+                                if isinstance(w_dict, dict) and "term" in w_dict:
+                                    self.term = max(self.term, int(w_dict["term"]))
                             except Exception:
-                                self.leader_id = winner_raw
+                                self.leader_id = winner_str
             except Exception as exc:
                 logger.debug(f"Redis indisponível na eleição ({exc}); operando em fallback de líder.")
                 self._fallback_elect_or_renew(now_ts, now_iso)
@@ -609,9 +756,11 @@ class LeaderElectionManager:
             self.term = _LOCAL_LEADER_STATE.get("term", 1)
             if curr_leader == self.node_id:
                 self.role = "LEADER"
+                self._held_lease_term = self.term
                 _LOCAL_LEADER_STATE["lease_expires_at"] = now_ts + self.lease_ttl
             else:
                 self.role = "FOLLOWER"
+                self._held_lease_term = None
         else:
             _LOCAL_LEADER_STATE["term"] = _LOCAL_LEADER_STATE.get("term", 0) + 1
             _LOCAL_LEADER_STATE["leader_id"] = self.node_id
@@ -619,26 +768,65 @@ class LeaderElectionManager:
             self.role = "LEADER"
             self.leader_id = self.node_id
             self.term = _LOCAL_LEADER_STATE["term"]
+            self._held_lease_term = self.term
             self.elected_at = now_iso
 
     async def step_down(self) -> Dict[str, Any]:
         """
         Renuncia voluntariamente à liderança para permitir simulação de failover e reeleição.
+        Usa Lua compare-and-delete (ou comparação exata no fallback) para nunca apagar lease de outro nó.
         """
         was_leader = (self.role == "LEADER")
+        step_term = self._held_lease_term if self._held_lease_term is not None else self.term
         client = self.registry.redis_client
         if client is not None:
             try:
-                curr = await client.get(LEADER_KEY)
-                if curr and self.node_id in str(curr):
-                    await client.delete(LEADER_KEY)
+                stepped_via_lua: Optional[int] = None
+                if hasattr(client, "eval"):
+                    try:
+                        lua_res = await client.eval(
+                            _LUA_STEP_DOWN_LEADER,
+                            1,
+                            LEADER_KEY,
+                            self.node_id,
+                            str(step_term),
+                        )
+                        if isinstance(lua_res, int) and not isinstance(lua_res, bool):
+                            stepped_via_lua = lua_res
+                    except Exception as lua_err:
+                        logger.debug(f"[{self.node_id}] Lua step_down fallback: {lua_err}")
+
+                if stepped_via_lua is None:
+                    curr = await client.get(LEADER_KEY)
+                    if curr:
+                        curr_str = (
+                            curr.decode("utf-8")
+                            if isinstance(curr, (bytes, bytearray))
+                            else str(curr)
+                        )
+                        curr_leader_id: Optional[str] = None
+                        curr_term: Optional[int] = None
+                        try:
+                            parsed = json.loads(curr_str)
+                            if isinstance(parsed, dict):
+                                curr_leader_id = parsed.get("leader_id")
+                                if "term" in parsed:
+                                    curr_term = int(parsed["term"])
+                        except Exception:
+                            curr_leader_id = curr_str.strip()
+
+                        if curr_leader_id == self.node_id and (curr_term is None or curr_term == step_term):
+                            await client.delete(LEADER_KEY)
             except Exception as e:
                 logger.warning(f"Erro ao liberar lease no step_down: {e}")
 
-        _LOCAL_LEADER_STATE["leader_id"] = None
-        _LOCAL_LEADER_STATE["lease_expires_at"] = 0.0
+        if _LOCAL_LEADER_STATE.get("leader_id") == self.node_id:
+            _LOCAL_LEADER_STATE["leader_id"] = None
+            _LOCAL_LEADER_STATE["lease_expires_at"] = 0.0
         self.role = "FOLLOWER"
-        self.leader_id = None
+        self._held_lease_term = None
+        if self.leader_id == self.node_id:
+            self.leader_id = None
         emit_event(
             logger,
             "WARN" if was_leader else "INFO",
@@ -893,11 +1081,14 @@ async def get_replicas_stats():
 
 
 @app.get("/api/v1/replicas/{content_sha256}", tags=["Replication & Consistency"])
-async def get_replicated_module(content_sha256: str):
+async def get_replicated_module(
+    content_sha256: str,
+    use_yolo: Optional[bool] = Query(default=None),
+):
     """
     Recupera um resultado de inspeção replicado a partir do hash SHA-256 da imagem.
     """
-    replica = await replicator.get_replica_by_sha256(content_sha256)
+    replica = await replicator.get_replica_by_sha256(content_sha256, use_yolo=use_yolo)
     if replica is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -906,11 +1097,18 @@ async def get_replicated_module(content_sha256: str):
     return replica
 
 
+class ActiveLearningReviewRequest(BaseModel):
+    sample_id: str
+    human_label: str
+    reviewed_by: Optional[str] = None
+
+
 @app.get("/api/v1/ai/active-learning/queue", tags=["AI & Active Learning"])
 async def get_active_learning_queue(
     review_status: Optional[str] = Query("pending", description="Filtrar por status: pending, reviewed, approved, curated ou all"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    include_thumbs: bool = Query(False, description="Quando true, anexa miniatura base64 PNG de cada crop"),
 ):
     """
     Lista amostras de células isoladas na zona cinzenta (0.50 <= P(defeituosa) <= 0.75)
@@ -922,7 +1120,31 @@ async def get_active_learning_queue(
         limit=limit,
         offset=offset,
         flush_pending=False,
+        include_thumbs=include_thumbs,
     )
+
+
+@app.post("/api/v1/ai/active-learning/review", tags=["AI & Active Learning"])
+async def review_active_learning_sample(payload: ActiveLearningReviewRequest):
+    """
+    Registra a curadoria humana ('boa' ou 'defeituosa') para uma amostra da fila Active Learning.
+    """
+    try:
+        updated = await asyncio.to_thread(
+            active_learning_collector.review_sample,
+            payload.sample_id,
+            payload.human_label,
+            payload.reviewed_by,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Amostra Active Learning '{payload.sample_id}' não encontrada.",
+        )
+    return {"status": "reviewed", "item": updated}
 
 
 @app.post(

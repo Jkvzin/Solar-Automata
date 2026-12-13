@@ -185,6 +185,7 @@
         <button type="button" role="tab" id="tab-dist" aria-selected="false" aria-controls="dockDist" data-tab="dist">Distribuição de defeitos</button>
         <button type="button" role="tab" id="tab-topology" aria-selected="false" aria-controls="dockTopology" data-tab="topology">Topologia do cluster</button>
         <button type="button" role="tab" id="tab-obs" aria-selected="false" aria-controls="dockObs" data-tab="obs">Monitoramento</button>
+        <button type="button" role="tab" id="tab-al" aria-selected="false" aria-controls="dockAl" data-tab="al">Active Learning <span class="tab-badge mono" id="alTabCount">0</span></button>
         <button type="button" role="tab" id="tab-history" aria-selected="false" aria-controls="dockHistory" data-tab="history">Histórico <span class="tab-badge mono" id="historyTabCount">0</span></button>
         <button type="button" role="tab" id="tab-log" aria-selected="false" aria-controls="dockLog" data-tab="log">Log do lote</button>
       </div>
@@ -303,6 +304,22 @@
           </div>
         </div>
       </div>
+      <div id="dockAl" role="tabpanel" aria-labelledby="tab-al" hidden>
+        <div class="al-panel" id="alPanel">
+          <div class="al-toolbar">
+            <span class="sec-label" id="alStatusLabel">Active Learning · Zona Cinzenta (50%–75%)</span>
+            <span class="mono al-stats" id="alStatsBadge">Pendentes: -- · Revisadas: --</span>
+            <span class="spacer"></span>
+            <div class="seg" role="group" aria-label="Filtrar fila de Active Learning">
+              <button type="button" data-al-status="pending" aria-pressed="true">PENDENTES</button>
+              <button type="button" data-al-status="reviewed" aria-pressed="false">REVISADAS</button>
+              <button type="button" data-al-status="all" aria-pressed="false">TODAS</button>
+            </div>
+            <button type="button" class="btn" id="alRefreshBtn" title="Recarregar células incertas dos workers">Atualizar</button>
+          </div>
+          <div class="al-grid" id="alGrid" role="list" aria-label="Fila de curadoria humana de células incertas"></div>
+        </div>
+      </div>
     </div>
   </section>
 </main>
@@ -382,6 +399,7 @@
             Entrar com Google
           </button>
         </div>
+        <p class="oauth-hint" id="oauthStatusHint" hidden></p>
       </div>
     </form>
   </div>

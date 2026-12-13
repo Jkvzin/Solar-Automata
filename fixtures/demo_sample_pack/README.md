@@ -23,3 +23,11 @@ python fixtures/demo_sample_pack/generate_sample_pack.py
 ```bash
 python test_panel.py --image fixtures/demo_sample_pack/02_module_6x12_fail_multicrack.png --output resultado_painel_demo.png
 ```
+
+## Validação Combinada com Painel Real (`demo_entrega_5.py`)
+
+O pacote curado mantém as `5` amostras determinísticas em `manifest.json`. Para incluir também um painel real PVEL/EL durante a demonstração do Ato 3, passe `--include-real-panel` (ou `--real-panel <caminho>`):
+
+```bash
+python scripts/demo_entrega_5.py --no-docker --simulate-failover --include-real-panel --output-dir demo_outputs
+```

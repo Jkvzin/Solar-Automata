@@ -189,10 +189,18 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(d2["content_sha256"], content_hash)
         self.assertEqual(d2["filename"], "scan_02.png")
 
-        # Verify GET /api/v1/replicas/{content_sha256}
+        # Verify GET /api/v1/replicas/{content_sha256} (generic lookup + strict use_yolo isolation)
         replica_resp = self.worker_client.get(f"/api/v1/replicas/{content_hash}")
         self.assertEqual(replica_resp.status_code, 200)
         self.assertEqual(replica_resp.json()["content_sha256"], content_hash)
+        self.assertEqual(
+            self.worker_client.get(f"/api/v1/replicas/{content_hash}?use_yolo=false").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.worker_client.get(f"/api/v1/replicas/{content_hash}?use_yolo=true").status_code,
+            404,
+        )
 
         # Verify GET /api/v1/replicas/stats
         stats_resp = self.worker_client.get("/api/v1/replicas/stats")
@@ -2220,7 +2228,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=None)):
                 r0 = self.gateway_client.get("/api/v1/cluster/dlq?limit=0", headers=adm_hdr)
                 self.assertEqual(r0.status_code, 200)
-                self.assertEqual(r0.json()["dlq_count"], 0)
+                self.assertEqual(r0.json()["dlq_count"], 2)
                 self.assertEqual(r0.json()["items"], [])
 
                 r2 = self.gateway_client.get("/api/v1/cluster/dlq?limit=2", headers=adm_hdr)
@@ -2235,25 +2243,35 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             requeued_payloads = []
             mock_redis = AsyncMock()
 
-            async def fake_lindex(key, idx):
-                if key == "luminapv:queue:dlq" and 0 <= idx < len(dlq_items):
-                    return dlq_items[idx]
+            async def fake_llen(key):
+                if key == "luminapv:queue:dlq":
+                    return len(dlq_items)
+                return 0
+
+            async def fake_lpop(key):
+                if key == "luminapv:queue:dlq" and dlq_items:
+                    return dlq_items.pop(0)
                 return None
 
             async def fake_rpush(key, val):
                 if key == "luminapv:queue:tasks":
                     requeued_payloads.append(json.loads(val))
-                return len(requeued_payloads)
-
-            async def fake_lrem(key, count, val):
-                if key == "luminapv:queue:dlq" and val in dlq_items:
-                    dlq_items.remove(val)
-                    return 1
+                    return len(requeued_payloads)
+                if key == "luminapv:queue:dlq":
+                    dlq_items.append(val)
+                    return len(dlq_items)
                 return 0
 
-            mock_redis.lindex.side_effect = fake_lindex
+            async def fake_lpush(key, val):
+                if key == "luminapv:queue:dlq":
+                    dlq_items.insert(0, val)
+                    return len(dlq_items)
+                return 0
+
+            mock_redis.llen.side_effect = fake_llen
+            mock_redis.lpop.side_effect = fake_lpop
             mock_redis.rpush.side_effect = fake_rpush
-            mock_redis.lrem.side_effect = fake_lrem
+            mock_redis.lpush.side_effect = fake_lpush
 
             with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=mock_redis)):
                 rep = self.gateway_client.post("/api/v1/cluster/dlq/reprocess?max_items=5", headers=adm_hdr)
@@ -2680,25 +2698,35 @@ class TestDistributedAPIIntegration(unittest.TestCase):
 
         mock_redis = AsyncMock()
 
-        async def fake_lindex(key, idx):
-            if key == "luminapv:queue:dlq" and 0 <= idx < len(dlq_items):
-                return dlq_items[idx]
+        async def fake_llen(key):
+            if key == "luminapv:queue:dlq":
+                return len(dlq_items)
+            return 0
+
+        async def fake_lpop(key):
+            if key == "luminapv:queue:dlq" and dlq_items:
+                return dlq_items.pop(0)
             return None
 
         async def fake_rpush(key, val):
             if key == "luminapv:queue:tasks":
                 queued_tasks.append(json.loads(val))
-            return len(queued_tasks)
-
-        async def fake_lrem(key, count, val):
-            if key == "luminapv:queue:dlq" and val in dlq_items:
-                dlq_items.remove(val)
-                return 1
+                return len(queued_tasks)
+            if key == "luminapv:queue:dlq":
+                dlq_items.append(val)
+                return len(dlq_items)
             return 0
 
-        mock_redis.lindex.side_effect = fake_lindex
+        async def fake_lpush(key, val):
+            if key == "luminapv:queue:dlq":
+                dlq_items.insert(0, val)
+                return len(dlq_items)
+            return 0
+
+        mock_redis.llen.side_effect = fake_llen
+        mock_redis.lpop.side_effect = fake_lpop
         mock_redis.rpush.side_effect = fake_rpush
-        mock_redis.lrem.side_effect = fake_lrem
+        mock_redis.lpush.side_effect = fake_lpush
 
         adm_tok, _ = self._register_or_login("DLQ Poison Admin", "dlq.poison@luminapv.local", "admin")
         with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=mock_redis)):
@@ -2733,19 +2761,61 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         import io
         import time
 
-        # 0. OAuth mock must be disabled by default and mock_* bypass rejected
-        def_auth = self.gateway_client.get(
-            "/api/v1/auth/oauth/github/authorize",
-            params={"mock_email": "attacker@luminapv.local", "mock_role": "admin"},
-        )
-        self.assertEqual(def_auth.status_code, 200)
-        self.assertFalse(def_auth.json()["mock_enabled"])
-        self.assertIsNone(def_auth.json()["mock_callback_url"])
-        blocked_mock_cb = self.gateway_client.get(
+        # 0. Unconfigured OAuth providers fail-fast with 503 on /authorize, and mock_* bypass is blocked even with credentials
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "",
+            "GITHUB_CLIENT_SECRET": "",
+            "GOOGLE_CLIENT_ID": "",
+            "GOOGLE_CLIENT_SECRET": "",
+        }):
+            unconf_gh = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/authorize",
+                params={"mock_email": "attacker@luminapv.local", "mock_role": "admin"},
+            )
+            self.assertEqual(unconf_gh.status_code, 503)
+            self.assertIn("GITHUB_CLIENT_ID", unconf_gh.json().get("detail", ""))
+            unconf_gg = self.gateway_client.get("/api/v1/auth/oauth/google/authorize")
+            self.assertEqual(unconf_gg.status_code, 503)
+            self.assertIn("GOOGLE_CLIENT_ID", unconf_gg.json().get("detail", ""))
+
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "Iv1.realgithubclient",
+            "GITHUB_CLIENT_SECRET": "sec-gh-real",
+        }):
+            def_auth = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/authorize",
+                params={"mock_email": "attacker@luminapv.local", "mock_role": "admin"},
+            )
+            self.assertEqual(def_auth.status_code, 200)
+            self.assertFalse(def_auth.json()["mock_enabled"])
+            self.assertIsNone(def_auth.json()["mock_callback_url"])
+
+            class _RejectMockCodeClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *args):
+                    return False
+                async def post(self, url, **kwargs):
+                    return unittest.mock.MagicMock(status_code=400, json=lambda: {"error": "bad_verification_code"})
+
+            with patch("node1_gateway.auth.httpx.AsyncClient", _RejectMockCodeClient):
+                blocked_mock_cb = self.gateway_client.get(
+                    "/api/v1/auth/oauth/github/callback",
+                    params={"code": "mock_bypass_123", "state": def_auth.json()["state"]},
+                )
+                self.assertEqual(blocked_mock_cb.status_code, 502)
+
+            # Without secret, callback also fails with 503 instead of accepting mock_* code
+            auth2 = self.gateway_client.get("/api/v1/auth/oauth/github/authorize").json()
+        blocked_no_secret_cb = self.gateway_client.get(
             "/api/v1/auth/oauth/github/callback",
-            params={"code": "mock_bypass_123", "state": def_auth.json()["state"]},
+            params={"code": "mock_bypass_123", "state": auth2["state"]},
         )
-        self.assertEqual(blocked_mock_cb.status_code, 503)
+        self.assertEqual(blocked_no_secret_cb.status_code, 503)
 
         # 1. GitHub OAuth authorize -> callback (explicitly enabling mock mode for test)
         with patch.dict(os.environ, {"OAUTH_MOCK_ENABLED": "true"}):
@@ -2829,7 +2899,11 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             self.assertEqual(exp_resp.status_code, 400)
 
         # Unverified Google email rejected when using real provider exchange
-        with patch.dict(os.environ, {"OAUTH_MOCK_ENABLED": "false", "GOOGLE_CLIENT_SECRET": "sec-g"}):
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GOOGLE_CLIENT_ID": "1234567890-test.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "sec-g",
+        }):
             g_auth_real = self.gateway_client.get("/api/v1/auth/oauth/google/authorize").json()
 
             class _FakeHttpClient:
@@ -3041,8 +3115,8 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         rep_keys = [k for k in worker_s3_store if k.startswith(f"users/{uid_a}/reports/scan-cache-1_")]
         self.assertEqual(len(rep_keys), 1)
         rep_json = json.loads(worker_s3_store[rep_keys[0]].decode("utf-8"))
-        self.assertEqual(rep_json.get("s3_annotated_key"), f"users/{uid_a}/scans/scan-cache-1_annotated.png")
-        self.assertIn(f"users/{uid_a}/scans/scan-cache-1_annotated.png", worker_s3_store)
+        self.assertEqual(rep_json.get("s3_annotated_key"), f"users/{uid_a}/scans/scan-cache-1_annotated.jpg")
+        self.assertIn(f"users/{uid_a}/scans/scan-cache-1_annotated.jpg", worker_s3_store)
         self.mock_s3.generate_presigned_url.side_effect = None
 
     # -------------------------------------------------------------------------
@@ -3124,10 +3198,17 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(parsed_json["message"], "teste estruturado")
         self.assertIn("timestamp", parsed_json)
 
-        # Query /api/v1/logs/recent via local buffer + verify Redis log fetch & remote worker metrics
+        # Anonymous access to /api/v1/logs/recent must be rejected (401); operator without telemetry:read sees masked PII
+        self.assertEqual(
+            self.gateway_client.get("/api/v1/logs/recent", params={"correlation_id": custom_cid, "limit": 50}).status_code,
+            401,
+        )
+        op_tok, _ = self._register_or_login("Obs Operator", "obs.op.logs@luminapv.local", "operator")
+        op_hdr = {"Authorization": f"Bearer {op_tok}"}
         logs_resp = self.gateway_client.get(
             "/api/v1/logs/recent",
             params={"correlation_id": custom_cid, "limit": 50},
+            headers=op_hdr,
         )
         self.assertEqual(logs_resp.status_code, 200)
 
@@ -3172,10 +3253,11 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         orig_res = gateway_module.resolver.redis_client
         gateway_module.resolver.redis_client = mock_obs_redis
         try:
-            # Unauthenticated / operator without telemetry:read sees masked user_id "***"
+            # Operator without telemetry:read sees masked user_id "***"
             redis_logs_resp = self.gateway_client.get(
                 "/api/v1/logs/recent",
                 params={"correlation_id": custom_cid, "limit": 50},
+                headers=op_hdr,
             )
             self.assertEqual(redis_logs_resp.status_code, 200)
             redis_items = redis_logs_resp.json()["items"]
@@ -3263,6 +3345,190 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(b_poll.json()["status"], "COMPLETED")
         self.assertEqual(b_poll.json()["modules"][0].get("correlation_id"), custom_cid)
 
+    def test_oauth_aws_and_fail_fast_validation(self):
+        """
+        Issue #46: Validates fail-fast 503 when OAuth credentials are missing/placeholders,
+        Google AWS URL rules (rejects raw EC2 IP, .local, non-localhost HTTP), AWS HTTPS/CloudFront
+        forwarding, Host-header injection protection, /api/v1/auth/status provider availability,
+        CSP avatar domains, S3UserRepository.list_users decryption, and HTML error redirect.
+        """
+        from node1_gateway import auth as auth_mod
+        from node1_gateway.auth import (
+            InMemoryUserRepository,
+            S3UserRepository,
+            SENSITIVE_USER_FIELDS,
+        )
+        from node1_gateway.security import data_encryptor
+        import io
+        import urllib.parse
+
+        # 1. Empty env var (Docker Compose default) or placeholder client_id -> 503 fail-fast
+        for bad_cid in ("", "luminapv-google-dev-client", "luminapv-github-dev-client"):
+            with patch.dict(os.environ, {
+                "OAUTH_MOCK_ENABLED": "false",
+                "GOOGLE_CLIENT_ID": bad_cid,
+                "GOOGLE_CLIENT_SECRET": "sec-g" if bad_cid else "",
+            }):
+                r = self.gateway_client.get("/api/v1/auth/oauth/google/authorize")
+                self.assertEqual(r.status_code, 503)
+
+        # 2. Google rejects raw EC2 IP, public HTTP domain, and .local hostnames -> 503 before redirect
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GOOGLE_CLIENT_ID": "1234567890-aws.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "sec-aws",
+            "OAUTH_ALLOWED_REDIRECT_BASES": "",
+        }):
+            for bad_base in (
+                "http://3.14.15.92:8080",
+                "http://ec2-3-14-15-92.us-east-2.compute.amazonaws.com:8080",
+                "https://gateway.luminapv.local",
+            ):
+                with patch.dict(os.environ, {"OAUTH_REDIRECT_BASE_URL": bad_base}):
+                    r = self.gateway_client.get("/api/v1/auth/oauth/google/authorize")
+                    self.assertEqual(r.status_code, 503, f"Expected 503 for {bad_base}")
+
+        # 3. Valid AWS HTTPS domain with X-Forwarded-Proto & CloudFront-Forwarded-Proto + Host-header protection
+        with patch.dict(os.environ, {
+            "LUMINAPV_ENV": "production",
+            "OAUTH_MOCK_ENABLED": "false",
+            "GOOGLE_CLIENT_ID": "1234567890-aws.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "sec-aws",
+            "OAUTH_REDIRECT_BASE_URL": "https://luminapv.example.com",
+            "OAUTH_ALLOWED_REDIRECT_BASES": "https://staging.example.com",
+        }):
+            r_alb = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                headers={"Host": "luminapv.example.com", "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(r_alb.status_code, 200)
+            self.assertEqual(
+                r_alb.json()["redirect_uri"],
+                "https://luminapv.example.com/api/v1/auth/oauth/google/callback",
+            )
+            self.assertIn("https://lh3.googleusercontent.com", r_alb.headers.get("content-security-policy", ""))
+            self.assertIn("https://avatars.githubusercontent.com", r_alb.headers.get("content-security-policy", ""))
+            set_cookie_hdr = "; ".join(r_alb.headers.get_list("set-cookie"))
+            self.assertIn("luminapv_oauth_state=", set_cookie_hdr)
+            self.assertIn("Secure", set_cookie_hdr)
+
+            r_cf = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                headers={"Host": "luminapv.example.com", "CloudFront-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(r_cf.status_code, 200)
+            self.assertIn("Secure", "; ".join(r_cf.headers.get_list("set-cookie")))
+
+            # Multi-domain allowlisted staging origin
+            r_stg = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                headers={"X-Forwarded-Host": "staging.example.com", "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(r_stg.status_code, 200)
+            self.assertEqual(
+                r_stg.json()["redirect_uri"],
+                "https://staging.example.com/api/v1/auth/oauth/google/callback",
+            )
+
+            # Host-header injection attempt MUST fall back to canonical OAUTH_REDIRECT_BASE_URL
+            r_evil = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                headers={
+                    "Host": "evil.attacker.com",
+                    "X-Forwarded-Host": "evil.attacker.com",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            self.assertEqual(r_evil.status_code, 200)
+            self.assertEqual(
+                r_evil.json()["redirect_uri"],
+                "https://luminapv.example.com/api/v1/auth/oauth/google/callback",
+            )
+
+        # 4. Local TLS proxy (https://localhost) with default OAUTH_REDIRECT_BASE_URL=http://localhost:8080
+        with patch.dict(os.environ, {
+            "LUMINAPV_ENV": "development",
+            "OAUTH_MOCK_ENABLED": "false",
+            "GOOGLE_CLIENT_ID": "1234567890-local.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "sec-local",
+            "OAUTH_REDIRECT_BASE_URL": "http://localhost:8080",
+            "OAUTH_ALLOWED_REDIRECT_BASES": "",
+        }):
+            r_tls = self.gateway_client.get(
+                "/api/v1/auth/oauth/google/authorize",
+                headers={"Host": "localhost", "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(r_tls.status_code, 200)
+            self.assertEqual(r_tls.json()["redirect_uri"], "https://localhost/api/v1/auth/oauth/google/callback")
+            self.assertIn("Secure", "; ".join(r_tls.headers.get_list("set-cookie")))
+
+        # 5. /api/v1/auth/status reports real per-provider availability across unconfigured / live / mock
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "",
+            "GITHUB_CLIENT_SECRET": "",
+            "GOOGLE_CLIENT_ID": "1234567890-live.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "sec-live",
+        }):
+            st_live = self.gateway_client.get("/api/v1/auth/status").json()["oauth_providers_status"]
+            self.assertFalse(st_live["github"]["available"])
+            self.assertEqual(st_live["github"]["mode"], "unconfigured")
+            self.assertTrue(st_live["google"]["available"])
+            self.assertEqual(st_live["google"]["mode"], "live")
+
+        with patch.dict(os.environ, {"LUMINAPV_ENV": "development", "OAUTH_MOCK_ENABLED": "true"}):
+            st_mock = self.gateway_client.get("/api/v1/auth/status").json()["oauth_providers_status"]
+            self.assertTrue(st_mock["github"]["available"])
+            self.assertTrue(st_mock["github"]["mock_enabled"])
+            self.assertEqual(st_mock["github"]["mode"], "mock")
+
+        # 6. Browser Accept: text/html callback error redirects cleanly to /#oauth_error=...
+        html_err = self.gateway_client.get(
+            "/api/v1/auth/oauth/google/callback",
+            params={"code": "bad-code", "state": "non-existent-state"},
+            headers={"Accept": "text/html,application/xhtml+xml"},
+            follow_redirects=False,
+        )
+        self.assertEqual(html_err.status_code, 302)
+        loc = html_err.headers.get("location", "")
+        self.assertTrue(loc.startswith("/#oauth_error="))
+        self.assertIn("state", urllib.parse.unquote(loc))
+
+        # 7. S3UserRepository.list_users decrypts SENSITIVE_USER_FIELDS stored encrypted in S3
+        s3_objs = {}
+        mock_s3 = unittest.mock.MagicMock()
+        mock_s3.put_object.side_effect = lambda Bucket, Key, Body, **kw: s3_objs.__setitem__(Key, Body)
+        mock_s3.get_object.side_effect = lambda Bucket, Key: {"Body": io.BytesIO(s3_objs[Key])}
+        mock_s3.list_objects_v2.side_effect = lambda Bucket, Prefix="": {
+            "Contents": [{"Key": k} for k in s3_objs.keys() if k.startswith(Prefix)]
+        }
+        s3_repo = S3UserRepository(
+            bucket_name="test-bucket",
+            prefix="auth",
+            s3_client=mock_s3,
+            fallback_repo=InMemoryUserRepository(seed_default=False),
+        )
+        u_saved = asyncio.run(s3_repo.get_or_create_oauth_user(
+            provider="google",
+            oauth_sub="sub-list-1",
+            email="list.decrypt@luminapv.local",
+            name="Decrypt Check",
+            oauth_tokens={"access_token": "ya29.tok"},
+        ))
+        user_key = f"auth/users/by-id/{u_saved.user_id}.json"
+        raw_obj = json.loads(s3_objs[user_key].decode("utf-8"))
+        raw_obj["session_secret"] = data_encryptor.encrypt_text("secret-session-value")
+        s3_objs[user_key] = json.dumps(raw_obj).encode("utf-8")
+        listed = asyncio.run(s3_repo.list_users())
+        matched = [u for u in listed if u.user_id == u_saved.user_id]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0].session_secret, "secret-session-value")
+        for f in SENSITIVE_USER_FIELDS:
+            val = getattr(matched[0], f, None)
+            if val:
+                self.assertFalse(str(val).startswith("enc:v1:"))
+        _ = auth_mod
+
     def test_sqs_audit_guard_reaper_set_skip_and_cache_hit_s3_dedup(self):
         """
         Verifies:
@@ -3332,7 +3598,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             mock_s3.get_object.assert_not_called()
             uploaded_keys = [c.kwargs["Key"] for c in mock_s3.put_object.call_args_list]
             self.assertNotIn("users/usr-dedup/scans/scan-dedup_cached.png", uploaded_keys)
-            self.assertIn("users/usr-dedup/scans/scan-dedup_annotated.png", uploaded_keys)
+            self.assertIn("users/usr-dedup/scans/scan-dedup_annotated.jpg", uploaded_keys)
             self.assertTrue(any(k.startswith("users/usr-dedup/reports/scan-dedup_") for k in uploaded_keys))
         finally:
             worker_module._LOCAL_REPLICA_STORE.pop(fake_sha, None)
@@ -3370,6 +3636,206 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         reap_out = asyncio.run(reaper_consumer.reap_orphaned_tasks())
         self.assertEqual(reap_out["requeued"], 1)
         self.assertEqual(reap_out["inspected"], 1)
+
+    def test_issue_55_correlation_id_history_pagination_sanitization_and_sqs_poison_pill(self):
+        """
+        Issue #55: Verifies:
+        1. Single consistent X-Correlation-ID across response header and logs when omitted on request.
+        2. Cold S3 list_user_history pagination (ContinuationToken + LastModified sort + offset > 0).
+        3. Path/query sanitization of scan_id in build_user_partition_keys and /api/v1/user/history/sync.
+        4. SQSAuditConsumer resilience against non-numeric damage_percentage ('N/A') poison pill.
+        5. /api/v1/metrics matches get_work_queue_metrics inflight & dlq counters in fallback mode.
+        """
+        from datetime import datetime, timezone, timedelta
+        import io
+        from node1_gateway.history import (
+            InMemoryHistoryRepository,
+            UserHistoryService,
+            build_user_partition_keys,
+        )
+        from node1_gateway.observability import ring_buffer_handler
+        from node1_gateway.sqs_audit_consumer import SQSAuditConsumer
+        from node2_worker.sqs_task_consumer import (
+            _SHARED_LOCAL_DLQ,
+            _SHARED_LOCAL_INFLIGHT_TASKS,
+            _SHARED_LOCAL_TASK_QUEUE,
+        )
+
+        # 1. X-Correlation-ID without incoming header must match between HTTP response, structured logs & queued task
+        ring_buffer_handler.clear()
+        _SHARED_LOCAL_TASK_QUEUE.clear()
+        img_bytes = (self.fixtures_dir / "scan_module_6x10_pass.png").read_bytes()
+        resp = self.gateway_client.post(
+            "/api/v1/analyze/bulk",
+            files=[("files", ("cid_check.png", img_bytes, "image/png"))],
+        )
+        self.assertEqual(resp.status_code, 202)
+        resp_cid = resp.headers.get("X-Correlation-ID")
+        self.assertTrue(resp_cid)
+        all_logs = ring_buffer_handler.get_recent(limit=50)
+        matching_logs = [entry for entry in all_logs if entry.get("event") == "BATCH_INGESTED"]
+        self.assertEqual(len(matching_logs), 1)
+        self.assertEqual(matching_logs[0].get("correlation_id"), resp_cid)
+        if _SHARED_LOCAL_TASK_QUEUE:
+            self.assertEqual(_SHARED_LOCAL_TASK_QUEUE[-1].get("correlation_id"), resp_cid)
+            _SHARED_LOCAL_TASK_QUEUE.clear()
+
+        # 2. Cold S3 list_user_history pagination across ContinuationToken sorted by LastModified desc
+        base_dt = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+        # Random UUID-style keys where alphabetical order != LastModified order
+        fake_items = [
+            ("users/usr-p55/reports/zzz_oldest.json", "MOD-1", base_dt + timedelta(minutes=1)),
+            ("users/usr-p55/reports/aaa_second_oldest.json", "MOD-2", base_dt + timedelta(minutes=2)),
+            ("users/usr-p55/reports/mmm_middle.json", "MOD-3", base_dt + timedelta(minutes=3)),
+            ("users/usr-p55/reports/bbb_second_newest.json", "MOD-4", base_dt + timedelta(minutes=4)),
+            ("users/usr-p55/reports/000_newest.json", "MOD-5", base_dt + timedelta(minutes=5)),
+        ]
+        s3_payloads = {
+            k: json.dumps({
+                "user_id": "usr-p55",
+                "module_id": mid,
+                "scan_id": mid.lower(),
+                "status": "PASS",
+                "timestamp": dt.isoformat(),
+                "s3_image_key": f"users/usr-p55/scans/{mid.lower()}.png",
+            }).encode("utf-8")
+            for k, mid, dt in fake_items
+        }
+        mock_paginated_s3 = unittest.mock.MagicMock()
+
+        def _paginated_list(Bucket, Prefix="", ContinuationToken=None):
+            if ContinuationToken is None:
+                return {
+                    "IsTruncated": True,
+                    "NextContinuationToken": "page-2",
+                    "Contents": [
+                        {"Key": fake_items[0][0], "LastModified": fake_items[0][2]},
+                        {"Key": fake_items[1][0], "LastModified": fake_items[1][2]},
+                        {"Key": fake_items[2][0], "LastModified": fake_items[2][2]},
+                    ],
+                }
+            return {
+                "IsTruncated": False,
+                "Contents": [
+                    {"Key": fake_items[3][0], "LastModified": fake_items[3][2]},
+                    {"Key": fake_items[4][0], "LastModified": fake_items[4][2]},
+                ],
+            }
+
+        mock_paginated_s3.list_objects_v2.side_effect = _paginated_list
+        mock_paginated_s3.get_object.side_effect = lambda Bucket, Key: {"Body": io.BytesIO(s3_payloads[Key])}
+
+        hist_svc = UserHistoryService(
+            memory_repo=InMemoryHistoryRepository(),
+            bucket_name="test-bucket",
+            s3_client_provider=lambda: mock_paginated_s3,
+        )
+        page2_items, total_count = asyncio.run(hist_svc.list_user_history("usr-p55", limit=2, offset=2))
+        self.assertEqual([it["module_id"] for it in page2_items], ["MOD-3", "MOD-2"])
+        self.assertEqual(total_count, 5)
+
+        # Sanitizes user_id prefix on S3 reads as well
+        asyncio.run(hist_svc.list_user_history("../usr/bad?id"))
+        last_prefix = mock_paginated_s3.list_objects_v2.call_args.kwargs["Prefix"]
+        self.assertNotIn("..", last_prefix)
+        self.assertNotIn("?", last_prefix)
+
+        # Preserves S3 ContentType / extension in /api/v1/user/history/{module_id}/image
+        webp_s3 = unittest.mock.MagicMock()
+        webp_s3.get_object.return_value = {"Body": io.BytesIO(b"RIFFWEBP"), "ContentType": "image/webp"}
+        orig_hist_prov = gateway_module.history_service._s3_client_provider
+        try:
+            gateway_module.history_service._s3_client_provider = lambda: webp_s3
+            reg_img = self.gateway_client.post("/api/auth/register", json={
+                "name": "Webp Check", "email": "issue55.webp@luminapv.local", "password": "Password55!1", "role": "operator"
+            }).json()
+            asyncio.run(gateway_module.history_service.memory_repo.save_record(
+                user_id=reg_img["user"]["user_id"],
+                module_id="MOD-WEBP-55",
+                report={"module_id": "MOD-WEBP-55", "s3_image_key": f"users/{reg_img['user']['user_id']}/scans/halfcut.webp"},
+            ))
+            img_r = self.gateway_client.get(
+                "/api/v1/user/history/MOD-WEBP-55/image",
+                headers={"Authorization": f"Bearer {reg_img['access_token']}"},
+            )
+            self.assertEqual(img_r.status_code, 200)
+            self.assertTrue(img_r.headers.get("content-type", "").startswith("image/webp"))
+        finally:
+            gateway_module.history_service._s3_client_provider = orig_hist_prov
+
+        # 3. scan_id sanitization prevents key traversal / query injection
+        img_k, rep_k = build_user_partition_keys("usr-sec", "../../etc/passwd?x=1#y", "panel.png", "MOD-9")
+        self.assertTrue(img_k.startswith("users/usr-sec/scans/"))
+        self.assertTrue(rep_k.startswith("users/usr-sec/reports/"))
+        for segment in (img_k.split("/")[-1], rep_k.split("/")[-1]):
+            for forbidden in ("..", "/", "?", "#"):
+                self.assertNotIn(forbidden, segment)
+
+        reg = self.gateway_client.post("/api/auth/register", json={
+            "name": "Issue55 Sec", "email": "issue55.sec@luminapv.local", "password": "Password55!1", "role": "operator"
+        })
+        self.assertEqual(reg.status_code, 201)
+        tok = reg.json()["access_token"]
+        uid = reg.json()["user"]["user_id"]
+        sync_resp = self.gateway_client.post(
+            "/api/v1/user/history/sync",
+            json={"modules": [{"module_id": "MOD-SEC-55", "scan_id": "../../escape?foo=bar#baz", "filename": "ok.png", "status": "PASS"}]},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        self.assertEqual(sync_resp.status_code, 200)
+        synced_item = sync_resp.json()["items"][0]
+        self.assertTrue(synced_item["s3_report_key"].startswith(f"users/{uid}/reports/"))
+        self.assertNotIn("..", synced_item["s3_report_key"])
+        self.assertNotIn("?", synced_item["s3_report_key"])
+        self.assertNotIn("#", synced_item["s3_report_key"])
+
+        # 4. SQSAuditConsumer isolates non-numeric damage_percentage ('N/A') poison pill without blocking batch
+        mock_sqs = unittest.mock.MagicMock()
+        mock_sqs.receive_message.return_value = {
+            "Messages": [
+                {
+                    "MessageId": "m-poison",
+                    "ReceiptHandle": "rh-poison",
+                    "Body": json.dumps({"module_id": "MOD-POISON", "status": "FAIL", "damage_percentage": "N/A"}),
+                },
+                {
+                    "MessageId": "m-ok",
+                    "ReceiptHandle": "rh-ok",
+                    "Body": json.dumps({"module_id": "MOD-OK", "status": "PASS", "damage_percentage": 1.5}),
+                },
+            ]
+        }
+        audit = SQSAuditConsumer(
+            queue_url="https://sqs.us-east-2.amazonaws.com/123/audit",
+            sqs_client_provider=lambda: mock_sqs,
+            enabled=True,
+        )
+        events = asyncio.run(audit.consume_batch())
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["damage_percentage"], 0.0)
+        self.assertEqual(events[1]["damage_percentage"], 1.5)
+        self.assertEqual(mock_sqs.delete_message.call_count, 2)
+
+        # 5. /api/v1/metrics fallback aligns with get_work_queue_metrics inflight & dlq counts
+        orig_res = gateway_module.resolver.redis_client
+        orig_inflight = dict(_SHARED_LOCAL_INFLIGHT_TASKS)
+        orig_dlq = list(_SHARED_LOCAL_DLQ)
+        try:
+            gateway_module.resolver.redis_client = None
+            _SHARED_LOCAL_INFLIGHT_TASKS["scan-fb-55"] = {"scan_id": "scan-fb-55"}
+            _SHARED_LOCAL_DLQ.append({"scan_id": "scan-dlq-55"})
+            met = self.gateway_client.get("/api/v1/metrics").json()
+            wq = asyncio.run(gateway_module.get_work_queue_metrics(None))
+            self.assertEqual(met["queues"]["inflight"], wq["inflight_tasks"])
+            self.assertEqual(met["queues"]["dlq"], wq["dlq_count"])
+            self.assertGreaterEqual(met["queues"]["inflight"], 1)
+            self.assertGreaterEqual(met["queues"]["dlq"], 1)
+        finally:
+            gateway_module.resolver.redis_client = orig_res
+            _SHARED_LOCAL_INFLIGHT_TASKS.clear()
+            _SHARED_LOCAL_INFLIGHT_TASKS.update(orig_inflight)
+            _SHARED_LOCAL_DLQ.clear()
+            _SHARED_LOCAL_DLQ.extend(orig_dlq)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,13 @@ function clearRectifiedBlobCache() {
   _rectifiedBlobCache = {};
 }
 
+function safeCssUrl(rawUrl) {
+  if (!rawUrl) return "";
+  var s = String(rawUrl).trim();
+  if (!/^(blob:|data:image\/|https?:\/\/|\/)/i.test(s)) return "";
+  return s.replace(/[\r\n]/g, "").replace(/[\\'"()]/g, function(ch) { return "\\" + ch; });
+}
+
 /* ---------- render: metrics ---------- */
 function renderMetrics() {
   var s = state.summary;
@@ -269,9 +276,14 @@ function renderViewport() {
   if (m.rectified_image && ga) {
     state.zoom.raster = true;
     if (rb) rb.hidden = true;
+    if (ga.dataset.url) {
+      URL.revokeObjectURL(ga.dataset.url);
+      delete ga.dataset.url;
+    }
     var rectUrl = getRectifiedObjectUrl(m);
     if (ga.dataset.for !== m.module_id || ga.dataset.rectUrl !== rectUrl) {
-      ga.style.backgroundImage = "url('" + rectUrl + "')";
+      var cssRect = safeCssUrl(rectUrl);
+      ga.style.backgroundImage = cssRect ? ("url('" + cssRect + "')") : "none";
       ga.dataset.for = m.module_id;
       ga.dataset.rectUrl = rectUrl;
     }
@@ -283,6 +295,7 @@ function renderViewport() {
   } else if (raster && ga) {
     state.zoom.raster = true;
     if (rb) rb.hidden = true;
+    delete ga.dataset.rectUrl;
     if (ga.dataset.for !== m.filename) {
       if (ga.dataset.url) URL.revokeObjectURL(ga.dataset.url);
       ga.dataset.url = URL.createObjectURL(raster);
@@ -299,12 +312,19 @@ function renderViewport() {
       };
       img.src = url;
     }
-    ga.style.backgroundImage = "url('" + ga.dataset.url + "')";
+    var cssBlob = safeCssUrl(ga.dataset.url);
+    ga.style.backgroundImage = cssBlob ? ("url('" + cssBlob + "')") : "none";
   } else if ((m.image_url || m.presigned_url) && ga) {
     state.zoom.raster = true;
     if (rb) rb.hidden = true;
+    delete ga.dataset.rectUrl;
+    if (ga.dataset.url) {
+      URL.revokeObjectURL(ga.dataset.url);
+      delete ga.dataset.url;
+    }
     var remoteUrl = m.image_url || m.presigned_url;
-    ga.style.backgroundImage = "url('" + remoteUrl + "')";
+    var cssRemote = safeCssUrl(remoteUrl);
+    ga.style.backgroundImage = cssRemote ? ("url('" + cssRemote + "')") : "none";
     ga.dataset.for = m.module_id;
     if (m.image_width && m.image_height) {
       state.zoom.natW = m.image_width;
@@ -314,6 +334,7 @@ function renderViewport() {
   } else if (ga) {
     state.zoom.raster = false;
     if (rb) rb.hidden = false;
+    delete ga.dataset.rectUrl;
     if (ga.dataset.url) {
       URL.revokeObjectURL(ga.dataset.url);
       delete ga.dataset.url;
@@ -397,6 +418,8 @@ function renderViewportState() {
   var m = activeModule();
   if (state.loading) {
     host.innerHTML = loadingMarkup();
+    var cb = $("#cancelBtn");
+    if (cb && typeof cancel === "function") cb.addEventListener("click", cancel);
     return;
   }
   if (!m) {
@@ -554,7 +577,7 @@ function renderInspector() {
     if (m) {
       var rHtml = m.cache_hit ? '<span class="tag-cache">CACHE HIT</span>' : (m.replicated ? '<span class="tag-rep">REPLICADO (RYW)</span>' : '<span class="tag-replica">SÍNCRONO</span>');
       if (m.model_sha256) {
-        rHtml += ' <span class="mono" style="font-size:9.5px;color:var(--muted2)" title="SHA-256 do best.pt: ' + esc(m.model_sha256) + '">[' + m.model_sha256.slice(0, 6) + '…]</span>';
+        rHtml += ' <span class="mono" style="font-size:9.5px;color:var(--muted2)" title="SHA-256 do best.pt: ' + esc(m.model_sha256) + '">[' + esc(String(m.model_sha256).slice(0, 6)) + '…]</span>';
       }
       insRep.innerHTML = rHtml;
     } else {
@@ -620,12 +643,13 @@ function setDockTab(name) {
     var on = b.dataset.tab === name;
     b.setAttribute("aria-selected", on ? "true" : "false");
   });
-  var dp = $("#dockPayload"), dd = $("#dockDist"), dl = $("#dockLog"), dt = $("#dockTopology"), dobs = $("#dockObs"), dh = $("#dockHistory"), cb = $("#copyBtn");
+  var dp = $("#dockPayload"), dd = $("#dockDist"), dl = $("#dockLog"), dt = $("#dockTopology"), dobs = $("#dockObs"), dal = $("#dockAl"), dh = $("#dockHistory"), cb = $("#copyBtn");
   if (dp) dp.hidden = name !== "payload";
   if (dd) dd.hidden = name !== "dist";
   if (dl) dl.hidden = name !== "log";
   if (dt) dt.hidden = name !== "topology";
   if (dobs) dobs.hidden = name !== "obs";
+  if (dal) dal.hidden = name !== "al";
   if (dh) dh.hidden = name !== "history";
   if (cb) cb.style.visibility = name === "payload" ? "visible" : "hidden";
 
@@ -645,6 +669,9 @@ function setDockTab(name) {
   } else if (name === "obs") {
     if (typeof fetchObservabilityData === "function") fetchObservabilityData();
     if (typeof renderObservability === "function") renderObservability();
+  } else if (name === "al") {
+    if (typeof fetchActiveLearningQueue === "function") fetchActiveLearningQueue();
+    if (typeof renderActiveLearning === "function") renderActiveLearning();
   } else if (name === "history") {
     renderHistory();
   }
@@ -691,7 +718,9 @@ function renderObservability() {
 
   if (logBody) {
     var logs = Array.isArray(obs.logs) ? obs.logs : [];
-    if (!logs.length) {
+    if (obs.logsError) {
+      logBody.innerHTML = '<tr><td colspan="6" class="empty-mini">' + esc(obs.logsError) + '</td></tr>';
+    } else if (!logs.length) {
       logBody.innerHTML = '<tr><td colspan="6" class="empty-mini">Nenhum log estruturado encontrado para o filtro atual.</td></tr>';
     } else {
       logBody.innerHTML = logs.map(function(entry) {
@@ -709,6 +738,93 @@ function renderObservability() {
       }).join("");
     }
   }
+}
+
+/* ---------- render: active learning (human-in-the-loop) ---------- */
+function renderActiveLearning() {
+  var al = state.al || { items: [], pendingCount: 0, reviewedCount: 0, totalSamples: 0, grayZone: { min_conf: 0.5, max_conf: 0.75 }, statusFilter: "pending" };
+  var grid = $("#alGrid");
+  var tabBadge = $("#alTabCount");
+  var statsBadge = $("#alStatsBadge");
+  var statusLabel = $("#alStatusLabel");
+
+  if (tabBadge) tabBadge.textContent = String(al.pendingCount || 0);
+  if (statusLabel && al.grayZone) {
+    var minP = Math.round((al.grayZone.min_conf || 0.5) * 100);
+    var maxP = Math.round((al.grayZone.max_conf || 0.75) * 100);
+    statusLabel.textContent = "Active Learning · Zona Cinzenta (" + minP + "%–" + maxP + "%)";
+  }
+  if (statsBadge) {
+    statsBadge.textContent = "Pendentes: " + int(al.pendingCount || 0) + " · Revisadas: " + int(al.reviewedCount || 0) + " · Total: " + int(al.totalSamples || 0);
+  }
+
+  if (!grid) return;
+
+  if (al.error === "AUTH_REQUIRED" || !state.auth || !state.auth.authenticated) {
+    grid.innerHTML = '<div class="empty-mini history-empty">' +
+      'A fila de curadoria Active Learning é protegida por <strong>RBAC</strong> (roles <span class="mono">engineer</span>, <span class="mono">auditor</span> ou <span class="mono">admin</span>).<br>' +
+      'Faça login com uma conta autorizada para inspecionar e rotular células incertas.' +
+      '<div style="margin-top:8px"><button type="button" class="btn btn-primary" id="alLoginBtn">Entrar para Curadoria</button></div>' +
+      '</div>';
+    var loginBtn = $("#alLoginBtn");
+    if (loginBtn) loginBtn.addEventListener("click", function() { openAuthModal("login"); });
+    return;
+  }
+
+  if (al.error === "RBAC_FORBIDDEN") {
+    grid.innerHTML = '<div class="empty-mini history-empty" style="color:var(--defect-ink)">' +
+      'Acesso negado (HTTP 403 RBAC): seu perfil atual não possui permissão para curadoria de Active Learning (requer <span class="mono">engineer</span>, <span class="mono">auditor</span> ou <span class="mono">admin</span>).' +
+      '</div>';
+    return;
+  }
+
+  if (al.loading && !(al.items && al.items.length)) {
+    grid.innerHTML = '<div class="empty-mini history-empty">Carregando recortes incertos da fila Active Learning...</div>';
+    return;
+  }
+
+  if (al.error) {
+    grid.innerHTML = '<div class="empty-mini history-empty" style="color:var(--defect-ink)">Falha ao consultar fila Active Learning: ' + esc(al.error) + '</div>';
+    return;
+  }
+
+  var items = Array.isArray(al.items) ? al.items : [];
+  if (!items.length) {
+    grid.innerHTML = '<div class="empty-mini history-empty">' +
+      'Nenhuma célula encontrada para o filtro atual (<span class="mono">' + esc((al.statusFilter || "pending").toUpperCase()) + '</span>).<br>' +
+      'Envie painéis EL para capturar automaticamente células com probabilidade bruta entre 50% e 75%.' +
+      '</div>';
+    return;
+  }
+
+  grid.innerHTML = items.map(function(it) {
+    var sid = String(it.sample_id || "");
+    var rawProb = (it.prob_defeituosa != null) ? it.prob_defeituosa : it.raw_prob_defeituosa;
+    var prob = confPct(rawProb, 1);
+    var pred = String(it.predicted_label || "--").toUpperCase();
+    var rStatus = String(it.review_status || "pending").toLowerCase();
+    var hLabel = it.human_label ? String(it.human_label).toUpperCase() : null;
+    var isBusy = al.reviewingId === sid;
+    var thumbHtml = it.thumb_data_uri
+      ? '<img class="al-thumb" src="' + esc(it.thumb_data_uri) + '" alt="Crop célula ' + esc(sid) + '" />'
+      : '<div class="al-thumb al-thumb-empty mono">SEM IMG</div>';
+
+    var statusTag = rStatus === "pending"
+      ? '<span class="tag tag-leader">PENDENTE</span>'
+      : '<span class="tag ' + (hLabel === "BOA" ? "tag-pass" : "tag-fail") + '">REVISADA: ' + esc(hLabel || "OK") + '</span>';
+
+    return '<article class="al-card' + (rStatus !== "pending" ? " is-reviewed" : "") + '" role="listitem" data-sample-id="' + esc(sid) + '">' +
+      '<div class="al-thumb-wrap">' + thumbHtml + '</div>' +
+      '<div class="al-body">' +
+        '<div class="al-head"><strong class="mono">' + esc(it.module_id || "--") + ' · R' + pad2((+it.row || 0) + 1) + 'C' + pad2((+it.col || 0) + 1) + '</strong>' + statusTag + '</div>' +
+        '<div class="mono al-meta"><span>P(def): <strong>' + esc(prob) + '</strong></span><span>IA: ' + esc(pred) + '</span><span>' + esc(it.filename || "--") + '</span></div>' +
+        '<div class="al-actions">' +
+          '<button type="button" class="btn al-btn-good" data-al-review="boa" data-sample-id="' + esc(sid) + '"' + (isBusy ? " disabled" : "") + '>✓ Boa</button>' +
+          '<button type="button" class="btn al-btn-bad" data-al-review="defeituosa" data-sample-id="' + esc(sid) + '"' + (isBusy ? " disabled" : "") + '>✕ Defeituosa</button>' +
+        '</div>' +
+      '</div>' +
+    '</article>';
+  }).join("");
 }
 
 /* ---------- render: cluster topology ---------- */
@@ -853,6 +969,7 @@ function renderAll() {
   renderTopology();
   renderHistory();
   renderAuthUI();
+  if (typeof renderActiveLearning === "function") renderActiveLearning();
   setStatusBar(state.loading ? "busy" : (state.errorId ? "erro" : "idle"));
   var dd = $("#dockDist");
   if (state.distAnimated && dd && !dd.hidden) {
@@ -1065,8 +1182,49 @@ function renderAuthUI() {
 
   var oauthGhBtn = $("#oauthGithubBtn");
   var oauthGgBtn = $("#oauthGoogleBtn");
-  if (oauthGhBtn) oauthGhBtn.disabled = !!a.loading;
-  if (oauthGgBtn) oauthGgBtn.disabled = !!a.loading;
+  var oauthHint = $("#oauthStatusHint");
+  var providersStatus = a.oauthProviders || null;
+  var ghStatus = (providersStatus && providersStatus.github) ? providersStatus.github : null;
+  var ggStatus = (providersStatus && providersStatus.google) ? providersStatus.google : null;
+
+  if (oauthGhBtn) {
+    var ghUnavailable = !!(ghStatus && ghStatus.available === false);
+    oauthGhBtn.disabled = !!a.loading || ghUnavailable;
+    if (ghUnavailable) {
+      oauthGhBtn.setAttribute("aria-disabled", "true");
+      oauthGhBtn.title = "OAuth GitHub não configurado no servidor.";
+    } else {
+      oauthGhBtn.removeAttribute("aria-disabled");
+      oauthGhBtn.title = (ghStatus && ghStatus.mock_enabled)
+        ? "Modo desenvolvimento OAuth (GitHub simulado)"
+        : "Entrar com GitHub";
+    }
+  }
+  if (oauthGgBtn) {
+    var ggUnavailable = !!(ggStatus && ggStatus.available === false);
+    oauthGgBtn.disabled = !!a.loading || ggUnavailable;
+    if (ggUnavailable) {
+      oauthGgBtn.setAttribute("aria-disabled", "true");
+      oauthGgBtn.title = "OAuth Google não configurado no servidor.";
+    } else {
+      oauthGgBtn.removeAttribute("aria-disabled");
+      oauthGgBtn.title = (ggStatus && ggStatus.mock_enabled)
+        ? "Modo desenvolvimento OAuth (Google simulado)"
+        : "Entrar com Google";
+    }
+  }
+  if (oauthHint) {
+    if (ghStatus && ggStatus && ghStatus.available === false && ggStatus.available === false) {
+      oauthHint.hidden = false;
+      oauthHint.textContent = "Login OAuth indisponível no momento (credenciais não configuradas). Entre com e-mail e senha.";
+    } else if ((ghStatus && ghStatus.mock_enabled) || (ggStatus && ggStatus.mock_enabled)) {
+      oauthHint.hidden = false;
+      oauthHint.textContent = "OAuth em modo sandbox de desenvolvimento local.";
+    } else {
+      oauthHint.hidden = true;
+      oauthHint.textContent = "";
+    }
+  }
 
   if (btnLabel) {
     btnLabel.textContent = (a.authenticated && a.user) ? "Sair" : "Entrar";
@@ -1108,6 +1266,9 @@ function openAuthModal(mode, errorMsg) {
   state.auth.error = errorMsg || null;
   backdrop.hidden = false;
   renderAuthUI();
+  if (state.auth.oauthProviders === null && typeof fetchAuthStatus === "function") {
+    fetchAuthStatus();
+  }
   var firstInput = state.auth.mode === "register" ? $("#authName") : $("#authEmail");
   if (firstInput) setTimeout(function() { firstInput.focus(); }, 30);
 }

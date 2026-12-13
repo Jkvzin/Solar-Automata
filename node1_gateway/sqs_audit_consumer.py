@@ -84,18 +84,22 @@ class SQSAuditConsumer:
         try:
             parsed = json.loads(raw_body)
             if isinstance(parsed, dict):
+                try:
+                    damage_val = float(parsed.get("damage_percentage", 0.0))
+                except (TypeError, ValueError):
+                    damage_val = 0.0
                 return {
                     "event_type": parsed.get("event_type", "MODULE_INSPECTED"),
                     "timestamp": parsed.get("timestamp", datetime.now(timezone.utc).isoformat()),
                     "module_id": str(parsed.get("module_id") or "UNKNOWN"),
                     "scan_id": str(parsed.get("scan_id") or ""),
                     "status": str(parsed.get("status") or "PASS").upper(),
-                    "damage_percentage": float(parsed.get("damage_percentage", 0.0)),
+                    "damage_percentage": damage_val,
                     "s3_image_key": str(parsed.get("s3_image_key") or ""),
                     "processed_by": str(parsed.get("processed_by") or "worker-1"),
                     "model_sha256": str(parsed.get("model_sha256") or "N/A"),
                 }
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, ValueError):
             pass
 
         # Fallback for legacy plain image_key payload
@@ -183,7 +187,9 @@ class SQSAuditConsumer:
     ) -> List[Dict[str, Any]]:
         """
         Polls a batch of messages from the SQS queue, processes them, and deletes them.
-        Returns list of processed audit event dictionaries.
+        Per-message failures are isolated so one poison pill does not abort remaining messages;
+        failed messages are intentionally left undeleted so AWS SQS Redrive Policy / DLQ
+        reclaims them after maxReceiveCount retries.
         """
         sqs = self.get_sqs_client()
         if sqs is None or not self.queue_url:
@@ -211,9 +217,15 @@ class SQSAuditConsumer:
 
         processed_events: List[Dict[str, Any]] = []
         for msg in messages:
-            ev = await self.process_message(msg)
-            if ev:
-                processed_events.append(ev)
+            try:
+                ev = await self.process_message(msg)
+                if ev:
+                    processed_events.append(ev)
+            except Exception as msg_err:
+                # Intentionally leave undeleted for AWS SQS Redrive Policy / DLQ isolation after maxReceiveCount
+                logger.warning(
+                    f"Skipping malformed/unreadable SQS audit message {msg.get('MessageId')}: {msg_err}"
+                )
 
         return processed_events
 

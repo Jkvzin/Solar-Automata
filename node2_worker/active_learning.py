@@ -12,6 +12,7 @@ zona cinzenta configurável (padrão: 0.50 <= P(defeituosa) <= 0.75).
 - Registra metadados estruturados em <ACTIVE_LEARNING_DIR>/manifest.jsonl.
 """
 
+import base64
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
@@ -391,12 +392,131 @@ class ActiveLearningCollector:
                     files.append(shard)
         return files
 
+    def _collect_review_files(self) -> List[Path]:
+        files: List[Path] = []
+        default_reviews = self.base_dir / "reviews.jsonl"
+        if default_reviews.is_file():
+            files.append(default_reviews)
+        if self.base_dir.is_dir():
+            for shard in sorted(self.base_dir.glob("reviews.*.jsonl")):
+                if shard.is_file() and shard not in files:
+                    files.append(shard)
+        return files
+
+    def _reviews_shard_path(self) -> Path:
+        manifest_name = self.manifest_path.name
+        if manifest_name.startswith("manifest.") and manifest_name.endswith(".jsonl") and manifest_name != "manifest.jsonl":
+            shard_suffix = manifest_name[len("manifest."):]
+            return self.base_dir / f"reviews.{shard_suffix}"
+        return self.base_dir / "reviews.jsonl"
+
+    def _load_review_overlay(self) -> Dict[str, Dict[str, Any]]:
+        """Lê o journal append-only de revisões humanas (reviews*.jsonl) ordenado por timestamp."""
+        overlay: Dict[str, Dict[str, Any]] = {}
+        for rev_file in self._collect_review_files():
+            try:
+                lines = rev_file.read_text(encoding="utf-8").splitlines()
+            except Exception:
+                continue
+            for line in lines:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except Exception:
+                    continue
+                sid = str(rec.get("sample_id") or "").strip()
+                if not sid:
+                    continue
+                prev = overlay.get(sid)
+                if prev is None or str(rec.get("reviewed_at") or "") >= str(prev.get("reviewed_at") or ""):
+                    overlay[sid] = rec
+        return overlay
+
+    def _read_crop_data_uri(self, crop_path_str: str) -> Optional[str]:
+        if not crop_path_str:
+            return None
+        try:
+            raw_path = Path(str(crop_path_str))
+            if raw_path.is_absolute():
+                return None
+            resolved_base = self.base_dir.resolve()
+            candidate = (resolved_base / raw_path).resolve()
+            if not candidate.is_relative_to(resolved_base) or not candidate.is_file():
+                return None
+            b64 = base64.b64encode(candidate.read_bytes()).decode("ascii")
+            return f"data:image/png;base64,{b64}"
+        except Exception:
+            return None
+
+    def review_sample(
+        self,
+        sample_id: str,
+        human_label: str,
+        reviewed_by: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Registra o rótulo humano ('boa' ou 'defeituosa') e review_status='reviewed'
+        de forma segura entre múltiplos workers usando journal append-only (reviews.<node>.jsonl),
+        evitando reescrita destrutiva de manifestos de outros processos.
+        """
+        sid = str(sample_id or "").strip()
+        label = str(human_label or "").strip().lower()
+        if label not in ("boa", "defeituosa"):
+            raise ValueError("human_label must be 'boa' or 'defeituosa'.")
+        if not sid:
+            return None
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        target_record: Optional[Dict[str, Any]] = None
+
+        with self._manifest_lock:
+            for manifest_file in self._collect_manifest_files():
+                try:
+                    lines = manifest_file.read_text(encoding="utf-8").splitlines()
+                except Exception:
+                    continue
+                for line in lines:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except Exception:
+                        continue
+                    if str(rec.get("sample_id") or "") == sid:
+                        target_record = dict(rec)
+                        break
+                if target_record is not None:
+                    break
+
+            if target_record is None:
+                return None
+
+            review_entry = {
+                "sample_id": sid,
+                "review_status": "reviewed",
+                "human_label": label,
+                "reviewed_label": label,
+                "reviewed_by": reviewed_by or "operator",
+                "reviewed_at": now_iso,
+            }
+            reviews_file = self._reviews_shard_path()
+            reviews_file.parent.mkdir(parents=True, exist_ok=True)
+            with reviews_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(review_entry, ensure_ascii=False) + "\n")
+
+            target_record.update(review_entry)
+            return target_record
+
     def get_queue(
         self,
         review_status: Optional[str] = "pending",
         limit: int = 50,
         offset: int = 0,
         flush_pending: bool = True,
+        include_thumbs: bool = False,
     ) -> Dict[str, Any]:
         """
         Retorna estatísticas consolidadas e lista paginada dos manifestos JSONL (incluindo shards por NODE_ID).
@@ -406,6 +526,8 @@ class ActiveLearningCollector:
 
         all_records: List[Dict[str, Any]] = []
         seen_ids: set = set()
+        with self._manifest_lock:
+            review_overlay = self._load_review_overlay()
         for manifest_file in self._collect_manifest_files():
             try:
                 with self._manifest_lock:
@@ -423,6 +545,8 @@ class ActiveLearningCollector:
                         if sid in seen_ids:
                             continue
                         seen_ids.add(sid)
+                        if sid in review_overlay:
+                            rec = {**rec, **review_overlay[sid]}
                     all_records.append(rec)
             except Exception as exc:
                 logger.warning("Failed to read ActiveLearning manifest (%s): %s", manifest_file, exc)
@@ -452,6 +576,15 @@ class ActiveLearningCollector:
             reverse=True,
         )
         paginated = ordered[offset:offset + limit]
+        if include_thumbs:
+            enriched_items: List[Dict[str, Any]] = []
+            for rec in paginated:
+                item_copy = dict(rec)
+                thumb = self._read_crop_data_uri(str(item_copy.get("crop_path") or ""))
+                if thumb:
+                    item_copy["thumb_data_uri"] = thumb
+                enriched_items.append(item_copy)
+            paginated = enriched_items
 
         return {
             "enabled": self.enabled,
