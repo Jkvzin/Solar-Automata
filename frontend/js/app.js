@@ -132,12 +132,13 @@ function initEvents() {
     }
   });
 
-  $$(".seg button").forEach(function(b) {
+  $$(".seg button[data-filter]").forEach(function(b) {
     b.addEventListener("click", function() {
-      state.filter = b.dataset.filter;
-      $$(".seg button").forEach(function(x) {
+      state.filter = b.dataset.filter || "all";
+      $$(".seg button[data-filter]").forEach(function(x) {
         x.setAttribute("aria-pressed", x === b ? "true" : "false");
       });
+      try { localStorage.setItem("luminapv.filter", state.filter); } catch (e) {}
       renderTree();
       log("info", "Filtro do explorador: " + state.filter.toUpperCase());
     });
@@ -601,12 +602,12 @@ function initEvents() {
 
   window.addEventListener("resize", debounce(function() {
     fitPlate();
-    applyTransform();
     var pl = $("#plate");
     if (pl && !pl.hidden) {
       state.zoom.tx = 0;
       state.zoom.ty = 0;
     }
+    applyTransform();
     drawSpark();
     if (state.distAnimated) {
       state.distValues = distData();
@@ -657,13 +658,15 @@ function boot() {
     try { if (history.replaceState) history.replaceState(null, "", "#history"); } catch (e) {}
     rawHash = "history";
   }
-  setDockTab(["payload", "dist", "topology", "obs", "history", "log"].indexOf(rawHash) >= 0 ? rawHash : "payload");
+  var validTabs = ["payload", "dist", "topology", "obs", "history", "log"];
+  if ($("#dockAl")) validTabs.push("al");
+  setDockTab(validTabs.indexOf(rawHash) >= 0 ? rawHash : "payload");
 
   try {
     var savedFilter = localStorage.getItem("luminapv.filter");
     if (savedFilter && ["all", "fail", "pass"].indexOf(savedFilter) >= 0) state.filter = savedFilter;
   } catch (e) {}
-  $$(".seg button").forEach(function(x) {
+  $$(".seg button[data-filter]").forEach(function(x) {
     x.setAttribute("aria-pressed", x.dataset.filter === state.filter ? "true" : "false");
   });
 
