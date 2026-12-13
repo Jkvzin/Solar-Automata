@@ -1084,7 +1084,32 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         self.assertGreater(asyncio.run(coord_redis.llen(LOGS_REDIS_KEY)), 0)
         ring_buffer_handler.clear()
 
-        logs = self.gateway_client.get("/api/v1/logs/recent", params={"correlation_id": cid, "limit": 50}).json()
+        self.assertEqual(
+            self.gateway_client.get("/api/v1/logs/recent", params={"correlation_id": cid, "limit": 50}).status_code,
+            401,
+        )
+        op_reg = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "E2E Logs Op",
+                "email": f"e2e.logs.{cid}@luminapv.local",
+                "password": "OperatorPassword!2026",
+                "role": "operator",
+            },
+        )
+        if op_reg.status_code not in (200, 201):
+            op_reg = self.gateway_client.post(
+                "/api/auth/login",
+                json={"email": f"e2e.logs.{cid}@luminapv.local", "password": "OperatorPassword!2026"},
+            )
+        op_hdr = {"Authorization": f"Bearer {op_reg.json()['access_token']}"}
+        self.gateway_client.cookies.clear()
+
+        logs = self.gateway_client.get(
+            "/api/v1/logs/recent",
+            params={"correlation_id": cid, "limit": 50},
+            headers=op_hdr,
+        ).json()
         services_seen = {it.get("service") for it in logs["items"]}
         events_seen = {it.get("event") for it in logs["items"]}
         self.assertIn("node1_gateway", services_seen)

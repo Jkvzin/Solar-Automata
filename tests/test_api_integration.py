@@ -3170,10 +3170,17 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(parsed_json["message"], "teste estruturado")
         self.assertIn("timestamp", parsed_json)
 
-        # Query /api/v1/logs/recent via local buffer + verify Redis log fetch & remote worker metrics
+        # Anonymous access to /api/v1/logs/recent must be rejected (401); operator without telemetry:read sees masked PII
+        self.assertEqual(
+            self.gateway_client.get("/api/v1/logs/recent", params={"correlation_id": custom_cid, "limit": 50}).status_code,
+            401,
+        )
+        op_tok, _ = self._register_or_login("Obs Operator", "obs.op.logs@luminapv.local", "operator")
+        op_hdr = {"Authorization": f"Bearer {op_tok}"}
         logs_resp = self.gateway_client.get(
             "/api/v1/logs/recent",
             params={"correlation_id": custom_cid, "limit": 50},
+            headers=op_hdr,
         )
         self.assertEqual(logs_resp.status_code, 200)
 
@@ -3218,10 +3225,11 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         orig_res = gateway_module.resolver.redis_client
         gateway_module.resolver.redis_client = mock_obs_redis
         try:
-            # Unauthenticated / operator without telemetry:read sees masked user_id "***"
+            # Operator without telemetry:read sees masked user_id "***"
             redis_logs_resp = self.gateway_client.get(
                 "/api/v1/logs/recent",
                 params={"correlation_id": custom_cid, "limit": 50},
+                headers=op_hdr,
             )
             self.assertEqual(redis_logs_resp.status_code, 200)
             redis_items = redis_logs_resp.json()["items"]
