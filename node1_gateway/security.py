@@ -34,6 +34,7 @@ LUMINAPV_ENV = os.getenv("LUMINAPV_ENV", "development").strip().lower()
 INSECURE_DEFAULT_JWT_SECRET = "luminapv-industrial-secret-key-2026-hs256-solar-automata"
 INSECURE_DEFAULT_DATA_KEY = "luminapv-dev-data-encryption-key-2026-change-in-prod"
 INSECURE_DEFAULT_INTERNAL_TOKEN = "luminapv-dev-internal-service-token-2026-change-in-prod"
+INSECURE_DEFAULT_OPERATOR_PASSWORD = "LuminaPV@2026"
 
 DATA_ENCRYPTION_KEY = os.getenv("DATA_ENCRYPTION_KEY", INSECURE_DEFAULT_DATA_KEY)
 INTERNAL_SERVICE_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
@@ -69,6 +70,8 @@ def validate_security_configuration(
     jwt_secret: Optional[str] = None,
     data_key: Optional[str] = None,
     internal_token: Optional[str] = None,
+    default_operator_password: Optional[str] = None,
+    seed_default_operator: Optional[bool] = None,
 ) -> None:
     """
     Fails fast when running in production with insecure default or weak secrets.
@@ -114,6 +117,24 @@ def validate_security_configuration(
             "Security violation: INTERNAL_SERVICE_TOKEN must be explicitly configured with >= 32 characters "
             "when LUMINAPV_ENV=production."
         )
+
+    raw_op_pwd = (
+        default_operator_password
+        if default_operator_password is not None
+        else os.getenv("DEFAULT_OPERATOR_PASSWORD")
+    )
+    want_seed = (
+        seed_default_operator
+        if seed_default_operator is not None
+        else (os.getenv("SEED_DEFAULT_OPERATOR", "false").strip().lower() in ("true", "1", "yes"))
+    )
+    if raw_op_pwd is not None or want_seed:
+        pwd_val = (raw_op_pwd or "").strip()
+        if not pwd_val or pwd_val == INSECURE_DEFAULT_OPERATOR_PASSWORD or len(pwd_val) < 12:
+            raise RuntimeError(
+                "Security violation: DEFAULT_OPERATOR_PASSWORD must be explicitly configured with >= 12 characters "
+                "and differ from the development default when LUMINAPV_ENV=production."
+            )
 
 
 def _derive_aes256_key(raw_secret: str) -> bytes:
@@ -225,6 +246,9 @@ def is_https_request(request: Optional[Request] = None) -> bool:
     forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     if forwarded_proto == "https":
         return True
+    cf_proto = (request.headers.get("cloudfront-forwarded-proto") or "").split(",")[0].strip().lower()
+    if cf_proto == "https":
+        return True
     return str(request.url.scheme).lower() == "https"
 
 
@@ -260,7 +284,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
     CSP_POLICY = (
         "default-src 'self'; "
-        "img-src 'self' data: blob: https://*.amazonaws.com; "
+        "img-src 'self' data: blob: https://*.amazonaws.com https://lh3.googleusercontent.com https://avatars.githubusercontent.com; "
         "script-src 'self' 'unsafe-inline'; "
         "style-src 'self' 'unsafe-inline'; "
         "connect-src 'self' https://localhost https://gateway.luminapv.local http://localhost:8080; "
@@ -280,7 +304,8 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next) -> Response:
         correlation_id = (
-            self._sanitize_correlation_id(request.headers.get("X-Correlation-ID"))
+            getattr(request.state, "correlation_id", None)
+            or self._sanitize_correlation_id(request.headers.get("X-Correlation-ID"))
             or f"corr-{uuid.uuid4().hex[:12]}"
         )
         request.state.correlation_id = correlation_id

@@ -305,6 +305,49 @@ class FakeCoordinatorRedis:
         if "redis.call('GET', KEYS[1])" in script and "redis.call('DEL', KEYS[1])" in script and numkeys == 1:
             return await self.getdel(args[0])
 
+        # LeaderElectionManager compare-and-renew Lua script
+        if 'tostring(parsed["leader_id"] or "")' in script and 'redis.call("SET"' in script and numkeys == 1 and len(args) >= 5:
+            leader_key, expected_node_id, expected_term_str, renew_payload, ttl_str = args[:5]
+            raw = await self.get(leader_key)
+            if not raw:
+                return 0
+            try:
+                raw_s = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                parsed = json.loads(raw_s)
+                if not isinstance(parsed, dict):
+                    return 0
+                if (
+                    str(parsed.get("leader_id") or "") == str(expected_node_id)
+                    and int(parsed.get("term", -1)) == int(expected_term_str)
+                ):
+                    await self.set(leader_key, renew_payload, ex=int(ttl_str))
+                    return 1
+            except Exception:
+                return 0
+            return 0
+
+        # LeaderElectionManager compare-and-delete (step_down) Lua script
+        if 'tostring(parsed["leader_id"] or "")' in script and 'redis.call("DEL"' in script and numkeys == 1 and len(args) >= 3:
+            leader_key, expected_node_id, expected_term_str = args[:3]
+            raw = await self.get(leader_key)
+            if not raw:
+                return 0
+            raw_s = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            try:
+                parsed = json.loads(raw_s)
+                if isinstance(parsed, dict):
+                    if str(parsed.get("leader_id") or "") == str(expected_node_id):
+                        if str(expected_term_str) == "" or int(parsed.get("term", -1)) == int(expected_term_str):
+                            await self.delete(leader_key)
+                            return 1
+                    return 0
+            except Exception:
+                pass
+            if raw_s == str(expected_node_id):
+                await self.delete(leader_key)
+                return 1
+            return 0
+
         if "processed_scan_ids" in script and numkeys >= 1 and len(args) >= 8:
             batch_key = args[0]
             scan_id, is_fail_str, res_json, err_msg, now_iso, uid, ttl_str = args[1:8]
@@ -554,13 +597,36 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         auth_module.set_auth_redis_client(coord_redis)
         gateway_module.resolver.redis_client = coord_redis
 
-        # 0. OAuth mock MUST be disabled by default (bypass attempt fails with 503)
-        default_gh = self.gateway_client.get(
-            "/api/v1/auth/oauth/github/authorize",
-            params={"mock_email": "operador@luminapv.local", "mock_role": "admin"},
-        )
-        self.assertEqual(default_gh.status_code, 200)
-        self.assertFalse(default_gh.json()["mock_enabled"])
+        # 0. OAuth mock MUST be disabled by default; unconfigured /authorize fails fast with 503
+        #    and with configured credentials mock_* code bypass still cannot forge a login
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "",
+            "GITHUB_CLIENT_SECRET": "",
+            "GOOGLE_CLIENT_ID": "",
+            "GOOGLE_CLIENT_SECRET": "",
+        }):
+            self.assertEqual(
+                self.gateway_client.get(
+                    "/api/v1/auth/oauth/github/authorize",
+                    params={"mock_email": "operador@luminapv.local", "mock_role": "admin"},
+                ).status_code,
+                503,
+            )
+            self.assertEqual(self.gateway_client.get("/api/v1/auth/oauth/google/authorize").status_code, 503)
+
+        with patch.dict(os.environ, {
+            "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "Iv1.e2eprodgithub",
+            "GITHUB_CLIENT_SECRET": "gh-prod-secret",
+        }):
+            default_gh = self.gateway_client.get(
+                "/api/v1/auth/oauth/github/authorize",
+                params={"mock_email": "operador@luminapv.local", "mock_role": "admin"},
+            )
+            self.assertEqual(default_gh.status_code, 200)
+            self.assertFalse(default_gh.json()["mock_enabled"])
+            self.assertIsNone(default_gh.json()["mock_callback_url"])
         self.assertEqual(
             self.gateway_client.get(
                 "/api/v1/auth/oauth/github/callback",
@@ -588,7 +654,9 @@ class TestE2ESystemConsolidation(unittest.TestCase):
 
         with patch.dict(os.environ, {
             "OAUTH_MOCK_ENABLED": "false",
+            "GITHUB_CLIENT_ID": "Iv1.e2eprodgithub",
             "GITHUB_CLIENT_SECRET": "gh-prod-secret",
+            "GOOGLE_CLIENT_ID": "1234567890-e2e.apps.googleusercontent.com",
             "GOOGLE_CLIENT_SECRET": "gg-prod-secret",
         }):
             with patch("node1_gateway.auth.httpx.AsyncClient", FakeHttp):
@@ -1059,7 +1127,32 @@ class TestE2ESystemConsolidation(unittest.TestCase):
         self.assertGreater(asyncio.run(coord_redis.llen(LOGS_REDIS_KEY)), 0)
         ring_buffer_handler.clear()
 
-        logs = self.gateway_client.get("/api/v1/logs/recent", params={"correlation_id": cid, "limit": 50}).json()
+        self.assertEqual(
+            self.gateway_client.get("/api/v1/logs/recent", params={"correlation_id": cid, "limit": 50}).status_code,
+            401,
+        )
+        op_reg = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "E2E Logs Op",
+                "email": f"e2e.logs.{cid}@luminapv.local",
+                "password": "OperatorPassword!2026",
+                "role": "operator",
+            },
+        )
+        if op_reg.status_code not in (200, 201):
+            op_reg = self.gateway_client.post(
+                "/api/auth/login",
+                json={"email": f"e2e.logs.{cid}@luminapv.local", "password": "OperatorPassword!2026"},
+            )
+        op_hdr = {"Authorization": f"Bearer {op_reg.json()['access_token']}"}
+        self.gateway_client.cookies.clear()
+
+        logs = self.gateway_client.get(
+            "/api/v1/logs/recent",
+            params={"correlation_id": cid, "limit": 50},
+            headers=op_hdr,
+        ).json()
         services_seen = {it.get("service") for it in logs["items"]}
         events_seen = {it.get("event") for it in logs["items"]}
         self.assertIn("node1_gateway", services_seen)

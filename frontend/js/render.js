@@ -36,6 +36,13 @@ function clearRectifiedBlobCache() {
   _rectifiedBlobCache = {};
 }
 
+function safeCssUrl(rawUrl) {
+  if (!rawUrl) return "";
+  var s = String(rawUrl).trim();
+  if (!/^(blob:|data:image\/|https?:\/\/|\/)/i.test(s)) return "";
+  return s.replace(/[\r\n]/g, "").replace(/[\\'"()]/g, function(ch) { return "\\" + ch; });
+}
+
 /* ---------- render: metrics ---------- */
 function renderMetrics() {
   var s = state.summary;
@@ -269,9 +276,14 @@ function renderViewport() {
   if (m.rectified_image && ga) {
     state.zoom.raster = true;
     if (rb) rb.hidden = true;
+    if (ga.dataset.url) {
+      URL.revokeObjectURL(ga.dataset.url);
+      delete ga.dataset.url;
+    }
     var rectUrl = getRectifiedObjectUrl(m);
     if (ga.dataset.for !== m.module_id || ga.dataset.rectUrl !== rectUrl) {
-      ga.style.backgroundImage = "url('" + rectUrl + "')";
+      var cssRect = safeCssUrl(rectUrl);
+      ga.style.backgroundImage = cssRect ? ("url('" + cssRect + "')") : "none";
       ga.dataset.for = m.module_id;
       ga.dataset.rectUrl = rectUrl;
     }
@@ -283,6 +295,7 @@ function renderViewport() {
   } else if (raster && ga) {
     state.zoom.raster = true;
     if (rb) rb.hidden = true;
+    delete ga.dataset.rectUrl;
     if (ga.dataset.for !== m.filename) {
       if (ga.dataset.url) URL.revokeObjectURL(ga.dataset.url);
       ga.dataset.url = URL.createObjectURL(raster);
@@ -299,12 +312,19 @@ function renderViewport() {
       };
       img.src = url;
     }
-    ga.style.backgroundImage = "url('" + ga.dataset.url + "')";
+    var cssBlob = safeCssUrl(ga.dataset.url);
+    ga.style.backgroundImage = cssBlob ? ("url('" + cssBlob + "')") : "none";
   } else if ((m.image_url || m.presigned_url) && ga) {
     state.zoom.raster = true;
     if (rb) rb.hidden = true;
+    delete ga.dataset.rectUrl;
+    if (ga.dataset.url) {
+      URL.revokeObjectURL(ga.dataset.url);
+      delete ga.dataset.url;
+    }
     var remoteUrl = m.image_url || m.presigned_url;
-    ga.style.backgroundImage = "url('" + remoteUrl + "')";
+    var cssRemote = safeCssUrl(remoteUrl);
+    ga.style.backgroundImage = cssRemote ? ("url('" + cssRemote + "')") : "none";
     ga.dataset.for = m.module_id;
     if (m.image_width && m.image_height) {
       state.zoom.natW = m.image_width;
@@ -314,6 +334,7 @@ function renderViewport() {
   } else if (ga) {
     state.zoom.raster = false;
     if (rb) rb.hidden = false;
+    delete ga.dataset.rectUrl;
     if (ga.dataset.url) {
       URL.revokeObjectURL(ga.dataset.url);
       delete ga.dataset.url;
@@ -397,6 +418,8 @@ function renderViewportState() {
   var m = activeModule();
   if (state.loading) {
     host.innerHTML = loadingMarkup();
+    var cb = $("#cancelBtn");
+    if (cb && typeof cancel === "function") cb.addEventListener("click", cancel);
     return;
   }
   if (!m) {
@@ -554,7 +577,7 @@ function renderInspector() {
     if (m) {
       var rHtml = m.cache_hit ? '<span class="tag-cache">CACHE HIT</span>' : (m.replicated ? '<span class="tag-rep">REPLICADO (RYW)</span>' : '<span class="tag-replica">SÍNCRONO</span>');
       if (m.model_sha256) {
-        rHtml += ' <span class="mono" style="font-size:9.5px;color:var(--muted2)" title="SHA-256 do best.pt: ' + esc(m.model_sha256) + '">[' + m.model_sha256.slice(0, 6) + '…]</span>';
+        rHtml += ' <span class="mono" style="font-size:9.5px;color:var(--muted2)" title="SHA-256 do best.pt: ' + esc(m.model_sha256) + '">[' + esc(String(m.model_sha256).slice(0, 6)) + '…]</span>';
       }
       insRep.innerHTML = rHtml;
     } else {
@@ -695,7 +718,9 @@ function renderObservability() {
 
   if (logBody) {
     var logs = Array.isArray(obs.logs) ? obs.logs : [];
-    if (!logs.length) {
+    if (obs.logsError) {
+      logBody.innerHTML = '<tr><td colspan="6" class="empty-mini">' + esc(obs.logsError) + '</td></tr>';
+    } else if (!logs.length) {
       logBody.innerHTML = '<tr><td colspan="6" class="empty-mini">Nenhum log estruturado encontrado para o filtro atual.</td></tr>';
     } else {
       logBody.innerHTML = logs.map(function(entry) {
@@ -943,8 +968,8 @@ function renderAll() {
   renderJson();
   renderTopology();
   renderHistory();
-  if (typeof renderActiveLearning === "function") renderActiveLearning();
   renderAuthUI();
+  if (typeof renderActiveLearning === "function") renderActiveLearning();
   setStatusBar(state.loading ? "busy" : (state.errorId ? "erro" : "idle"));
   var dd = $("#dockDist");
   if (state.distAnimated && dd && !dd.hidden) {
@@ -1157,8 +1182,49 @@ function renderAuthUI() {
 
   var oauthGhBtn = $("#oauthGithubBtn");
   var oauthGgBtn = $("#oauthGoogleBtn");
-  if (oauthGhBtn) oauthGhBtn.disabled = !!a.loading;
-  if (oauthGgBtn) oauthGgBtn.disabled = !!a.loading;
+  var oauthHint = $("#oauthStatusHint");
+  var providersStatus = a.oauthProviders || null;
+  var ghStatus = (providersStatus && providersStatus.github) ? providersStatus.github : null;
+  var ggStatus = (providersStatus && providersStatus.google) ? providersStatus.google : null;
+
+  if (oauthGhBtn) {
+    var ghUnavailable = !!(ghStatus && ghStatus.available === false);
+    oauthGhBtn.disabled = !!a.loading || ghUnavailable;
+    if (ghUnavailable) {
+      oauthGhBtn.setAttribute("aria-disabled", "true");
+      oauthGhBtn.title = "OAuth GitHub não configurado no servidor.";
+    } else {
+      oauthGhBtn.removeAttribute("aria-disabled");
+      oauthGhBtn.title = (ghStatus && ghStatus.mock_enabled)
+        ? "Modo desenvolvimento OAuth (GitHub simulado)"
+        : "Entrar com GitHub";
+    }
+  }
+  if (oauthGgBtn) {
+    var ggUnavailable = !!(ggStatus && ggStatus.available === false);
+    oauthGgBtn.disabled = !!a.loading || ggUnavailable;
+    if (ggUnavailable) {
+      oauthGgBtn.setAttribute("aria-disabled", "true");
+      oauthGgBtn.title = "OAuth Google não configurado no servidor.";
+    } else {
+      oauthGgBtn.removeAttribute("aria-disabled");
+      oauthGgBtn.title = (ggStatus && ggStatus.mock_enabled)
+        ? "Modo desenvolvimento OAuth (Google simulado)"
+        : "Entrar com Google";
+    }
+  }
+  if (oauthHint) {
+    if (ghStatus && ggStatus && ghStatus.available === false && ggStatus.available === false) {
+      oauthHint.hidden = false;
+      oauthHint.textContent = "Login OAuth indisponível no momento (credenciais não configuradas). Entre com e-mail e senha.";
+    } else if ((ghStatus && ghStatus.mock_enabled) || (ggStatus && ggStatus.mock_enabled)) {
+      oauthHint.hidden = false;
+      oauthHint.textContent = "OAuth em modo sandbox de desenvolvimento local.";
+    } else {
+      oauthHint.hidden = true;
+      oauthHint.textContent = "";
+    }
+  }
 
   if (btnLabel) {
     btnLabel.textContent = (a.authenticated && a.user) ? "Sair" : "Entrar";
@@ -1200,6 +1266,9 @@ function openAuthModal(mode, errorMsg) {
   state.auth.error = errorMsg || null;
   backdrop.hidden = false;
   renderAuthUI();
+  if (state.auth.oauthProviders === null && typeof fetchAuthStatus === "function") {
+    fetchAuthStatus();
+  }
   var firstInput = state.auth.mode === "register" ? $("#authName") : $("#authEmail");
   if (firstInput) setTimeout(function() { firstInput.focus(); }, 30);
 }

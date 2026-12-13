@@ -65,6 +65,12 @@ def sanitize_filename(filename: Optional[str]) -> str:
     return cleaned or "module.png"
 
 
+def _sanitize_user_id(user_id: Optional[str]) -> str:
+    """Normalizes a user_id for safe S3 prefix construction across reads and writes."""
+    raw_uid = (user_id or "").strip().replace("\\", "/")
+    return _SAFE_FILENAME_RE.sub("_", raw_uid).strip("._")
+
+
 def build_user_partition_keys(
     user_id: Optional[str],
     scan_id: str,
@@ -80,12 +86,13 @@ def build_user_partition_keys(
         Image:  anonymous/scans/{scan_id}_{filename}
         Report: anonymous/reports/{scan_id}_{module_id}.json
     """
-    clean_uid = (user_id or "").strip()
+    clean_uid = _sanitize_user_id(user_id)
     prefix = f"users/{clean_uid}" if clean_uid and clean_uid != "anonymous" else "anonymous"
+    safe_scan_id = _SAFE_FILENAME_RE.sub("_", str(scan_id or "").strip().replace("\\", "/")).strip("._") or "scan"
     safe_name = sanitize_filename(filename)
-    safe_mod_id = _SAFE_FILENAME_RE.sub("_", str(module_id).strip()) or "MOD"
-    image_key = f"{prefix}/scans/{scan_id}_{safe_name}"
-    report_key = f"{prefix}/reports/{scan_id}_{safe_mod_id}.json"
+    safe_mod_id = _SAFE_FILENAME_RE.sub("_", str(module_id).strip().replace("\\", "/")).strip("._") or "MOD"
+    image_key = f"{prefix}/scans/{safe_scan_id}_{safe_name}"
+    report_key = f"{prefix}/reports/{safe_scan_id}_{safe_mod_id}.json"
     return image_key, report_key
 
 
@@ -542,7 +549,8 @@ class UserHistoryService:
         for mod in modules or []:
             if not isinstance(mod, dict):
                 continue
-            scan_uid = str(mod.get("scan_id") or "").strip() or uuid.uuid4().hex[:12]
+            raw_scan = str(mod.get("scan_id") or "").strip().replace("\\", "/")
+            scan_uid = _SAFE_FILENAME_RE.sub("_", raw_scan).strip("._") or uuid.uuid4().hex[:12]
             if scan_uid in existing_scan_ids:
                 continue
             existing_scan_ids.add(scan_uid)
@@ -588,23 +596,45 @@ class UserHistoryService:
                     seen_scan_ids.add(sid)
 
         # 2. Attempt to list from S3 under users/{user_id}/reports/ if S3 client is configured
+        s3_total_reports = 0
         s3 = self.get_s3_client()
         if s3 is not None:
-            prefix = f"users/{user_id}/reports/"
+            safe_uid = _sanitize_user_id(user_id) or "anonymous"
+            prefix = f"users/{safe_uid}/reports/"
             try:
-                list_resp = await asyncio.to_thread(
-                    s3.list_objects_v2,
-                    Bucket=self.bucket_name,
-                    Prefix=prefix
-                )
-                if isinstance(list_resp, dict) and isinstance(list_resp.get("Contents"), list):
-                    report_keys = [
-                        obj["Key"] for obj in list_resp["Contents"]
-                        if isinstance(obj.get("Key"), str) and obj["Key"].endswith(".json")
-                    ]
-                    # Sort keys to prioritize most recent files before fetching
-                    report_keys.sort(reverse=True)
-                    target_keys = report_keys[:limit] if limit > 0 else report_keys
+                all_s3_objs: List[Dict[str, Any]] = []
+                next_token: Optional[str] = None
+                while True:
+                    list_kwargs: Dict[str, Any] = {
+                        "Bucket": self.bucket_name,
+                        "Prefix": prefix,
+                    }
+                    if next_token:
+                        list_kwargs["ContinuationToken"] = next_token
+                    list_resp = await asyncio.to_thread(s3.list_objects_v2, **list_kwargs)
+                    if not isinstance(list_resp, dict):
+                        break
+                    contents = list_resp.get("Contents")
+                    if isinstance(contents, list):
+                        for obj in contents:
+                            key_str = obj.get("Key") if isinstance(obj, dict) else None
+                            if isinstance(key_str, str) and key_str.endswith(".json"):
+                                all_s3_objs.append(obj)
+                    if list_resp.get("IsTruncated") and list_resp.get("NextContinuationToken"):
+                        next_token = str(list_resp["NextContinuationToken"])
+                    else:
+                        break
+
+                if all_s3_objs:
+                    def _hist_obj_sort_key(obj: Dict[str, Any]) -> Tuple[str, str]:
+                        lm = obj.get("LastModified")
+                        lm_str = lm.isoformat() if hasattr(lm, "isoformat") else str(lm or "")
+                        return (lm_str, str(obj.get("Key") or ""))
+
+                    sorted_objs = sorted(all_s3_objs, key=_hist_obj_sort_key, reverse=True)
+                    report_keys = [str(o["Key"]) for o in sorted_objs]
+                    s3_total_reports = len(set(report_keys))
+                    target_keys = report_keys[:offset + limit] if limit > 0 else report_keys
 
                     s3_sem = asyncio.Semaphore(16)
 
@@ -612,11 +642,15 @@ class UserHistoryService:
                         get_resp = s3.get_object(Bucket=self.bucket_name, Key=key)
                         body_stream = get_resp.get("Body") if isinstance(get_resp, dict) else None
                         if body_stream and hasattr(body_stream, "read"):
-                            raw_bytes = body_stream.read()
-                            if isinstance(raw_bytes, (bytes, bytearray)):
-                                return json.loads(raw_bytes.decode("utf-8"))
-                            if isinstance(raw_bytes, str):
-                                return json.loads(raw_bytes)
+                            try:
+                                raw_bytes = body_stream.read()
+                                if isinstance(raw_bytes, (bytes, bytearray)):
+                                    return json.loads(raw_bytes.decode("utf-8"))
+                                if isinstance(raw_bytes, str):
+                                    return json.loads(raw_bytes)
+                            finally:
+                                if hasattr(body_stream, "close"):
+                                    body_stream.close()
                         return None
 
                     async def fetch_single_s3_report(key: str) -> Optional[Dict[str, Any]]:
@@ -657,7 +691,7 @@ class UserHistoryService:
 
         all_records = list(records_by_key.values())
         all_records.sort(key=lambda r: str(r.get("timestamp", "")), reverse=True)
-        total = len(all_records)
+        total = max(len(all_records), s3_total_reports)
 
         sliced = all_records[offset: offset + limit] if limit > 0 else all_records[offset:]
         enriched_items = [self._enrich_with_urls(item) for item in sliced]
@@ -824,7 +858,8 @@ class UserHistoryService:
 
         s3 = self.get_s3_client()
         if s3 is not None:
-            prefix = f"users/{user_id}/batches/"
+            safe_uid = _sanitize_user_id(user_id) or "anonymous"
+            prefix = f"users/{safe_uid}/batches/"
             try:
                 list_resp = await asyncio.to_thread(
                     s3.list_objects_v2,
@@ -904,13 +939,21 @@ class UserHistoryService:
         if s3 is not None:
             direct_key = build_user_batch_key(user_id, batch_id)
             try:
-                resp = await asyncio.to_thread(s3.get_object, Bucket=self.bucket_name, Key=direct_key)
-                body_stream = resp.get("Body") if isinstance(resp, dict) else None
-                if body_stream and hasattr(body_stream, "read"):
-                    raw = body_stream.read()
-                    s3_b = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
-                    if isinstance(s3_b, dict) and s3_b.get("user_id", user_id) == user_id:
-                        candidate = self._pick_fresher_batch(candidate, s3_b)
+                def _read_batch_sync() -> Optional[Dict[str, Any]]:
+                    resp = s3.get_object(Bucket=self.bucket_name, Key=direct_key)
+                    body_stream = resp.get("Body") if isinstance(resp, dict) else None
+                    if body_stream and hasattr(body_stream, "read"):
+                        try:
+                            raw = body_stream.read()
+                            return json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+                        finally:
+                            if hasattr(body_stream, "close"):
+                                body_stream.close()
+                    return None
+
+                s3_b = await asyncio.to_thread(_read_batch_sync)
+                if isinstance(s3_b, dict) and s3_b.get("user_id", user_id) == user_id:
+                    candidate = self._pick_fresher_batch(candidate, s3_b)
             except Exception:
                 pass
 
@@ -1071,17 +1114,37 @@ async def get_user_history_image(
     if detail and detail.get("s3_image_key"):
         s3 = service.get_s3_client()
         if s3 is not None:
+            s3_key = str(detail["s3_image_key"])
+            lower_key = s3_key.lower()
+            inferred_ctype = (
+                "image/webp" if lower_key.endswith(".webp")
+                else "image/jpeg" if lower_key.endswith((".jpg", ".jpeg"))
+                else "image/tiff" if lower_key.endswith((".tif", ".tiff"))
+                else "image/png"
+            )
             try:
-                resp = await asyncio.to_thread(
-                    s3.get_object,
-                    Bucket=service.bucket_name,
-                    Key=detail["s3_image_key"]
-                )
-                body = resp.get("Body") if isinstance(resp, dict) else None
-                if body and hasattr(body, "read"):
-                    data = body.read()
-                    if isinstance(data, (bytes, bytearray)):
-                        return Response(content=bytes(data), media_type="image/png")
+                def _read_image_sync() -> Optional[Tuple[bytes, str]]:
+                    resp = s3.get_object(Bucket=service.bucket_name, Key=s3_key)
+                    body = resp.get("Body") if isinstance(resp, dict) else None
+                    resp_ctype = resp.get("ContentType") if isinstance(resp, dict) else None
+                    media_type = (
+                        resp_ctype
+                        if isinstance(resp_ctype, str) and resp_ctype.startswith("image/")
+                        else inferred_ctype
+                    )
+                    if body and hasattr(body, "read"):
+                        try:
+                            raw = body.read()
+                            if isinstance(raw, (bytes, bytearray)):
+                                return bytes(raw), media_type
+                        finally:
+                            if hasattr(body, "close"):
+                                body.close()
+                    return None
+
+                img_res = await asyncio.to_thread(_read_image_sync)
+                if img_res is not None:
+                    return Response(content=img_res[0], media_type=img_res[1])
             except Exception:
                 pass
 

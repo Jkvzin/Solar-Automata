@@ -199,6 +199,22 @@ def _safe_s3_segment(value: Optional[str], fallback: str = "item") -> str:
     return cleaned or fallback
 
 
+def _read_s3_object_bytes(s3_client: Any, bucket: str, key: str) -> Optional[bytes]:
+    resp = s3_client.get_object(Bucket=bucket, Key=key)
+    body = resp.get("Body") if isinstance(resp, dict) else None
+    if body is None:
+        return None
+    try:
+        return body.read()
+    finally:
+        close_fn = getattr(body, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
 class TransientTaskError(Exception):
     """Represents a temporary I/O, network, timeout or S3/Redis glitch eligible for retry."""
 
@@ -353,16 +369,14 @@ class WorkerTaskConsumer:
         # 1. Try AWS S3 if enabled
         if self._s3_client is not None and self.bucket_name and s3_image_key:
             try:
-                resp = await asyncio.to_thread(
-                    self._s3_client.get_object,
-                    Bucket=self.bucket_name,
-                    Key=s3_image_key
+                data = await asyncio.to_thread(
+                    _read_s3_object_bytes,
+                    self._s3_client,
+                    self.bucket_name,
+                    s3_image_key,
                 )
-                body = resp.get("Body")
-                if body:
-                    data = body.read()
-                    if data:
-                        return data
+                if data:
+                    return data
             except Exception as exc:
                 if is_transient_error(exc):
                     transient_s3_error = exc
@@ -657,23 +671,28 @@ class WorkerTaskConsumer:
                         proc_list.pop(idx)
                         break
 
-    async def _move_to_dlq(self, task: Dict[str, Any], reason: str, use_redis: bool = True) -> None:
+    async def _move_to_dlq(self, task: Dict[str, Any], reason: str, use_redis: bool = True) -> bool:
         dlq_entry = {
             **task,
             "dlq_reason": reason,
             "failed_by_node": task.get("failed_by_node") or self.node_id,
             "moved_to_dlq_at": datetime.now(timezone.utc).isoformat(),
         }
-        async with _SHARED_LOCK:
-            _SHARED_LOCAL_DLQ.append(dlq_entry)
-
         if use_redis:
             client = await self.get_redis()
-            if client is not None:
-                try:
-                    await client.rpush(DLQ_KEY, json.dumps(dlq_entry))
-                except Exception as exc:
-                    logger.debug(f"[{self.node_id}] Redis DLQ push error: {exc}")
+            if client is None:
+                logger.warning(f"[{self.node_id}] Redis unavailable while moving '{task.get('scan_id')}' to DLQ.")
+                return False
+            try:
+                await client.rpush(DLQ_KEY, json.dumps(dlq_entry))
+                return True
+            except Exception as exc:
+                logger.warning(f"[{self.node_id}] Redis DLQ push error: {exc}")
+                return False
+
+        async with _SHARED_LOCK:
+            _SHARED_LOCAL_DLQ.append(dlq_entry)
+        return True
 
     async def _requeue_task_for_retry(
         self,
@@ -690,7 +709,12 @@ class WorkerTaskConsumer:
         if next_attempt > self.max_retries:
             err = f"Max task retries ({self.max_retries}) exceeded for '{scan_id}': {reason}"
             logger.error(f"[{self.node_id}] Moving task '{scan_id}' to DLQ: {err}")
-            await self._move_to_dlq(task, reason=err, use_redis=(source == "redis"))
+            dlq_ok = await self._move_to_dlq(task, reason=err, use_redis=(source == "redis"))
+            if source == "redis" and not dlq_ok:
+                logger.error(
+                    f"[{self.node_id}] Failed to push '{scan_id}' to Redis DLQ; preserving task in {self.processing_queue_key}."
+                )
+                return
             await self.update_batch_tracker(
                 batch_id,
                 None,
@@ -711,11 +735,18 @@ class WorkerTaskConsumer:
         }
         if source == "redis":
             client = await self.get_redis()
-            if client is not None:
-                try:
-                    await client.rpush(TASK_QUEUE_KEY, json.dumps(retry_task))
-                except Exception as exc:
-                    logger.debug(f"[{self.node_id}] Failed to requeue '{scan_id}' in Redis: {exc}")
+            if client is None:
+                logger.error(
+                    f"[{self.node_id}] Redis unavailable during retry of '{scan_id}'; preserving task in {self.processing_queue_key}."
+                )
+                return
+            try:
+                await client.rpush(TASK_QUEUE_KEY, json.dumps(retry_task))
+            except Exception as exc:
+                logger.error(
+                    f"[{self.node_id}] Failed to requeue '{scan_id}' in Redis ({exc}); preserving task in {self.processing_queue_key}."
+                )
+                return
         else:
             async with _SHARED_LOCK:
                 _SHARED_LOCAL_TASK_QUEUE.append(retry_task)
@@ -875,18 +906,25 @@ class WorkerTaskConsumer:
 
                     if result_payload.get("rectified_image"):
                         try:
-                            b64_data = str(result_payload["rectified_image"]).split(",")[-1]
+                            rect_uri = str(result_payload["rectified_image"])
+                            b64_data = rect_uri.split(",")[-1]
                             annotated_bytes = base64.b64decode(b64_data)
-                            annotated_key = f"inspections/{batch_id}/{scan_id}_annotated.png"
+                            is_png = (
+                                rect_uri.lower().startswith("data:image/png")
+                                or annotated_bytes.startswith(b"\x89PNG")
+                            )
+                            annot_ext = "png" if is_png else "jpg"
+                            annot_mime = "image/png" if is_png else "image/jpeg"
+                            annotated_key = f"inspections/{batch_id}/{scan_id}_annotated.{annot_ext}"
                             s3_upload_coros.append(
-                                _safe_s3_put(annotated_key, annotated_bytes, "image/png", "batch_annotated")
+                                _safe_s3_put(annotated_key, annotated_bytes, annot_mime, "batch_annotated")
                             )
                             if is_authenticated:
                                 safe_uid = _safe_s3_segment(task_uid, "anonymous")
-                                user_annot_key = f"users/{safe_uid}/scans/{scan_id}_annotated.png"
+                                user_annot_key = f"users/{safe_uid}/scans/{scan_id}_annotated.{annot_ext}"
                                 result_payload["s3_annotated_key"] = user_annot_key
                                 s3_upload_coros.append(
-                                    _safe_s3_put(user_annot_key, annotated_bytes, "image/png", "user_annotated")
+                                    _safe_s3_put(user_annot_key, annotated_bytes, annot_mime, "user_annotated")
                                 )
                         except Exception as b64_err:
                             logger.debug(f"Failed to decode rectified_image for S3 upload: {b64_err}")
@@ -1171,9 +1209,15 @@ class WorkerTaskConsumer:
             if client is not None:
                 try:
                     await client.rpush(TASK_QUEUE_KEY, json.dumps(recovered_task))
-                    await client.incr(RECOVERED_TASKS_COUNTER_KEY)
                 except Exception as exc:
-                    logger.debug(f"[{self.node_id}] Redis requeue error for orphan '{scan_id}': {exc}")
+                    logger.warning(
+                        f"[{self.node_id}] Redis requeue error for orphan '{scan_id}' ({exc}); preserving task in processing queue."
+                    )
+                    return 0, 0
+                try:
+                    await client.incr(RECOVERED_TASKS_COUNTER_KEY)
+                except Exception as incr_exc:
+                    logger.debug(f"[{self.node_id}] Failed to increment recovered counter: {incr_exc}")
             else:
                 async with _SHARED_LOCK:
                     _SHARED_LOCAL_TASK_QUEUE.append(recovered_task)
@@ -1192,14 +1236,21 @@ class WorkerTaskConsumer:
             f"Task '{scan_id}' exceeded MAX_TASK_RETRIES={self.max_retries} "
             f"after worker failure/timeout ({reason})."
         )
-        await self._move_to_dlq(task, reason=err, use_redis=(client is not None))
+        dlq_ok = await self._move_to_dlq(task, reason=err, use_redis=(client is not None))
+        if client is not None and not dlq_ok:
+            logger.warning(
+                f"[{self.node_id}] Redis DLQ push error for orphan '{scan_id}'; preserving task in processing queue."
+            )
+            return 0, 0
         await self.update_batch_tracker(
             batch_id,
             None,
             is_failure=True,
             error_msg=err,
+            user_id=task.get("user_id"),
             scan_id=scan_id,
         )
+        self.tasks_failed += 1
         logger.error(f"[{self.node_id}] LEADER REAPER moved task '{scan_id}' to DLQ: {err}")
         return 0, 1
 
@@ -1271,14 +1322,14 @@ class WorkerTaskConsumer:
                                 self._missing_inflight_seen[seen_key] = current_ts
 
                         if not owner_alive or timed_out:
-                            removed = await client.lrem(proc_key, 1, raw_item)
-                            if removed:
+                            task_with_owner = {**task, "recovered_from_node": owner_node}
+                            reason = "heartbeat_expired" if not owner_alive else "processing_timeout"
+                            req_d, dlq_d = await self._reap_single_orphan(task_with_owner, reason, client)
+                            if (req_d + dlq_d) > 0:
+                                await client.lrem(proc_key, 1, raw_item)
                                 self._missing_inflight_seen.pop(seen_key, None)
                                 if scan_id:
                                     await client.delete(self.inflight_key(scan_id))
-                                task_with_owner = {**task, "recovered_from_node": owner_node}
-                                reason = "heartbeat_expired" if not owner_alive else "processing_timeout"
-                                req_d, dlq_d = await self._reap_single_orphan(task_with_owner, reason, client)
                                 requeued += req_d
                                 moved_to_dlq += dlq_d
                 return {"inspected": inspected, "requeued": requeued, "moved_to_dlq": moved_to_dlq}
@@ -1408,16 +1459,16 @@ class WorkerTaskConsumer:
                     except Exception:
                         await client.lrem(self.processing_queue_key, 1, raw_item)
                         continue
-                    removed = await client.lrem(self.processing_queue_key, 1, raw_item)
-                    if removed:
+                    req_d, dlq_d = await self._reap_single_orphan(
+                        {**task, "recovered_from_node": self.node_id},
+                        "worker_restart_recovery",
+                        client,
+                    )
+                    if (req_d + dlq_d) > 0:
+                        await client.lrem(self.processing_queue_key, 1, raw_item)
                         scan_id = str(task.get("scan_id") or "").strip()
                         if scan_id:
                             await client.delete(self.inflight_key(scan_id))
-                        req_d, _ = await self._reap_single_orphan(
-                            {**task, "recovered_from_node": self.node_id},
-                            "worker_restart_recovery",
-                            client,
-                        )
                         recovered += req_d
                 return recovered
             except Exception as exc:
@@ -1463,6 +1514,16 @@ class WorkerTaskConsumer:
                     pass
         self._task = None
         self._reaper_task = None
+        client = self.redis_client
+        self.redis_client = None
+        if client is not None:
+            try:
+                if hasattr(client, "aclose"):
+                    await client.aclose()
+                elif hasattr(client, "close"):
+                    await client.close()
+            except Exception as exc:
+                logger.debug(f"[{self.node_id}] Error closing Redis client on stop: {exc}")
 
     def get_stats(self) -> Dict[str, Any]:
         return {
