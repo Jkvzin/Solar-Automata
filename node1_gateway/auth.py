@@ -43,6 +43,7 @@ try:
     from node1_gateway.security import (
         INSECURE_DEFAULT_DATA_KEY,
         INSECURE_DEFAULT_JWT_SECRET,
+        INSECURE_DEFAULT_OPERATOR_PASSWORD,
         SENSITIVE_USER_FIELDS,
         SSE_S3_ENCRYPTION_PARAMS,
         data_encryptor,
@@ -53,6 +54,7 @@ except ImportError:
     from security import (
         INSECURE_DEFAULT_DATA_KEY,
         INSECURE_DEFAULT_JWT_SECRET,
+        INSECURE_DEFAULT_OPERATOR_PASSWORD,
         SENSITIVE_USER_FIELDS,
         SSE_S3_ENCRYPTION_PARAMS,
         data_encryptor,
@@ -81,7 +83,28 @@ validate_security_configuration(
     jwt_secret=JWT_SECRET_KEY,
     data_key=os.getenv("DATA_ENCRYPTION_KEY"),
     internal_token=os.getenv("INTERNAL_SERVICE_TOKEN"),
+    default_operator_password=os.getenv("DEFAULT_OPERATOR_PASSWORD"),
 )
+
+
+def _is_production_env() -> bool:
+    return os.getenv("LUMINAPV_ENV", "development").strip().lower() in ("production", "prod")
+
+
+# In production, SEED_DEFAULT_OPERATOR=true seeds the initial operator only for AUTH_STORAGE_BACKEND=memory;
+# when AUTH_STORAGE_BACKEND=s3 in production, NoSuchKey never falls back to memory, so provision initial
+# admin accounts directly under the S3 `auth/users/` prefix.
+def _should_seed_default_operator() -> bool:
+    if not _is_production_env():
+        return True
+    want_seed = os.getenv("SEED_DEFAULT_OPERATOR", "false").strip().lower() in ("true", "1", "yes")
+    explicit_pwd = (os.getenv("DEFAULT_OPERATOR_PASSWORD") or "").strip()
+    return bool(
+        want_seed
+        and explicit_pwd
+        and explicit_pwd != INSECURE_DEFAULT_OPERATOR_PASSWORD
+        and len(explicit_pwd) >= 12
+    )
 
 AUTH_STORAGE_BACKEND = os.getenv("AUTH_STORAGE_BACKEND", "memory").lower()  # "memory" | "s3"
 AUTH_S3_BUCKET = os.getenv(
@@ -536,7 +559,14 @@ def _validate_jwt_structure_and_signature(token: str) -> Dict[str, Any]:
         )
 
     header_b64, payload_b64, sig_b64 = token.split(".")
-    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    try:
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    except UnicodeEncodeError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token de autenticação malformado (caracteres não-ASCII).",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
     expected_sig = hmac.new(JWT_SECRET_KEY.encode("utf-8"), signing_input, hashlib.sha256).digest()
 
     try:
@@ -557,6 +587,8 @@ def _validate_jwt_structure_and_signature(token: str) -> Dict[str, Any]:
 
     try:
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Payload JSON must be an object")
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -565,7 +597,14 @@ def _validate_jwt_structure_and_signature(token: str) -> Dict[str, Any]:
         )
 
     now_ts = int(time.time())
-    exp = int(payload.get("exp", 0))
+    try:
+        exp = int(payload.get("exp", 0))
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Campo 'exp' do token inválido.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
     if exp <= now_ts:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -777,6 +816,13 @@ class InMemoryUserRepository(UserRepository):
     async def update_user(self, user: UserRecord) -> UserRecord:
         email_norm = user.email.strip().lower()
         async with self._lock:
+            prev = self._users_by_id.get(user.user_id)
+            owner_of_new_email = self._email_to_id.get(email_norm)
+            if owner_of_new_email is not None and owner_of_new_email != user.user_id:
+                raise ValueError(f"Email '{email_norm}' already registered.")
+            if prev is not None and prev.email != email_norm:
+                if self._email_to_id.get(prev.email) == user.user_id:
+                    self._email_to_id.pop(prev.email, None)
             record = user.model_copy(
                 update={
                     "email": email_norm,
@@ -790,6 +836,30 @@ class InMemoryUserRepository(UserRepository):
     async def list_users(self) -> List[UserRecord]:
         async with self._lock:
             return [u.model_copy(deep=True) for u in self._users_by_id.values()]
+
+
+def _read_s3_json(s3_client: Any, bucket: str, key: str) -> Dict[str, Any]:
+    resp = s3_client.get_object(Bucket=bucket, Key=key)
+    body = resp["Body"]
+    try:
+        raw = body.read().decode("utf-8")
+        return json.loads(raw)
+    finally:
+        close_fn = getattr(body, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
+def _is_s3_not_found(exc: Exception) -> bool:
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        code = str((resp.get("Error") or {}).get("Code") or "")
+        if code in ("NoSuchKey", "404", "NotFound"):
+            return True
+    return "NoSuchKey" in str(exc) or isinstance(exc, KeyError)
 
 
 class S3UserRepository(UserRepository):
@@ -808,7 +878,7 @@ class S3UserRepository(UserRepository):
         self.bucket_name = bucket_name
         self.prefix = prefix.strip("/")
         self.s3_client = s3_client
-        self.fallback = fallback_repo or InMemoryUserRepository(seed_default=True)
+        self.fallback = fallback_repo or InMemoryUserRepository(seed_default=not _is_production_env())
 
     @property
     def backend_name(self) -> str:
@@ -825,15 +895,17 @@ class S3UserRepository(UserRepository):
     async def get_user_by_id(self, user_id: str) -> Optional[UserRecord]:
         if self.s3_client is not None:
             try:
-                resp = await asyncio.to_thread(
-                    self.s3_client.get_object,
-                    Bucket=self.bucket_name,
-                    Key=self._user_key(user_id)
+                raw_obj = await asyncio.to_thread(
+                    _read_s3_json,
+                    self.s3_client,
+                    self.bucket_name,
+                    self._user_key(user_id),
                 )
-                raw = resp["Body"].read().decode("utf-8")
-                parsed = data_encryptor.decrypt_fields(json.loads(raw), SENSITIVE_USER_FIELDS)
+                parsed = data_encryptor.decrypt_fields(raw_obj, SENSITIVE_USER_FIELDS)
                 return UserRecord(**parsed)
             except Exception as exc:
+                if _is_production_env() and _is_s3_not_found(exc):
+                    return None
                 logger.debug(f"S3 get_user_by_id('{user_id}') fallback: {exc}")
         return await self.fallback.get_user_by_id(user_id)
 
@@ -841,16 +913,18 @@ class S3UserRepository(UserRepository):
         email_norm = email.strip().lower()
         if self.s3_client is not None:
             try:
-                idx_resp = await asyncio.to_thread(
-                    self.s3_client.get_object,
-                    Bucket=self.bucket_name,
-                    Key=self._email_index_key(email_norm)
+                idx_data = await asyncio.to_thread(
+                    _read_s3_json,
+                    self.s3_client,
+                    self.bucket_name,
+                    self._email_index_key(email_norm),
                 )
-                idx_data = json.loads(idx_resp["Body"].read().decode("utf-8"))
                 user_id = idx_data.get("user_id")
                 if user_id:
                     return await self.get_user_by_id(user_id)
             except Exception as exc:
+                if _is_production_env() and _is_s3_not_found(exc):
+                    return None
                 logger.debug(f"S3 get_user_by_email('{email_norm}') fallback: {exc}")
         return await self.fallback.get_user_by_email(email_norm)
 
@@ -930,40 +1004,51 @@ class S3UserRepository(UserRepository):
         if self.s3_client is not None:
             try:
                 prefix = f"{self.prefix}/users/by-id/"
-                resp = await asyncio.to_thread(
-                    self.s3_client.list_objects_v2,
-                    Bucket=self.bucket_name,
-                    Prefix=prefix,
-                )
-                contents = resp.get("Contents", []) if isinstance(resp, dict) else []
-                for obj in contents:
-                    key = obj.get("Key", "")
-                    if not isinstance(key, str) or not key.endswith(".json"):
-                        continue
-                    try:
-                        u_resp = await asyncio.to_thread(
-                            self.s3_client.get_object,
-                            Bucket=self.bucket_name,
-                            Key=key,
-                        )
-                        raw = u_resp["Body"].read().decode("utf-8")
-                        parsed = data_encryptor.decrypt_fields(json.loads(raw), SENSITIVE_USER_FIELDS)
-                        rec = UserRecord(**parsed)
-                        by_id[rec.user_id] = rec
-                        if await self.fallback.get_user_by_id(rec.user_id) is None:
-                            await self.fallback.create_user(rec)
-                        else:
-                            await self.fallback.update_user(rec)
-                    except Exception:
-                        pass
+                continuation_token: Optional[str] = None
+                while True:
+                    list_kwargs: Dict[str, Any] = {
+                        "Bucket": self.bucket_name,
+                        "Prefix": prefix,
+                    }
+                    if continuation_token is not None:
+                        list_kwargs["ContinuationToken"] = continuation_token
+                    resp = await asyncio.to_thread(
+                        self.s3_client.list_objects_v2,
+                        **list_kwargs,
+                    )
+                    contents = resp.get("Contents", []) if isinstance(resp, dict) else []
+                    for obj in contents:
+                        key = obj.get("Key", "")
+                        if not isinstance(key, str) or not key.endswith(".json"):
+                            continue
+                        try:
+                            raw_obj = await asyncio.to_thread(
+                                _read_s3_json,
+                                self.s3_client,
+                                self.bucket_name,
+                                key,
+                            )
+                            parsed = data_encryptor.decrypt_fields(raw_obj, SENSITIVE_USER_FIELDS)
+                            rec = UserRecord(**parsed)
+                            by_id[rec.user_id] = rec
+                        except Exception:
+                            pass
+                    if not isinstance(resp, dict) or not resp.get("IsTruncated"):
+                        break
+                    continuation_token = resp.get("NextContinuationToken")
+                    if not continuation_token:
+                        break
             except Exception as exc:
                 logger.debug(f"S3 list_users fallback: {exc}")
         return list(by_id.values())
 
 
 # Initialize Singleton Repository Instance
-_memory_repo = InMemoryUserRepository(seed_default=True)
+_memory_repo = InMemoryUserRepository(seed_default=_should_seed_default_operator())
 if AUTH_STORAGE_BACKEND == "s3":
+    # Note: In production (`_is_production_env() == True`), S3UserRepository returns None on NoSuchKey
+    # without delegating to `fallback_repo`, so SEED_DEFAULT_OPERATOR only applies to memory backend;
+    # initial admin users for S3 prod must be provisioned directly under `AUTH_S3_PREFIX/users/`.
     try:
         import boto3
         _s3_auth_client = boto3.client("s3", region_name=AWS_REGION)
@@ -973,7 +1058,7 @@ if AUTH_STORAGE_BACKEND == "s3":
         bucket_name=AUTH_S3_BUCKET,
         prefix=AUTH_S3_PREFIX,
         s3_client=_s3_auth_client,
-        fallback_repo=_memory_repo
+        fallback_repo=InMemoryUserRepository(seed_default=not _is_production_env())
     )
 else:
     user_repository = _memory_repo
@@ -1230,7 +1315,13 @@ async def register_operator(
         last_login_at=now_iso
     )
 
-    created = await repo.create_user(new_user)
+    try:
+        created = await repo.create_user(new_user)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"O e-mail '{email_norm}' já está cadastrado no sistema."
+        )
     token, expires_in, expires_at, _ = create_access_token(created)
 
     _set_auth_cookie(response, token, expires_in, request)
@@ -1401,22 +1492,21 @@ async def get_active_session_exchange(
     include_in_schema=False
 )
 async def get_auth_subsystem_status(repo: UserRepository = Depends(get_user_repository)):
-    users = await repo.list_users()
-    return {
+    payload: Dict[str, Any] = {
         "status": "healthy",
         "storage_backend": repo.backend_name,
-        "s3_bucket_target": AUTH_S3_BUCKET,
-        "s3_key_prefix": AUTH_S3_PREFIX,
         "jwt_algorithm": JWT_ALGORITHM,
         "password_kdf": f"PBKDF2-HMAC-SHA256 ({PBKDF2_ITERATIONS} iterations)",
         "enforce_protected_routes": AUTH_ENFORCE_PROTECTED_ROUTES,
         "oauth_providers": ["github", "google"],
         "oauth_providers_status": {p: _get_oauth_provider_status(p) for p in ("github", "google")},
         "oauth_mock_enabled": _is_oauth_mock_enabled(),
-        "registered_operators_count": len(users),
         "rbac_roles": sorted(list(ROLE_SCOPES.keys())),
         "at_rest_encryption": "AES-256-GCM + SSE-S3 (AES256)",
     }
+    if isinstance(repo, InMemoryUserRepository):
+        payload["registered_operators_count"] = len(repo._users_by_id)
+    return payload
 
 
 @auth_router.get(
@@ -1489,20 +1579,27 @@ def _prune_oauth_states() -> None:
 
 
 async def _get_oauth_redis_client() -> Optional[Any]:
-    global _OAUTH_REDIS_CLIENT
     if _OAUTH_REDIS_CLIENT is not None:
         return _OAUTH_REDIS_CLIENT
-    try:
-        import redis.asyncio as aioredis
-        _OAUTH_REDIS_CLIENT = aioredis.from_url(
-            REDIS_URL,
-            decode_responses=True,
-            socket_connect_timeout=0.5,
-            socket_timeout=0.5,
-        )
-        return _OAUTH_REDIS_CLIENT
-    except Exception:
-        return None
+    return await _get_auth_redis_client()
+
+
+async def close_auth_redis_client(shared_client: Optional[Any] = None) -> None:
+    global _AUTH_REDIS_CLIENT, _OAUTH_REDIS_CLIENT
+    clients_to_close: List[Any] = []
+    for candidate in (_AUTH_REDIS_CLIENT, _OAUTH_REDIS_CLIENT):
+        if candidate is not None and candidate is not shared_client and candidate not in clients_to_close:
+            clients_to_close.append(candidate)
+    _AUTH_REDIS_CLIENT = None
+    _OAUTH_REDIS_CLIENT = None
+    for client in clients_to_close:
+        try:
+            if hasattr(client, "aclose"):
+                await client.aclose()
+            elif hasattr(client, "close"):
+                await client.close()
+        except Exception as exc:
+            logger.debug(f"Error closing auth Redis client: {exc}")
 
 
 def _validate_oauth_provider(provider: str) -> str:
@@ -1822,92 +1919,107 @@ async def _exchange_oauth_code_with_provider(
     redirect_uri = state_data.get("redirect_uri") or f"{base_redirect}/api/v1/auth/oauth/{provider}/callback"
     code_verifier = state_data.get("code_verifier", "")
 
-    async with httpx.AsyncClient(timeout=10.0) as http_c:
-        token_resp = await http_c.post(
-            cfg["token_url"],
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "code_verifier": code_verifier,
-                "grant_type": "authorization_code",
-            },
-            headers={"Accept": "application/json"},
-        )
-        if token_resp.status_code >= 400:
-            err_code = "unknown_error"
-            try:
-                err_json = token_resp.json()
-                if isinstance(err_json, dict) and err_json.get("error"):
-                    err_code = str(err_json.get("error"))
-            except Exception:
-                pass
-            logger.warning(
-                f"OAuth token exchange failed for '{provider}' "
-                f"(HTTP {token_resp.status_code}, error={err_code}, redirect_uri={redirect_uri})"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as http_c:
+            token_resp = await http_c.post(
+                cfg["token_url"],
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": code_verifier,
+                    "grant_type": "authorization_code",
+                },
+                headers={"Accept": "application/json"},
             )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Falha ao trocar authorization code com {provider}."
-            )
-        tok_json = token_resp.json()
-        access_tok = tok_json.get("access_token")
-        if not access_tok:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Provedor {provider} não retornou access_token."
-            )
+            if token_resp.status_code >= 400:
+                err_code = "unknown_error"
+                try:
+                    err_json = token_resp.json()
+                    if isinstance(err_json, dict) and err_json.get("error"):
+                        err_code = str(err_json.get("error"))
+                except Exception:
+                    pass
+                logger.warning(
+                    f"OAuth token exchange failed for '{provider}' "
+                    f"(HTTP {token_resp.status_code}, error={err_code}, redirect_uri={redirect_uri})"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Falha ao trocar authorization code com {provider}."
+                )
+            tok_json = token_resp.json()
+            if not isinstance(tok_json, dict):
+                raise ValueError("Invalid token JSON payload")
+            access_tok = tok_json.get("access_token")
+            if not access_tok:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=f"Provedor {provider} não retornou access_token."
+                )
 
-        user_resp = await http_c.get(
-            cfg["userinfo_url"],
-            headers={"Authorization": f"Bearer {access_tok}", "Accept": "application/json"},
-        )
-        if user_resp.status_code >= 400:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Falha ao consultar perfil do usuário em {provider}."
+            user_resp = await http_c.get(
+                cfg["userinfo_url"],
+                headers={"Authorization": f"Bearer {access_tok}", "Accept": "application/json"},
             )
-        profile = user_resp.json()
+            if user_resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Falha ao consultar perfil do usuário em {provider}."
+                )
+            profile = user_resp.json()
+            if not isinstance(profile, dict):
+                raise ValueError("Invalid userinfo JSON payload")
 
-        email = ""
-        if provider == "google":
-            if profile.get("email_verified") is not True:
+            email = ""
+            if provider == "google":
+                if profile.get("email_verified") is not True:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="A conta Google não possui um endereço de e-mail verificado."
+                    )
+                email = (profile.get("email") or "").strip().lower()
+            elif provider == "github":
+                if "emails_url" in cfg:
+                    emails_resp = await http_c.get(
+                        cfg["emails_url"],
+                        headers={"Authorization": f"Bearer {access_tok}", "Accept": "application/json"},
+                    )
+                    if emails_resp.status_code == 200:
+                        emails_list = emails_resp.json()
+                        if not isinstance(emails_list, list):
+                            raise ValueError("Invalid GitHub emails JSON payload")
+                        verified = [e for e in emails_list if isinstance(e, dict) and e.get("verified") is True]
+                        primary = [e for e in verified if e.get("primary")]
+                        chosen = (primary or verified or [{}])[0]
+                        email = (chosen.get("email") or "").strip().lower()
+
+            if not email:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="A conta Google não possui um endereço de e-mail verificado."
+                    detail=f"Não foi possível obter um e-mail verificado do provedor {provider}."
                 )
-            email = (profile.get("email") or "").strip().lower()
-        elif provider == "github":
-            if "emails_url" in cfg:
-                emails_resp = await http_c.get(
-                    cfg["emails_url"],
-                    headers={"Authorization": f"Bearer {access_tok}", "Accept": "application/json"},
-                )
-                if emails_resp.status_code == 200:
-                    emails_list = emails_resp.json()
-                    verified = [e for e in emails_list if isinstance(e, dict) and e.get("verified") is True]
-                    primary = [e for e in verified if e.get("primary")]
-                    chosen = (primary or verified or [{}])[0]
-                    email = (chosen.get("email") or "").strip().lower()
 
-        if not email:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Não foi possível obter um e-mail verificado do provedor {provider}."
-            )
-
-        oauth_sub = str(profile.get("sub") or profile.get("id") or "")
-        name = str(profile.get("name") or profile.get("login") or email.split("@")[0])
-        avatar_url = _sanitize_avatar_url(profile.get("picture") or profile.get("avatar_url"))
-        return {
-            "oauth_sub": oauth_sub,
-            "email": email,
-            "name": name,
-            "avatar_url": avatar_url,
-            "role": "operator",
-            "tokens": tok_json,
-        }
+            oauth_sub = str(profile.get("sub") or profile.get("id") or "")
+            name = str(profile.get("name") or profile.get("login") or email.split("@")[0])
+            avatar_url = _sanitize_avatar_url(profile.get("picture") or profile.get("avatar_url"))
+            return {
+                "oauth_sub": oauth_sub,
+                "email": email,
+                "name": name,
+                "avatar_url": avatar_url,
+                "role": "operator",
+                "tokens": tok_json,
+            }
+    except HTTPException:
+        raise
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning(f"OAuth provider communication/payload error for '{provider}': {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Falha de comunicação ou resposta inválida do provedor OAuth {provider}.",
+        )
 
 
 @auth_router.get(

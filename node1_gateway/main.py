@@ -19,6 +19,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import socket
 import time
 from typing import Any, Dict, List, Optional, Annotated, Tuple
@@ -38,6 +39,8 @@ try:
         UserRecord,
         UserRepository,
         auth_router,
+        close_auth_redis_client,
+        get_current_user,
         get_role_scopes,
         get_user_repository,
         has_scope,
@@ -79,6 +82,8 @@ except ImportError:
         UserRecord,
         UserRepository,
         auth_router,
+        close_auth_redis_client,
+        get_current_user,
         get_role_scopes,
         get_user_repository,
         has_scope,
@@ -498,6 +503,7 @@ async def lifespan(app: FastAPI):
     await sqs_consumer.start()
     yield
     await sqs_consumer.stop()
+    await close_auth_redis_client(shared_client=resolver.redis_client)
     set_auth_redis_client(None)
     if resolver.redis_client is not None:
         try:
@@ -1560,6 +1566,27 @@ async def get_system_metrics(format: Optional[str] = Query(default="json")):
     return snap
 
 
+_LOG_PII_EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+_LOG_PII_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
+_LOG_PII_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
+_LOG_PII_KV_RE = re.compile(
+    r"\b(jti|role|token|access_token|refresh_token|secret|password)\s*([=:])\s*([^\s,;\)\]\}\"']+)",
+    re.IGNORECASE,
+)
+_LOG_PII_USER_ID_RE = re.compile(r"\busr-[a-zA-Z0-9_-]{4,}\b")
+
+
+def _sanitize_log_message_pii(message: Any) -> Any:
+    if not isinstance(message, str) or not message:
+        return message
+    masked = _LOG_PII_EMAIL_RE.sub("[redacted-email]", message)
+    masked = _LOG_PII_BEARER_RE.sub("Bearer [redacted-token]", masked)
+    masked = _LOG_PII_JWT_RE.sub("[redacted-jwt]", masked)
+    masked = _LOG_PII_KV_RE.sub(r"\1\2***", masked)
+    masked = _LOG_PII_USER_ID_RE.sub("usr-***", masked)
+    return masked
+
+
 @app.get("/api/v1/logs/recent", tags=["Observability"])
 async def get_recent_logs(
     limit: int = Query(default=100, ge=1, le=200),
@@ -1567,15 +1594,15 @@ async def get_recent_logs(
     correlation_id: Optional[str] = Query(default=None),
     batch_id: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None),
-    current_user: Optional[UserRecord] = Depends(verify_optional_or_enforced_auth),
+    current_user: UserRecord = Depends(get_current_user),
 ):
     """Returns recent structured JSON logs from Redis ring buffer + local ring buffer."""
-    if current_user is not None and (current_user.role or "").strip().lower() == "viewer":
+    if (current_user.role or "").strip().lower() == "viewer":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Permissão insuficiente: perfil somente leitura não tem acesso aos logs operacionais.",
         )
-    include_pii = bool(current_user is not None and has_scope(current_user, "telemetry:read"))
+    include_pii = bool(has_scope(current_user, "telemetry:read"))
 
     combined: List[Dict[str, Any]] = []
     client = await resolver.get_client()
@@ -1599,9 +1626,12 @@ async def get_recent_logs(
         key = (item.get("timestamp"), item.get("correlation_id"), item.get("event"), item.get("message"))
         if key not in seen:
             seen.add(key)
-            if not include_pii and item.get("user_id") not in (None, "", "anonymous"):
+            if not include_pii:
                 sanitized = dict(item)
-                sanitized["user_id"] = "***"
+                if sanitized.get("user_id") not in (None, "", "anonymous"):
+                    sanitized["user_id"] = "***"
+                if "message" in sanitized:
+                    sanitized["message"] = _sanitize_log_message_pii(sanitized["message"])
                 merged.append(sanitized)
             else:
                 merged.append(item)
