@@ -714,7 +714,9 @@ function renderObservability() {
 
   if (logBody) {
     var logs = Array.isArray(obs.logs) ? obs.logs : [];
-    if (!logs.length) {
+    if (obs.logsError) {
+      logBody.innerHTML = '<tr><td colspan="6" class="empty-mini">' + esc(obs.logsError) + '</td></tr>';
+    } else if (!logs.length) {
       logBody.innerHTML = '<tr><td colspan="6" class="empty-mini">Nenhum log estruturado encontrado para o filtro atual.</td></tr>';
     } else {
       logBody.innerHTML = logs.map(function(entry) {

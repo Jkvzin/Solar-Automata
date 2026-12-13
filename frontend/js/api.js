@@ -1376,7 +1376,10 @@ function fetchObservabilityData() {
   return Promise.all([
     fetch(hUrl, opts).then(function(r) { return r.ok ? r.json() : null; }).catch(function() { return null; }),
     fetch(mUrl, opts).then(function(r) { return r.ok ? r.json() : null; }).catch(function() { return null; }),
-    fetch(lUrl + "?" + params.join("&"), opts).then(function(r) { return r.ok ? r.json() : { items: [] }; }).catch(function() { return { items: [] }; })
+    fetch(lUrl + "?" + params.join("&"), opts).then(function(r) {
+      if (r.status === 401 || r.status === 403) return { items: [], __authDenied: r.status };
+      return r.ok ? r.json() : { items: [] };
+    }).catch(function() { return { items: [] }; })
   ]).then(function(results) {
     if (!state.obs || reqSeq !== state.obs._reqSeq) {
       return state.obs;
@@ -1384,6 +1387,9 @@ function fetchObservabilityData() {
     state.obs.health = results[0];
     state.obs.metrics = results[1];
     state.obs.logs = (results[2] && Array.isArray(results[2].items)) ? results[2].items : [];
+    state.obs.logsError = (results[2] && results[2].__authDenied)
+      ? ("Acesso aos logs requer autenticação/permissão RBAC (HTTP " + results[2].__authDenied + ").")
+      : null;
     state.obs.loading = false;
     if (typeof renderObservability === "function") renderObservability();
     return state.obs;
