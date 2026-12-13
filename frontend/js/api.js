@@ -160,6 +160,9 @@ function clearLocalBatch() {
 function ingestPayload(data, source, opts) {
   if (!data || typeof data !== "object") throw new Error("Payload inválido");
   opts = opts || {};
+  if (opts.replace && typeof clearRectifiedBlobCache === "function") {
+    clearRectifiedBlobCache();
+  }
   var incoming = Array.isArray(data.modules) ? data.modules : [];
   var baseModules = opts.replace ? [] : (Array.isArray(state.modules) ? state.modules.slice() : []);
   var seenIds = {};
@@ -228,6 +231,7 @@ function ingestPayload(data, source, opts) {
 
 function postBulk(files) {
   var ctrl = new AbortController();
+  ctrl.__cancelled = false;
   state.controller = ctrl;
   var fd = new FormData();
   files.forEach(function(f) { fd.append("files", f, f.name); });
@@ -298,6 +302,9 @@ function postBulk(files) {
   }
 
   return doFetch(body, headers).catch(function(e) {
+    if (ctrl.signal.aborted || (e && e.name === "AbortError")) {
+      throw e;
+    }
     if (body !== fd) {
       log("info", "Streaming de upload não suportado pelo navegador - enviando via FormData direto");
       onUpload(1);
@@ -342,7 +349,7 @@ function postBulk(files) {
         var pollUrl = data.poll_url || ("/api/v1/batches/" + batchId);
         log("ok", "Lote enfileirado na Work Queue (HTTP 202) · Batch " + batchId + " · Monitorando consumo assíncrono...");
         setStatusBar("busy");
-        return pollBatchAsync(batchId, pollUrl, t0);
+        return pollBatchAsync(batchId, pollUrl, t0, ctrl.signal);
       }
 
       log("ok", "HTTP " + status + " · resposta recebida em " + ((performance.now() - t0) / 1000).toFixed(2).replace(".", ",") + " s · " + (Array.isArray(data.modules) ? data.modules.length : 0) + " módulos");
@@ -374,16 +381,16 @@ function postBulk(files) {
     clearInterval(tick);
     if (e && e.status) {
       setError(e);
-    } else if (timedOut || (e && e.name === "AbortError" && !e.__cancelled)) {
+    } else if (ctrl.__cancelled || (e && e.__cancelled)) {
+      log("info", "Requisição cancelada pelo operador");
+      setStatusBar("idle");
+    } else if (timedOut || (e && e.name === "AbortError")) {
       setError({
         title: "Tempo esgotado na análise",
         detail: "A API não respondeu em " + TIMEOUT_MS / 1000 + " s e a requisição foi cancelada. O lote foi preservado em memória. Tente novamente.",
         retriable: true,
         status: null
       });
-    } else if (e && e.name === "AbortError") {
-      log("info", "Requisição cancelada pelo operador");
-      setStatusBar("idle");
     } else {
       setError({
         title: "Serviço de análise inacessível",
@@ -396,10 +403,39 @@ function postBulk(files) {
   });
 }
 
-function pollBatchAsync(batchId, pollUrl, t0) {
+function pollBatchAsync(batchId, pollUrl, t0, signal) {
   return new Promise(function(resolve, reject) {
     var maxPollAttempts = 300;
     var attempts = 0;
+    var pollTimer = null;
+    var aborted = !!(signal && signal.aborted);
+
+    function cleanup() {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+
+    function onAbort() {
+      aborted = true;
+      cleanup();
+      var ae = new Error("Consulta assíncrona de lote cancelada.");
+      ae.name = "AbortError";
+      ae.__cancelled = true;
+      reject(ae);
+    }
+
+    if (aborted) {
+      onAbort();
+      return;
+    }
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     function nextPollDelayMs(attemptCount) {
       if (attemptCount <= 5) return 350;
@@ -408,12 +444,15 @@ function pollBatchAsync(batchId, pollUrl, t0) {
     }
 
     function doPoll() {
+      if (aborted || (signal && signal.aborted)) return;
       attempts++;
       var pollHeaders = {};
       if (state.auth && state.auth.token) {
         pollHeaders["Authorization"] = "Bearer " + state.auth.token;
       }
-      fetch(pollUrl, { headers: pollHeaders })
+      var fetchOpts = { headers: pollHeaders };
+      if (signal) fetchOpts.signal = signal;
+      fetch(pollUrl, fetchOpts)
         .then(function(r) {
           if (!r.ok) {
             throw new Error("HTTP " + r.status + " ao consultar lote " + batchId);
@@ -421,6 +460,7 @@ function pollBatchAsync(batchId, pollUrl, t0) {
           return r.json();
         })
         .then(function(bData) {
+          if (aborted || (signal && signal.aborted)) return;
           var completed = bData.completed_modules || 0;
           var failed = bData.failed_modules || 0;
           var total = bData.total_modules || 1;
@@ -433,6 +473,7 @@ function pollBatchAsync(batchId, pollUrl, t0) {
           if (bar) bar.style.width = Math.max(4, pct) + "%";
 
           if (bData.status === "COMPLETED" || bData.status === "COMPLETED_WITH_ERRORS" || (completed + failed) >= total) {
+            cleanup();
             var elapsedStr = ((performance.now() - t0) / 1000).toFixed(2).replace(".", ",");
             if (completed === 0 && failed > 0) {
               var firstErr = (Array.isArray(bData.errors) && bData.errors.length) ? bData.errors[0] : "Módulos enviados à DLQ.";
@@ -456,7 +497,7 @@ function pollBatchAsync(batchId, pollUrl, t0) {
               var cacheCount = bData.modules.filter(function(m) { return m.cache_hit; }).length;
               log("ok", "Consistência Read-Your-Writes: " + repCount + " replicado(s) · " + cacheCount + " cache hit(s)");
             }
-            ingestPayload(bData, "SQS Competing Consumer");
+            ingestPayload(bData, "SQS Competing Consumer", { fromUpload: true });
             pollClusterStatus();
             if (state.auth && state.auth.authenticated && typeof fetchUserHistory === "function") {
               fetchUserHistory();
@@ -467,10 +508,16 @@ function pollBatchAsync(batchId, pollUrl, t0) {
             if (attempts >= maxPollAttempts) {
               throw new Error("Tempo limite excedido aguardando processamento do lote " + batchId);
             }
-            setTimeout(doPoll, nextPollDelayMs(attempts));
+            pollTimer = setTimeout(doPoll, nextPollDelayMs(attempts));
           }
         })
         .catch(function(err) {
+          cleanup();
+          if (aborted || (err && err.name === "AbortError")) {
+            if (err && !err.__cancelled) err.__cancelled = true;
+            reject(err);
+            return;
+          }
           setError({
             title: "Erro no acompanhamento do lote",
             detail: err.message || "Falha ao consultar progresso da fila de trabalho.",
@@ -481,7 +528,7 @@ function pollBatchAsync(batchId, pollUrl, t0) {
         });
     }
 
-    setTimeout(doPoll, 250);
+    pollTimer = setTimeout(doPoll, 250);
   });
 }
 
@@ -548,9 +595,13 @@ function retry() {
 }
 
 function cancel() {
-  if (state.controller && state.loading) state.controller.abort();
+  if (state.controller && state.loading) {
+    state.controller.__cancelled = true;
+    state.controller.abort();
+  }
   if (state.backoffTimer) { clearInterval(state.backoffTimer); state.backoffTimer = null; }
   state.loading = false;
+  setStatusBar("idle");
   log("info", "Análise cancelada pelo operador · lote preservado (" + state.pendingFiles.length + " arquivos)");
   renderAll();
 }
@@ -706,8 +757,10 @@ function pollClusterStatus() {
       // Graceful degradation: track failures and notify statusbar if disconnected
       state.clusterFailures = (state.clusterFailures || 0) + 1;
       if (state.clusterFailures >= 3) {
-        var sbCluster = $("#sbCluster");
-        if (sbCluster) sbCluster.textContent = "CLUSTER: DESCONECTADO";
+        var sbLeader = $("#sbLeaderBadge");
+        var sbNodes = $("#sbClusterNodes");
+        if (sbLeader) sbLeader.textContent = "LÍDER: --";
+        if (sbNodes) sbNodes.textContent = "CLUSTER: DESCONECTADO";
       }
       return null;
     });
@@ -757,12 +810,18 @@ function clearAuthSession() {
     state.history.error = null;
     state.history.selectedItem = null;
   }
+  if (state.al) {
+    state.al.items = [];
+    state.al.loading = false;
+    state.al.error = null;
+  }
   try {
     localStorage.removeItem("luminapv.auth.token");
     localStorage.removeItem("luminapv.auth.user");
   } catch (e) {}
   if (typeof renderAuthUI === "function") renderAuthUI();
   if (typeof renderHistory === "function") renderHistory();
+  if (typeof renderActiveLearning === "function") renderActiveLearning();
 }
 
 function authLogin(email, password) {
@@ -1176,10 +1235,9 @@ function fetchUserHistory(limit) {
   })
     .then(function(res) {
       if (res.status === 401 || res.status === 403) {
-        state.history.loading = false;
-        state.history.error = "Sessão não autorizada para consultar histórico.";
-        if (typeof renderHistory === "function") renderHistory();
-        return [];
+        var authErr = new Error("Sessão não autorizada para consultar histórico.");
+        authErr.__authHistoryError = true;
+        throw authErr;
       }
       if (!res.ok) {
         throw new Error("HTTP " + res.status);
@@ -1318,7 +1376,10 @@ function fetchObservabilityData() {
   return Promise.all([
     fetch(hUrl, opts).then(function(r) { return r.ok ? r.json() : null; }).catch(function() { return null; }),
     fetch(mUrl, opts).then(function(r) { return r.ok ? r.json() : null; }).catch(function() { return null; }),
-    fetch(lUrl + "?" + params.join("&"), opts).then(function(r) { return r.ok ? r.json() : { items: [] }; }).catch(function() { return { items: [] }; })
+    fetch(lUrl + "?" + params.join("&"), opts).then(function(r) {
+      if (r.status === 401 || r.status === 403) return { items: [], __authDenied: r.status };
+      return r.ok ? r.json() : { items: [] };
+    }).catch(function() { return { items: [] }; })
   ]).then(function(results) {
     if (!state.obs || reqSeq !== state.obs._reqSeq) {
       return state.obs;
@@ -1326,6 +1387,9 @@ function fetchObservabilityData() {
     state.obs.health = results[0];
     state.obs.metrics = results[1];
     state.obs.logs = (results[2] && Array.isArray(results[2].items)) ? results[2].items : [];
+    state.obs.logsError = (results[2] && results[2].__authDenied)
+      ? ("Acesso aos logs requer autenticação/permissão RBAC (HTTP " + results[2].__authDenied + ").")
+      : null;
     state.obs.loading = false;
     if (typeof renderObservability === "function") renderObservability();
     return state.obs;

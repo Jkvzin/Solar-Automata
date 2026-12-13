@@ -36,6 +36,13 @@ function clearRectifiedBlobCache() {
   _rectifiedBlobCache = {};
 }
 
+function safeCssUrl(rawUrl) {
+  if (!rawUrl) return "";
+  var s = String(rawUrl).trim();
+  if (!/^(blob:|data:image\/|https?:\/\/|\/)/i.test(s)) return "";
+  return s.replace(/[\r\n]/g, "").replace(/[\\'"()]/g, function(ch) { return "\\" + ch; });
+}
+
 /* ---------- render: metrics ---------- */
 function renderMetrics() {
   var s = state.summary;
@@ -269,9 +276,14 @@ function renderViewport() {
   if (m.rectified_image && ga) {
     state.zoom.raster = true;
     if (rb) rb.hidden = true;
+    if (ga.dataset.url) {
+      URL.revokeObjectURL(ga.dataset.url);
+      delete ga.dataset.url;
+    }
     var rectUrl = getRectifiedObjectUrl(m);
     if (ga.dataset.for !== m.module_id || ga.dataset.rectUrl !== rectUrl) {
-      ga.style.backgroundImage = "url('" + rectUrl + "')";
+      var cssRect = safeCssUrl(rectUrl);
+      ga.style.backgroundImage = cssRect ? ("url('" + cssRect + "')") : "none";
       ga.dataset.for = m.module_id;
       ga.dataset.rectUrl = rectUrl;
     }
@@ -283,6 +295,7 @@ function renderViewport() {
   } else if (raster && ga) {
     state.zoom.raster = true;
     if (rb) rb.hidden = true;
+    delete ga.dataset.rectUrl;
     if (ga.dataset.for !== m.filename) {
       if (ga.dataset.url) URL.revokeObjectURL(ga.dataset.url);
       ga.dataset.url = URL.createObjectURL(raster);
@@ -299,12 +312,19 @@ function renderViewport() {
       };
       img.src = url;
     }
-    ga.style.backgroundImage = "url('" + ga.dataset.url + "')";
+    var cssBlob = safeCssUrl(ga.dataset.url);
+    ga.style.backgroundImage = cssBlob ? ("url('" + cssBlob + "')") : "none";
   } else if ((m.image_url || m.presigned_url) && ga) {
     state.zoom.raster = true;
     if (rb) rb.hidden = true;
+    delete ga.dataset.rectUrl;
+    if (ga.dataset.url) {
+      URL.revokeObjectURL(ga.dataset.url);
+      delete ga.dataset.url;
+    }
     var remoteUrl = m.image_url || m.presigned_url;
-    ga.style.backgroundImage = "url('" + remoteUrl + "')";
+    var cssRemote = safeCssUrl(remoteUrl);
+    ga.style.backgroundImage = cssRemote ? ("url('" + cssRemote + "')") : "none";
     ga.dataset.for = m.module_id;
     if (m.image_width && m.image_height) {
       state.zoom.natW = m.image_width;
@@ -314,6 +334,7 @@ function renderViewport() {
   } else if (ga) {
     state.zoom.raster = false;
     if (rb) rb.hidden = false;
+    delete ga.dataset.rectUrl;
     if (ga.dataset.url) {
       URL.revokeObjectURL(ga.dataset.url);
       delete ga.dataset.url;
@@ -397,6 +418,8 @@ function renderViewportState() {
   var m = activeModule();
   if (state.loading) {
     host.innerHTML = loadingMarkup();
+    var cb = $("#cancelBtn");
+    if (cb && typeof cancel === "function") cb.addEventListener("click", cancel);
     return;
   }
   if (!m) {
@@ -554,7 +577,7 @@ function renderInspector() {
     if (m) {
       var rHtml = m.cache_hit ? '<span class="tag-cache">CACHE HIT</span>' : (m.replicated ? '<span class="tag-rep">REPLICADO (RYW)</span>' : '<span class="tag-replica">SÍNCRONO</span>');
       if (m.model_sha256) {
-        rHtml += ' <span class="mono" style="font-size:9.5px;color:var(--muted2)" title="SHA-256 do best.pt: ' + esc(m.model_sha256) + '">[' + m.model_sha256.slice(0, 6) + '…]</span>';
+        rHtml += ' <span class="mono" style="font-size:9.5px;color:var(--muted2)" title="SHA-256 do best.pt: ' + esc(m.model_sha256) + '">[' + esc(String(m.model_sha256).slice(0, 6)) + '…]</span>';
       }
       insRep.innerHTML = rHtml;
     } else {
@@ -691,7 +714,9 @@ function renderObservability() {
 
   if (logBody) {
     var logs = Array.isArray(obs.logs) ? obs.logs : [];
-    if (!logs.length) {
+    if (obs.logsError) {
+      logBody.innerHTML = '<tr><td colspan="6" class="empty-mini">' + esc(obs.logsError) + '</td></tr>';
+    } else if (!logs.length) {
       logBody.innerHTML = '<tr><td colspan="6" class="empty-mini">Nenhum log estruturado encontrado para o filtro atual.</td></tr>';
     } else {
       logBody.innerHTML = logs.map(function(entry) {
@@ -853,6 +878,7 @@ function renderAll() {
   renderTopology();
   renderHistory();
   renderAuthUI();
+  if (typeof renderActiveLearning === "function") renderActiveLearning();
   setStatusBar(state.loading ? "busy" : (state.errorId ? "erro" : "idle"));
   var dd = $("#dockDist");
   if (state.distAnimated && dd && !dd.hidden) {

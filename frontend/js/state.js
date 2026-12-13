@@ -51,7 +51,8 @@ var state = {
     logs: [],
     levelFilter: "ALL",
     query: "",
-    loading: false
+    loading: false,
+    logsError: null
   },
   data: null
 };
@@ -159,7 +160,8 @@ function gridDims(m) {
   }
   if (total === 60) return { rows: 6, cols: 10 };
   if (total === 72) return { rows: 6, cols: 12 };
-  if (total === 120 || total === 144) return { rows: 12, cols: 12 };
+  if (total === 120) return { rows: 6, cols: 20 };
+  if (total === 144) return { rows: 12, cols: 12 };
   if (total > 0 && total % 6 === 0) return { rows: 6, cols: total / 6 };
   if (total > 0 && total % 10 === 0) return { rows: 10, cols: total / 10 };
   var cols = Math.max(1, Math.min(12, total || 1));
