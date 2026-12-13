@@ -1119,7 +1119,7 @@ async def get_active_learning_queue(
         review_status=review_status,
         limit=limit,
         offset=offset,
-        flush_pending=False,
+        flush_pending=True,
         include_thumbs=include_thumbs,
     )
 
