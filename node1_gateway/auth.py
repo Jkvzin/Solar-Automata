@@ -91,6 +91,9 @@ def _is_production_env() -> bool:
     return os.getenv("LUMINAPV_ENV", "development").strip().lower() in ("production", "prod")
 
 
+# In production, SEED_DEFAULT_OPERATOR=true seeds the initial operator only for AUTH_STORAGE_BACKEND=memory;
+# when AUTH_STORAGE_BACKEND=s3 in production, NoSuchKey never falls back to memory, so provision initial
+# admin accounts directly under the S3 `auth/users/` prefix.
 def _should_seed_default_operator() -> bool:
     if not _is_production_env():
         return True
@@ -1043,6 +1046,9 @@ class S3UserRepository(UserRepository):
 # Initialize Singleton Repository Instance
 _memory_repo = InMemoryUserRepository(seed_default=_should_seed_default_operator())
 if AUTH_STORAGE_BACKEND == "s3":
+    # Note: In production (`_is_production_env() == True`), S3UserRepository returns None on NoSuchKey
+    # without delegating to `fallback_repo`, so SEED_DEFAULT_OPERATOR only applies to memory backend;
+    # initial admin users for S3 prod must be provisioned directly under `AUTH_S3_PREFIX/users/`.
     try:
         import boto3
         _s3_auth_client = boto3.client("s3", region_name=AWS_REGION)
