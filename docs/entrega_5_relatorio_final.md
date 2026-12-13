@@ -16,7 +16,7 @@ Após a consolidação da **Entrega 3** ([docs/entrega_3_relatorio.md](entrega_3
 
 ```mermaid
 flowchart TB
-    Client["Console Web LuminaPV (OAuth 2.0 GitHub/Google + Monitoramento)"]
+    Client["Console Web LuminaPV (OAuth 2.0 + Monitoramento + Curadoria Active Learning)"]
     TLS["Proxy Reverso TLS 1.2/1.3 (luminapv-tls-proxy: 80->443 + Security Headers)"]
     GW["Node 1: node1_gateway (gateway.luminapv.local:8080 - FastAPI + RBAC + AES-256-GCM + Correlation-ID)"]
 
@@ -31,13 +31,13 @@ flowchart TB
         W2["worker-2.luminapv.local:8001 (Host 8002 - FOLLOWER: Competing Consumer + Failover)"]
     end
 
-    subgraph AIPipeline["Pipeline YOLOv8-cls Calibrado (node2_worker/cv_engine.py)"]
+    subgraph AIPipeline["Pipeline CV & YOLOv8-cls Calibrado (node2_worker/cv_engine.py)"]
         P1["1. CLAHE + Homografia Convex Hull 4 Retas"]
-        P2["2. Segmentacao Adaptativa Full-Cell e Half-Cut"]
-        P3["3. letterbox_square_pad 224x224 sem Distorcao"]
-        P4["4. Batch YOLOv8-cls (YOLO_DEFECT_THRESHOLD=0.68)"]
-        P5["5. Consistencia Espacial 2-Passos 6x24 (Barramento cols//2)"]
-        P6["6. ActiveLearningCollector (0.50 <= P <= 0.75 -> manifest.NODE_ID.jsonl)"]
+        P2["2. Divisor de Grade Adaptativo (Full-Cell, Half-Cut 6x24/20x6/24x6 e MBB 12x6)"]
+        P3["3. letterbox_square_pad 224x224 + Recorte Fenda Central"]
+        P4["4. Batch YOLOv8-cls Thread-Safe (_YOLO_LOCK, th=0.68) + Veto MBB"]
+        P5["5. Consistencia Espacial 2-Passos (Barramento cols//2 ou rows//2)"]
+        P6["6. ActiveLearningCollector (0.50-0.75 -> manifest + reviews append-only -> Fine-Tuning)"]
     end
 
     Client -->|"HTTPS + OAuth2 + Bearer JWT"| TLS
@@ -45,8 +45,8 @@ flowchart TB
     GW -->|"Auth, RBAC, Queue, Batch State & Logs"| Redis
     GW -->|"Task Msg + Audit Events"| SQS
     GW -->|"Particao users/user_id/ (SSE-AES256)"| S3
-    GW -.->|"REST Interno (X-Internal-Service-Token)"| W1
-    GW -.->|"REST Interno (X-Internal-Service-Token)"| W2
+    GW -.->|"REST Interno + Active Learning Review (X-Internal-Service-Token)"| W1
+    GW -.->|"REST Interno + Active Learning Review (X-Internal-Service-Token)"| W2
     SQS -->|"Competing Consumers"| W1
     SQS -->|"Competing Consumers"| W2
     Redis -->|"LMOVE processing / Leases / RYW Cache"| W1
@@ -54,7 +54,7 @@ flowchart TB
     W1 --> P1
     W2 --> P1
     P1 --> P2 --> P3 --> P4 --> P5 --> P6
-    P6 -->|"PNG + manifest sharded + S3"| S3
+    P6 -->|"PNG + manifest/reviews sharded + S3"| S3
 ```
 
 ### 1.2. Diagrama Estruturado da Pilha e Fluxo de Dados (ASCII)
@@ -96,9 +96,9 @@ flowchart TB
 |  [node2_worker Replicas: service://luminapv-vision-worker]                        |
 |   worker-1.luminapv.local:8001 (Host 8001, LEADER)                                |
 |   worker-2.luminapv.local:8001 (Host 8002, FOLLOWER)                              |
-|   CLAHE + Homografia -> Segmentacao -> Letterbox 224x224 -> Batch YOLOv8-cls      |
-|   (YOLO_DEFECT_THRESHOLD=0.68) -> Consistencia Espacial 2-Passos -> Active Learn. |
-|   -> GET /api/v1/ai/active-learning/queue (X-Internal-Service-Token + RBAC)       |
+|   CLAHE + Homografia -> Divisor Adaptativo (MBB/Half-Cut) -> Letterbox 224x224      |
+|   -> Batch YOLOv8-cls Thread-Safe (_YOLO_LOCK, th=0.68) -> Espacial 2-Passos        |
+|   -> Active Learning (GET /queue?include_thumbs=true & POST /review append-only)    |
 +-----------------------------------------------------------------------------------+
 ```
 
@@ -137,7 +137,7 @@ sequenceDiagram
 | Plano do Sistema | Garantia Adotada | Classificação CAP / PACELC | Mecanismo Implementado |
 | :--- | :--- | :--- | :--- |
 | **Cache de Inferência & Réplicas** | *Read-Your-Writes* (RYW) no primário + *Eventual Consistency* entre caches locais (`LRUReplicaStore`) | **PA / EL** | Escrita síncrona no Redis (`luminapv:replica:module:<content_sha256>:yolo=<0|1>` + índice secundário `luminapv:replica:result:<content_sha256>`) antes do ACK; leitura subsequente enxerga o resultado imediatamente, mantendo disponibilidade em fallback local se o Redis cair. |
-| **Coordenação & Locks Distribuídos** | Exclusão mútua com *lease* temporizado e liberação atômica | **CP (por chave com TTL)** | Liderança via `SET luminapv:leader <payload> NX EX 8` (termo monotônico `luminapv:leader:term`); exclusão mútua via `DistributedLock` (`SET NX EX 30` + script Lua `_LUA_RELEASE_LOCK` e registro `luminapv:active_locks`). |
+| **Coordenação & Locks Distribuídos** | Exclusão mútua com *lease* temporizado e liberação atômica | **CP (por chave com TTL)** | Liderança via `SET luminapv:leader <payload> NX EX 8` (termo monotônico `luminapv:leader:term`, renovação compare-and-renew `_LUA_RENEW_LEADER` e renúncia exata `_LUA_STEP_DOWN_LEADER` preservando `_held_lease_term`); exclusão mútua via `DistributedLock` (`SET NX EX 30` + script Lua `_LUA_RELEASE_LOCK` e registro `luminapv:active_locks`). |
 | **Fila de Tarefas & Estado de Lote** | Entrega *at-least-once* com atualização idempotente por `scan_id` | **PA / EC parcial** | Fila confiável (`LMOVE` atômico de `luminapv:queue:tasks` para `luminapv:queue:processing:{node_id}` + `luminapv:task:inflight:{scan_id}` + *Orphan Task Reaper* no líder + `luminapv:queue:dlq` + Lua atômico em `luminapv:batch:{batch_id}`), evitando perda de lotes ou contagem duplicada em failover. |
 
 ---
@@ -161,20 +161,23 @@ sequenceDiagram
 
 Todas as frentes planejadas para a Entrega 4 (Issues `#31`, `#32`, `#34` e `#35`) foram implementadas, revisadas e consolidadas na `main`:
 
-1. **Tolerância a Falhas & Fila Confiável com Recuperação Automática sem Perda (Issue `#31` — PR `#43`):**
+1. **Tolerância a Falhas & Fila Confiável com Recuperação Automática sem Perda (Issues `#31` e `#51` — PRs `#43` e `#59`):**
    - Consumo confiável em `node2_worker/sqs_task_consumer.py` utilizando **`LMOVE`** atômico de `luminapv:queue:tasks` para `luminapv:queue:processing:{node_id}` e rastreamento em `luminapv:task:inflight:{scan_id}` com *heartbeat* e timeout (`TASK_PROCESSING_TIMEOUT_SECONDS=60`).
+   - **Eleição Atômica Lua & Zero-Loss:** Scripts Lua `_LUA_RENEW_LEADER` (compare-and-renew com `_held_lease_term`) e `_LUA_STEP_DOWN_LEADER` (compare-and-delete exato sem colisão de prefixo entre `worker-1` e `worker-10`), além de preservação de tarefas em `processing:{node_id}` até confirmação de `rpush` em retries, Reaper e *self-recovery*.
    - **Orphan Task Reaper no Líder:** O worker eleito `LEADER` varre periodicamente (`REAPER_INTERVAL_SECONDS=4.0`) as listas `luminapv:queue:processing:*` registradas em `luminapv:queue:processing:workers`, detectando nós com *heartbeat* expirado (`luminapv:services:vision-worker:{node_id}`) ou tarefas travadas. Tarefas órfãs são reenfileiradas até `MAX_TASK_RETRIES=3` (incrementando `luminapv:queue:metrics:recovered_tasks`) e falhas recorrentes/irrecuperáveis são promovidas à **Dead-Letter Queue** (`luminapv:queue:dlq`), evitando bloqueio *head-of-line* por *poison pills*.
-   - **Atomicidade & Idempotência:** Atualização do lote `luminapv:batch:{batch_id}` via script Lua atômico indexado por `scan_id`, impedindo duplicação de módulos em caso de reprocessamento pós-failover.
-   - **Administração de DLQ:** Endpoints protegidos por escopo `dlq:admin` no gateway: `GET /api/v1/cluster/dlq` e `POST /api/v1/cluster/dlq/reprocess`.
-2. **Autenticação Federada OAuth 2.0 & Persistência por Usuário (Issue `#34` — PR `#40`):**
+   - **Atomicidade, Memória Limitada & I/O S3:** Atualização do lote `luminapv:batch:{batch_id}` via script Lua atômico indexado por `scan_id`; persistência de `initial_tracker` antes do enqueue em `analyze_bulk`; limites de RAM com eviction FIFO/LRU no fallback local (`_bounded_store_put`); leitura/fechamento de `StreamingBody` fora do *event loop* e MIME `.jpg`/`image/jpeg` para imagens anotadas JPEG.
+   - **Administração de DLQ:** Endpoints protegidos por escopo `dlq:admin` no gateway: `GET /api/v1/cluster/dlq` (contagem real via `LLEN`) e `POST /api/v1/cluster/dlq/reprocess` (`LPOP` atômico com rollback `LPUSH` em erro).
+2. **Autenticação Federada OAuth 2.0 & Persistência por Usuário (Issues `#34` e `#55` — PRs `#40` e `#62`):**
    - Fluxo **OAuth 2.0 Authorization Code + PKCE + `state` anti-CSRF** em `node1_gateway/auth.py` para **GitHub** e **Google** (`/api/v1/auth/oauth/{provider}/authorize` e `/api/v1/auth/oauth/{provider}/callback`), com estado efêmero no Redis (`luminapv:oauth:state:{state_token}`) e modo determinístico offline (`OAUTH_MOCK_ENABLED`).
-   - Particionamento estrito por usuário autenticado sob `users/{user_id}/scans/`, `users/{user_id}/reports/` e `users/{user_id}/batches/`, indexado em `luminapv:user:{user_id}:batches` e exposto via `/api/v1/user/history*` e `/api/v1/user/batches*` (`node1_gateway/history.py`).
-3. **Segurança Ponta a Ponta — TLS/HTTPS, Criptografia em Repouso e RBAC (Issue `#32` — PR `#44`):**
+   - Particionamento estrito por usuário autenticado sob `users/{user_id}/scans/`, `users/{user_id}/reports/` e `users/{user_id}/batches/`, sanitização de `user_id`/`scan_id`/`module_id` contra *path traversal*, paginação S3 via `ContinuationToken` ordenada por `(LastModified, Key)` decrescente, indexação em `luminapv:user:{user_id}:batches` e exposição via `/api/v1/user/history*` e `/api/v1/user/batches*` (`node1_gateway/history.py`).
+3. **Segurança Ponta a Ponta — TLS/HTTPS, Hardening de Produção, Criptografia em Repouso e RBAC (Issues `#32` e `#52` — PRs `#44` e `#60`):**
    - Terminação **TLS 1.2/1.3** via `deploy/tls/` (`luminapv-tls-proxy` com Nginx + scripts de geração de certificados dev) e middleware `SecurityHeadersMiddleware` (`HSTS`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Content-Security-Policy`).
-   - Criptografia autenticada em repouso com **AES-256-GCM (`AESGCM`)** em `node1_gateway/security.py` (`DataEncryptor`) e `node1_gateway/auth.py` (com compatibilidade retroativa para decriptação legada *Fernet*) para tokens OAuth no Redis (`luminapv:auth:oauth:{user_id}`) e campos sensíveis, combinada a **SSE-S3 (`ServerSideEncryption="AES256"`)** nos uploads S3.
-   - Comunicação inter-serviços protegida por `X-Internal-Service-Token` (`verify_internal_service_token_middleware` em `node2_worker/main.py` e `_build_internal_headers()` em `node1_gateway/main.py`), revogação distribuída de JWT no Redis (`luminapv:auth:revoked:{jti}`), matriz **RBAC** (`viewer`, `user`, `operator`, `engineer`, `auditor`, `admin` via `require_roles` / `require_scopes`), bloqueio de auto-registro público de cargos privilegiados (`PRIVILEGED_ROLES`) e mascaramento de credenciais em `REDIS_URL`.
-4. **Observabilidade Distribuída (Issue `#35` — PR `#41`):**
-   - Módulos `node1_gateway/observability.py` e `node2_worker/observability.py` com logs estruturados em JSON, propagação ponta a ponta de `X-Correlation-ID` (Gateway -> Fila SQS/Redis -> Worker -> Batch), ring buffer distribuído em `luminapv:logs:recent`, agregação de métricas por worker em `luminapv:metrics:workers`, medição de latências por etapa (`homography_ms`, `grid_segmentation_ms`, `yolo_inference_ms`, `total_module_ms`, `per_cell_ms`) e endpoints `GET /api/v1/health/detailed`, `GET /api/v1/metrics` (JSON e `format=prometheus`) e `GET /api/v1/logs/recent`.
+   - **Hardening de Produção (`LUMINAPV_ENV=production`):** validação *fail-fast* em `validate_security_configuration()` rejeitando segredos padrão ou fracos (incluindo `DEFAULT_OPERATOR_PASSWORD`), desabilitação automática do seed `admin` padrão em produção, retorno `None` em `NoSuchKey` no `S3UserRepository`, tratamento `401` para JWT não-ASCII/`exp` inválido, `409 Conflict` em corrida de `/register`, `502` em erro upstream OAuth e remoção de varredura S3/vazamento de bucket em `/api/auth/status`.
+   - Criptografia autenticada em repouso com **AES-256-GCM (`AESGCM`)** em `node1_gateway/security.py` (`DataEncryptor`) e `node1_gateway/auth.py` para tokens OAuth no Redis (`luminapv:auth:oauth:{user_id}`) e campos sensíveis, combinada a **SSE-S3 (`ServerSideEncryption="AES256"`)** nos uploads S3.
+   - Comunicação inter-serviços protegida por `X-Internal-Service-Token`, revogação distribuída de JWT no Redis (`luminapv:auth:revoked:{jti}`), matriz **RBAC** (`viewer`, `user`, `operator`, `engineer`, `auditor`, `admin` via `require_roles` / `require_scopes`), bloqueio anônimo (`401`) e `viewer` (`403`) + mascaramento de PII (`_sanitize_log_message_pii`) em `GET /api/v1/logs/recent`, bloqueio de auto-registro público de `PRIVILEGED_ROLES` e mascaramento de credenciais em `REDIS_URL`.
+4. **Observabilidade Distribuída & Estabilidade de Console (Issues `#35`, `#54` e `#55` — PRs `#41`, `#61` e `#62`):**
+   - Módulos `node1_gateway/observability.py` e `node2_worker/observability.py` com logs estruturados em JSON, unificação de `X-Correlation-ID` sem *split-brain* entre `SecurityHeadersMiddleware` e `correlation_id_and_metrics_middleware`, ring buffer distribuído em `luminapv:logs:recent`, agregação de métricas por worker em `luminapv:metrics:workers`, alinhamento de `/api/v1/metrics` com `get_work_queue_metrics`, resiliência a *poison pills* no `SQSAuditConsumer` e endpoints `GET /api/v1/health/detailed`, `GET /api/v1/metrics` (JSON e `format=prometheus`) e `GET /api/v1/logs/recent`.
+   - Estabilização do console web (`frontend/js/`): escopo `.seg button[data-filter]`, cancelamento assíncrono via `AbortSignal` em `pollBatchAsync`, `safeCssUrl()` + revogação de Object URLs, tratamento de HTTP `401`/`403` na aba Monitoramento, `gridDims()` corrigido para `120` células (`6x20`) e aba dedicada **Active Learning**.
 
 ---
 
@@ -202,9 +205,13 @@ Antes da Issue `#28`, os recortes de células eram enviados ao `YOLOv8-cls` sofr
   1. **Passo 1 (Supressão):** remove falsos positivos isolados (sem vizinhos 8-conectados, confiança abaixo de `min(0.95, max(threshold + 0.10, 0.78))` ou com veto radiométrico) e grava na matriz binária.
   2. **Passo 2 (Reforço):** recalcula conectividade 4/8-vizinhos e fechamento morfológico direcional (`1x3` e `3x1`) sobre a matriz já filtrada antes de reforçar células limítrofes adjacentes a trincas contíguas — evitando propagação a partir de FPs já suprimidos e preservando células `DEAD`, `HOT_SPOT` e `GRID_FAULT`.
 
-### 4.4. Pipeline de Treinamento Radiométrico e Coletor Active Learning (Issue `#29` — PR `#38`)
-- **`node2_worker/training/train_yolo_cls.py`:** Pipeline CLI (`imgsz=224`) alinhado ao `letterbox_square_pad`, aplicando *augmentation* radiométrico estocástico **antes** do *letterbox* (mantendo bordas de padding uniformes): **flips H/V**, **CLAHE** (`clipLimit` em `[1.5, 4.0]`, `tileGridSize=(8, 8)`), *jitter* de gama e **ruído gaussiano NIR/InGaAs** ($\sigma \in [2.0, 10.0]$). Suporta ingestão segura de manifests *sharded* com proteção contra *path traversal* (`is_relative_to`), avaliação em lote (`evaluate_weights_on_val_dir`) e *fine-tuning* com desativação de augmentations conflitantes do Ultralytics (`mosaic=0.0`, `mixup=0.0`, `fliplr=0.0`, `flipud=0.0`).
-- **`node2_worker/active_learning.py` (`ActiveLearningCollector`):** Isola de forma assíncrona (`ThreadPoolExecutor` com *backpressure* `max_pending_tasks=256`, contadores thread-safe e `shutdown()` no *lifespan* do worker) apenas *crops* pré-resize com probabilidade bruta na zona cinzenta **`0.50 <= P(defeituosa) <= 0.75`**, gravando PNG sem perda, manifests *sharded* por réplica (`manifest.<NODE_ID>.jsonl`) e upload opcional para S3 (`active_learning/uncertain_crops/`, `SSE-AES256`). Exposto no worker em `GET /api/v1/ai/active-learning/queue` e via proxy protegido por RBAC (`require_roles("engineer", "auditor", "admin")`) + `X-Internal-Service-Token` no gateway.
+### 4.4. Pipeline de Treinamento Radiométrico, Curadoria Human-in-the-Loop e Evolução sobre Painéis Reais (Issues `#29`, `#48` e `#49`)
+- **`node2_worker/training/train_yolo_cls.py`:** Pipeline CLI (`imgsz=224`) alinhado ao `letterbox_square_pad`, aplicando *augmentation* radiométrico estocástico **antes** do *letterbox*: **flips H/V**, **CLAHE** (`clipLimit` em `[1.5, 4.0]`, `tileGridSize=(8, 8)`), *jitter* de gama e **ruído gaussiano NIR/InGaAs** ($\sigma \in [2.0, 10.0]$). Ingere de forma segura tanto os shards `manifest.<NODE_ID>.jsonl` quanto o journal append-only `reviews.<NODE_ID>.jsonl` (`human_label` / `reviewed_label`) com proteção contra *path traversal* (`is_relative_to`).
+- **`node2_worker/active_learning.py` (`ActiveLearningCollector`):** Isola de forma assíncrona (`ThreadPoolExecutor`, `max_pending_tasks=256`) crops pré-resize na zona cinzenta **`0.50 <= P(defeituosa) <= 0.75`**. A curadoria humana pelo console (`GET /api/v1/ai/active-learning/queue?include_thumbs=true` e `POST /api/v1/ai/active-learning/review`, protegidos por RBAC `engineer`/`auditor`/`admin` + failover multi-worker no gateway) grava rótulos em **`reviews.<NODE_ID>.jsonl` append-only**, eliminando race conditions cross-process sobre os manifestos dos demais workers.
+- **Divisor de Grade Adaptativo & Estabilidade Neural (`#48` e `#49`):**
+  - `_normalize_interior_profile()` normaliza os perfis de projeção 1D sobre o interior do módulo (evitando compressão pela moldura externa e preservando ápices sem platô para `find_peaks`), combinado a suavização adaptativa por resolução (`20x6` / `24x6` em imagens compactas `~400px`) e `_prune_subharmonic_dividers()` para rejeitar barramentos centrais MBB em módulos 5-busbar (`04022_6b_MBB`).
+  - `segment_panel_cells()` aplica recorte proporcional na fenda central Half-Cut em orientação retrato (`20x6`, `24x6`), eliminando falsos positivos na fileira adjacente ao barramento central; imagens pequenas válidas (`min(h, w) < 32`) passam a ser tratadas sem crash de crop vazio.
+  - `_YOLO_LOCK` (`threading.RLock`) protege inicialização e inferência concorrente do singleton `_YOLO_CLASSIFIER` sob `asyncio.to_thread`; o cache distribuído isola resultados heurísticos (`use_yolo=False`) da chave genérica `{sha256}` e recalcula `module_id` em cache hits; e `drop_p2_clean_limit` adapta o veto radiométrico à mediana de cada painel MBB.
 
 ### 4.5. Tabela Comparativa Real de Métricas (Antes vs. Depois — Issues `#28` e `#29`)
 
@@ -231,26 +238,38 @@ Antes da Issue `#28`, os recortes de células eram enviados ao `YOLOv8-cls` sofr
 | `Electroluminescence+(EL)+Testing+for+PV+Modules.webp` | `6x24` (144 Half-Cut) | `45/144` (`31,2%`) *(com energia diagonal `min(\|Gx\|,\|Gy\|)`)* | `FAIL` | `556,57 ms` | `570,01 ms` | `3,75 ms` |
 | **Consolidado (`N=15` inferências em CPU)** | `60` a `144` células | — | **100% aderente** | **`320,86 ms`** | **Mediana `259,64 ms` / P95 `558,94 ms`** | **`~3,48 ms`** |
 
+#### C. Painéis Reais PVEL Adicionais — Evolução do Divisor de Grade & IA (Issues `#48` e `#49`)
+
+| Painel Real PVEL (`tests/fixtures/`) | Topologia Real | Grade Antes | Grade Atual (`#48`) | Dano Antes -> Atual | Veredito Final |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `04022_4a_size_PVEL_opt.jpeg` *(Half-Cut Retrato)* | `20x6` (`120`) | `16x6` (`96`) ❌ | **`20x6` (`120`)** ✅ | `6,2% (FAIL)` -> **`3,3% (4/120)`** | **`PASS`** ✅ |
+| `04022_4b_size_PVEL_opt.jpeg` *(Half-Cut Retrato)* | `24x6` (`144`) | `16x6` (`96`) ❌ | **`24x6` (`144`)** ✅ | `21,9%` -> **`11,1% (16/144)`** | **`FAIL`** ✅ |
+| `04022_6b_MBB_PVEL_opt.jpeg` *(5-Busbar MBB)* | `12x6` (`72`) | `12x7` (`84`) ❌ | **`12x6` (`72`)** ✅ | `42,9%` -> **`38,9% (28/72)`** | **`FAIL`** ✅ |
+| `04022_7b_LRF_PVEL_opt.jpeg` *(LRF Baixa Res.)* | `12x6` (`72`) | fallback geométrico | **`12x6` (`72`)** ✅ | `13,9%` -> **`13,9% (10/72)`** | **`FAIL`** ✅ |
+
 ---
 
 ## 5. Resultados dos Testes Consolidados (Entrega 5)
 
-Todas as execuções foram validadas em **Python 3.11** localmente (`python -m unittest discover -s tests -v`) e no pipeline CI oficial do GitHub Actions (**`LuminaPV CI Consolidation`** em `.github/workflows/ci.yml`), atingindo **102/102 testes aprovados (100% de sucesso)**:
+Todas as execuções foram validadas em **Python 3.11** localmente (`python -m unittest discover -s tests -v`) e no pipeline CI oficial do GitHub Actions (**`LuminaPV CI Consolidation`** em `.github/workflows/ci.yml`), atingindo **126/126 testes automatizados aprovados (`100%`)** na `main` após o merge conjunto das PRs `#57`, `#59`–`#65`:
 
 | Módulo de Teste | Qtd. | Status | Principais Cenários Validados |
 | :--- | :---: | :---: | :--- |
-| `tests/test_cv_engine.py` | **29** | **29/29 OK** | Homografia (rotações `±10°`, distorção trapezoidal, bordas escuras), Half-Cut `6x24` / `12x10`, célula única `1x1` TTA, `letterbox_square_pad`, calibração `YOLO_DEFECT_THRESHOLD` (`NaN`/`inf`, mapa invertido), recuperação de falsos negativos em todas as 5 categorias físicas + energia diagonal `min(\|Gx\|,\|Gy\|)`, consistência espacial 2-passos + veto radiométrico, `datasets/amostra`, `ActiveLearningCollector` e `train_yolo_cls.py`. |
-| `tests/test_api_integration.py` | **66** | **66/66 OK** | Service discovery, eleição de líder, locks distribuídos Lua, cache RYW + invalidação por `model_sha256`, Auth JWT + OAuth 2.0 (PKCE/state/mock), persistência particionada por usuário, **Tolerância a Falhas (`LMOVE`, *Orphan Task Reaper* com proteção de SET, guarda anti-roubo SQS, idempotência Lua, DLQ + reprocessamento, deduplicação S3 em cache hit)**, **Segurança (TLS headers, AES-256-GCM, JTI blacklist, RBAC, anti-IDOR, `X-Internal-Service-Token`, mascaramento de `REDIS_URL`)**, **Observabilidade (`X-Correlation-ID`, `/health/detailed`, `/metrics`, `/logs/recent`)** e proxy RBAC de Active Learning. |
-| `tests/test_demo_entrega_5.py` | **4** | **4/4 OK** | Integridade do sample pack curado (`fixtures/demo_sample_pack/manifest.json`, 5 cenários), execução ponta a ponta do roteiro automatizado `scripts/demo_entrega_5.py --no-docker` com failover simulado e **zero perda de lotes**. |
-| `tests/test_e2e_system_consolidation.py` | **3** | **3/3 OK** | **Fluxo 1:** OAuth 2.0 + rotas protegidas + RBAC/anti-IDOR; **Fluxo 2:** Persistência de lotes particionados por usuário + sincronização de histórico + cache RYW; **Fluxo 3:** Queda real do worker líder + reeleição + *Orphan Task Reaper* + conclusão `COMPLETED` sem perda + rastreio por `correlation_id` em `/logs/recent` e `/metrics`. |
-| **Total Consolidado (`main`)** | **102** | **102/102 (`100%`)** | **Tempo local:** `~35s` \| **GitHub Actions CI (`ubuntu-latest`, Python 3.11):** Verde. |
+| `tests/test_cv_engine.py` | **33** | **33/33 OK** | Homografia (rotações `±10°`, distorção trapezoidal, bordas escuras), Half-Cut `6x24` / `12x10`, **painéis reais PVEL (`20x6`, `24x6`, `12x6` MBB e LRF)**, edge case `< 32px`, **concorrência multi-thread `_YOLO_LOCK`**, célula única `1x1` TTA, `letterbox_square_pad`, calibração `YOLO_DEFECT_THRESHOLD`, recuperação de falsos negativos + energia diagonal `min(\|Gx\|,\|Gy\|)`, consistência espacial 2-passos + veto MBB, `datasets/amostra`, **Active Learning `review_sample()` append-only → ingestão em `train_yolo_cls.py`**. |
+| `tests/test_api_integration.py` | **71** | **71/71 OK** | Isolamento padrão de `REDIS_URL` (`.invalid` fail-fast), service discovery, eleição de líder, locks distribuídos Lua, cache RYW + isolamento `use_yolo=true/false` + invalidação `model_sha256`, Auth JWT + OAuth 2.0 (PKCE/state/mock), persistência particionada por usuário, **reconciliação de histórico assíncrono Redis sem S3 + anti-ressurreição**, paginação S3 via `ContinuationToken`, sanitização de `user_id`/`scan_id`, *poison-pill* SQS, unificação de `X-Correlation-ID`, `/metrics`, `/logs/recent` RBAC e **proxy Active Learning com failover multi-worker `404`/`502`**. |
+| `tests/test_issue_51_fault_tolerance.py` | **8** | **8/8 OK** | Atomicidade Lua em eleição (`_LUA_RENEW_LEADER` com `_held_lease_term`, `_LUA_STEP_DOWN_LEADER` sem colisão `worker-1`/`worker-10`), zero-loss em falha de `rpush` (retry/Reaper/recovery), `analyze_bulk` ordenado + sem vazamento de RAM, leitura/fechamento S3 fora do *event loop*, contagem real `LLEN` + rollback `LPUSH` na DLQ e MIME JPEG. |
+| `tests/test_issue_52_security_hardening.py` | **5** | **5/5 OK** | Rejeição de senha padrão/fraca em `LUMINAPV_ENV=production`, desabilitação do seed `admin` e `NoSuchKey` sem fallback no `S3UserRepository`, RBAC (`401`/`403`) + mascaramento PII em `/api/v1/logs/recent`, JWT não-ASCII (`401`), corrida em `/register` (`409`), paginação/decriptação S3 sem vazamento em `/api/auth/status`, erro upstream OAuth (`502`) e fechamento do pool Redis de auth. |
+| `tests/test_demo_entrega_5.py` | **6** | **6/6 OK** | Integridade do sample pack curado (`fixtures/demo_sample_pack/manifest.json`), execução ponta a ponta do roteiro `scripts/demo_entrega_5.py --no-docker` com failover sem perda, restauração garantida de container no `finally` sob `TimeoutError` e transição Active Learning `pending -> reviewed` (e degradação `404`). |
+| `tests/test_e2e_system_consolidation.py` | **3** | **3/3 OK** | **Fluxo 1:** OAuth 2.0 + rotas protegidas + RBAC/anti-IDOR; **Fluxo 2:** Persistência de lotes particionados por usuário + sincronização de histórico + cache RYW; **Fluxo 3:** Queda real do worker líder + reeleição + *Orphan Task Reaper* + conclusão `COMPLETED` sem perda + rastreio autenticado por `correlation_id` em `/logs/recent` e `/metrics`. |
+| **Total Consolidado (`main`)** | **126** | **126/126 (`100%`)** | **GitHub Actions CI (`ubuntu-latest`, Python 3.11):** Verde (`~1m40s`). |
 
 ### Evolução Histórica da Cobertura
 - **Baseline pré-Entrega 4 (`b035751`):** `57` testes (`test_cv_engine` + `test_api_integration`).
 - **Pós-PRs `#40`–`#45` (Entrega 4 & 5 Infra/Auth/Security/Observability/Demo/E2E):** `85` testes.
 - **Pós-PR `#37` (Issue `#28` — Calibração IA):** `94` testes.
 - **Pós-PR `#38` (Issue `#29` — Active Learning & Treinamento):** `100` testes.
-- **Pós-Refinamentos de Performance AWS/Cache, Fluidez UI e Recall Real (`main` atual):** **`102` testes (`100%` aprovados)**.
+- **Pós-Refinamentos de Performance AWS/Cache, Fluidez UI e Recall Real:** `102` testes.
+- **Consolidação Final Entrega 5 (PRs `#57`, `#59`–`#65` na `main`):** **`126` testes (`100%` aprovados)**.
 
 ---
 
@@ -267,7 +286,16 @@ Todas as execuções foram validadas em **Python 3.11** localmente (`python -m u
 | **Issue `#34` / PR `#40`** | Login federado OAuth 2.0 (GitHub/Google, PKCE/state) e persistência de lotes particionados por usuário | `@GrouwBer` | `MERGED` |
 | **Issue `#35` / PR `#41`** | Logs estruturados JSON com `X-Correlation-ID`, métricas Prometheus/JSON e painel de monitoramento | `@GrouwBer` | `MERGED` |
 | **Issue `#36` / PR `#42`** | Suíte E2E consolidada (`tests/test_e2e_system_consolidation.py`) e pipeline CI (`.github/workflows/ci.yml`) | `@GrouwBer` | `MERGED` |
-| **Issue `#30` / PR `#39`** | Atualização dos diagramas arquiteturais e Relatório Técnico Final da Entrega 5 (este documento) | `@Jkvzin` | **Consolidação Final** |
+| **Issue `#30` / PR `#39`** | Atualização dos diagramas arquiteturais e Relatório Técnico Final da Entrega 5 | `@Jkvzin` | `MERGED` |
+| **Issues `#48`, `#49` / PR `#57`** | Divisor de grade adaptativo (painéis reais PVEL/MBB/Half-Cut retrato + `<32px`), thread-safety `_YOLO_LOCK`, curadoria Active Learning append-only → fine-tuning e isolamento de cache `use_yolo` | `@Jkvzin` | `MERGED` |
+| **Issue `#51` / PR `#59`** | Eleição atômica Lua (`_LUA_RENEW_LEADER` / `_LUA_STEP_DOWN_LEADER` + `_held_lease_term`), zero-loss em retries/Reaper/DLQ, limites de RAM e I/O S3 não-bloqueante | `@JoaoGarciaM` | `MERGED` |
+| **Issue `#52` / PR `#60`** | Hardening de produção (admin padrão, `S3UserRepository` `NoSuchKey`), RBAC/PII em `/api/v1/logs/recent`, JWT não-ASCII `401`, `/register` `409` e OAuth `502` | `@JoaoGarciaM` | `MERGED` |
+| **Issue `#53` / PR `#63`** | Roteiro reproduzível Entrega 5, restauração garantida Docker (`finally`), passo Active Learning + painel real em `scripts/demo_entrega_5.py` | `@JoaoGarciaM` | `MERGED` |
+| **Issue `#54` / PR `#61`** | Estabilização do console web (escopo `.seg`, cancelamento assíncrono `AbortSignal`, `safeCssUrl`, statusbar, `401`/`403` em logs e `gridDims` `6x20`) | `@GrouwBer` | `MERGED` |
+| **Issue `#55` / PR `#62`** | Unificação `X-Correlation-ID`, paginação S3 via `ContinuationToken`, sanitização `user_id`/`scan_id`, MIME `/image`, *poison-pill* SQS e alinhamento `/metrics` | `@GrouwBer` | `MERGED` |
+| **PR `#64`** | Reconciliação de lotes assíncronos no histórico Redis sem S3 (com anti-ressurreição), retomada automática `resumePendingBatch()` no frontend e `flush_pending=True` na fila Active Learning | `@Jkvzin` | `MERGED` |
+| **Issue `#56` / PR `#65`** | Isolamento padrão de `REDIS_URL` (`.invalid` fail-fast) em `test_api_integration.py`, failover multi-worker `404`/`502` em `proxy_active_learning_review` e consolidação CI **126/126** | `@Jkvzin` / `@GrouwBer` | `MERGED` |
+| **Issue `#50` / PR `#58`** | Atualização final dos diagramas arquiteturais, calibração PVEL e consolidação deste Relatório Técnico Final da Entrega 5 | `@Jkvzin` | **Consolidação Final** |
 
 ### Documentos Relacionados
 - [README_ENTREGA_4.md](../README_ENTREGA_4.md) — README dedicado à Entrega 4 (Tolerância a Falhas, Segurança e Monitoramento).

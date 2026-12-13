@@ -7,7 +7,7 @@
 [![SciPy](https://img.shields.io/badge/SciPy-1.12+-8CAAE6.svg?logo=scipy)](https://scipy.org/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg?logo=docker)](https://www.docker.com/)
 [![Google Cloud Run](https://img.shields.io/badge/GCP-Cloud_Run-4285F4.svg?logo=googlecloud)](https://cloud.google.com/run)
-[![Tests Passing](https://img.shields.io/badge/tests-102%2F102%20passing-brightgreen.svg)]()
+[![Tests Passing](https://img.shields.io/badge/tests-126%2F126%20passing-brightgreen.svg)]()
 [![Status](https://img.shields.io/badge/status-production--ready-success.svg)]()
 
 **Solar-Automata** is a high-performance, distributed computer vision platform designed for automated optical quality assurance (QA) and electroluminescence (EL) diagnostic inspection of solar photovoltaic (PV) modules.
@@ -42,14 +42,14 @@ Solar-Automata (**LuminaPV**) is engineered around an asynchronous, fault-tolera
 
 ```mermaid
 flowchart TB
-    Browser["Browser / LuminaPV Console (OAuth 2.0 GitHub/Google + Observability)"]
+    Browser["Browser / LuminaPV Console (OAuth 2.0 + Observability + Active Learning Review)"]
     TLS["TLS 1.2/1.3 Reverse Proxy (luminapv-tls-proxy: 80->443 + Security Headers)"]
     Gateway["Node 1: node1_gateway (gateway.luminapv.local:8080 - RBAC + AES-256-GCM + Correlation-ID)"]
     Redis["Redis State Store (state.luminapv.local:6379 - Discovery, Leases, Lua Locks, Reliable Queue/DLQ, RYW Cache, Logs)"]
     AWS["AWS S3 (users/user_id/, SSE-AES256, active_learning/) & AWS SQS"]
     Worker1["Node 2: worker-1.luminapv.local:8001 (Host 8001 - LEADER: Competing Consumer + Reaper)"]
     Worker2["Node 2: worker-2.luminapv.local:8001 (Host 8002 - FOLLOWER: Competing Consumer)"]
-    CV["CV/AI Engine: CLAHE + Homografia -> Letterbox 224x224 -> Batch YOLOv8-cls (0.68) -> Espacial 2-Passos 6x24 -> Active Learning"]
+    CV["CV/AI Engine: CLAHE + Homografia -> Divisor Adaptativo MBB/Half-Cut -> Letterbox 224x224 -> Batch YOLOv8-cls Thread-Safe (0.68) -> Espacial 2-Passos -> Active Learning Review"]
 
     Browser -->|"HTTPS + OAuth2 + Bearer JWT"| TLS
     TLS --> Gateway
@@ -215,17 +215,20 @@ Solar-Automata/
 │   ├── luminapv-batch-sample.json     # Pre-analyzed batch dataset
 │   └── demo_sample_pack/              # Curated 5-scenario EL sample pack + manifest.json + generator
 │
-├── tests/                             # Consolidated automated test suite (102 tests)
-│   ├── fixtures/                      # Synthetic & real EL reference imagery
+├── tests/                             # Consolidated automated test suite (126 tests)
+│   ├── fixtures/                      # Synthetic & real EL/PVEL reference imagery
 │   │   ├── scan_module_6x10_pass.png
 │   │   ├── scan_module_6x12_fail.png
 │   │   ├── scan_module_12x10_fail.png
 │   │   ├── scan_module_tilted_6x10.png
-│   │   └── Electroluminescence+(EL)+Testing+for+PV+Modules.webp
+│   │   ├── Electroluminescence+(EL)+Testing+for+PV+Modules.webp
+│   │   └── 04022_*_PVEL_opt.jpeg      # Real PVEL Half-Cut (20x6, 24x6), 5-Busbar MBB & LRF panels
 │   ├── generate_test_modules.py       # Deterministic EL solar panel scan generator
-│   ├── test_cv_engine.py              # 29 unit tests (CV, calibration, diagonal crack recall, spatial 6x24, AL, training)
-│   ├── test_api_integration.py        # 66 integration tests (coordination, auth/OAuth, RBAC, TLS, SQS/Reaper/DLQ, metrics)
-│   ├── test_demo_entrega_5.py         # 4 tests (demo sample pack & zero-loss failover demo CLI)
+│   ├── test_cv_engine.py              # 33 unit tests (CV, PVEL/MBB grid divider, _YOLO_LOCK, AL review -> training)
+│   ├── test_api_integration.py        # 71 integration tests (isolated REDIS_URL, coordination, auth/OAuth, RBAC, TLS, Redis/S3 history, AL failover, SQS/DLQ, metrics)
+│   ├── test_issue_51_fault_tolerance.py   # 8 tests (Lua atomic election, zero-loss queues/Reaper, RAM bounds, S3/DLQ)
+│   ├── test_issue_52_security_hardening.py # 5 tests (prod secrets/admin, /logs/recent RBAC+PII, non-ASCII JWT, S3 auth)
+│   ├── test_demo_entrega_5.py         # 6 tests (demo sample pack, zero-loss failover, Docker finally recovery, AL curation)
 │   └── test_e2e_system_consolidation.py # 3 E2E tests (OAuth/RBAC, user batches/RYW, real failover/observability)
 │
 ├── test_panel.py                      # Standalone CLI end-to-end panel diagnostic script
@@ -361,11 +364,11 @@ curl -X POST "http://localhost:8080/api/v1/analyze/bulk" \
 - `GET /health` & `GET /api/v1/health`: Lightweight gateway health probe.
 - `GET /api/v1/health/detailed`: Detailed healthcheck of Gateway, Redis (`PING` latency & masked `REDIS_URL`), active workers, S3/SQS status, and security posture.
 - `GET /api/v1/metrics` (`?format=json|prometheus`): Consolidated runtime metrics (throughput, inference stage latencies, queue depths, cache hit rate, remote worker snapshots).
-- `GET /api/v1/logs/recent`: Recent structured JSON logs from Redis (`luminapv:logs:recent`) and local ring buffer with filters (`level`, `correlation_id`, `batch_id`, `q`).
+- `GET /api/v1/logs/recent`: Authenticated RBAC endpoint (`401` anonymous, `403` `viewer`, PII masked without `telemetry:read`) serving structured JSON logs from Redis (`luminapv:logs:recent`) and local ring buffer with filters (`level`, `correlation_id`, `batch_id`, `q`).
 - `GET /api/v1/cluster/status` & `GET /api/v1/telemetry/metrics`: Live cluster topology, leader lease/term, naming registry, active locks, and replication stats.
 - `POST /api/v1/cluster/election`: Triggers leader step-down / failover simulation (RBAC: `admin`).
 - `GET /api/v1/cluster/dlq` & `POST /api/v1/cluster/dlq/reprocess`: Inspects and reprocesses Dead-Letter Queue (`luminapv:queue:dlq`) tasks (RBAC scope: `dlq:admin`).
-- `GET /api/v1/ai/active-learning/queue`: RBAC-protected proxy (`engineer`, `auditor`, `admin`) forwarding with `X-Internal-Service-Token` to worker Active Learning queues.
+- `GET /api/v1/ai/active-learning/queue` & `POST /api/v1/ai/active-learning/review`: RBAC-protected proxies (`engineer`, `auditor`, `admin`) forwarding with `X-Internal-Service-Token` to list uncertain cells (`include_thumbs=true`) and persist append-only human curation labels (`boa`/`defeituosa`).
 
 ---
 
@@ -404,24 +407,24 @@ curl -X POST "http://localhost:8080/api/v1/analyze/bulk" \
 
 ## 6. Automated Testing & Verification
 
-The repository includes a consolidated **102-test** multi-layer suite executed automatically on GitHub Actions (`.github/workflows/ci.yml` — **LuminaPV CI Consolidation**):
+The repository includes a consolidated **126-test** multi-layer suite executed automatically on GitHub Actions (`.github/workflows/ci.yml` — **LuminaPV CI Consolidation**):
 
-### 1. Run Computer Vision & AI Calibration Unit Tests (29 tests)
+### 1. Run Computer Vision & AI Calibration Unit Tests (33 tests)
 ```bash
 python -m unittest tests/test_cv_engine.py -v
 ```
 
-### 2. Run Distributed Integration, Security & Observability Tests (66 tests)
+### 2. Run Distributed Integration, Fault-Tolerance & Security Tests (84 tests)
 ```bash
-python -m unittest tests/test_api_integration.py -v
+python -m unittest tests/test_api_integration.py tests/test_issue_51_fault_tolerance.py tests/test_issue_52_security_hardening.py -v
 ```
 
-### 3. Run Delivery 5 Demo & E2E Consolidation Suites (7 tests)
+### 3. Run Delivery 5 Demo & E2E Consolidation Suites (9 tests)
 ```bash
 python -m unittest tests/test_demo_entrega_5.py tests/test_e2e_system_consolidation.py -v
 ```
 
-### 4. Run the Full Consolidated Test Suite (102/102 tests)
+### 4. Run the Full Consolidated Test Suite (126/126 tests)
 ```bash
 python -m unittest discover -s tests -v
 ```
