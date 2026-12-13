@@ -140,7 +140,7 @@ function initEvents() {
       });
       try { localStorage.setItem("luminapv.filter", state.filter); } catch (e) {}
       renderTree();
-      log("info", "Filtro do explorador: " + state.filter.toUpperCase());
+      log("info", "Filtro do explorador: " + String(state.filter || "all").toUpperCase());
     });
   });
 
@@ -576,6 +576,37 @@ function initEvents() {
   if (obsRefreshBtn) {
     obsRefreshBtn.addEventListener("click", function() {
       if (typeof fetchObservabilityData === "function") fetchObservabilityData();
+    });
+  }
+
+  $$("[data-al-status]").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      if (!state.al) return;
+      state.al.statusFilter = btn.getAttribute("data-al-status") || "pending";
+      $$("[data-al-status]").forEach(function(b) {
+        b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+      });
+      if (typeof fetchActiveLearningQueue === "function") fetchActiveLearningQueue();
+    });
+  });
+
+  var alRefreshBtn = $("#alRefreshBtn");
+  if (alRefreshBtn) {
+    alRefreshBtn.addEventListener("click", function() {
+      if (typeof fetchActiveLearningQueue === "function") fetchActiveLearningQueue();
+    });
+  }
+
+  var alGrid = $("#alGrid");
+  if (alGrid) {
+    alGrid.addEventListener("click", function(e) {
+      var revBtn = e.target.closest("[data-al-review]");
+      if (!revBtn) return;
+      var sid = revBtn.getAttribute("data-sample-id");
+      var label = revBtn.getAttribute("data-al-review");
+      if (sid && label && typeof reviewActiveLearningSample === "function") {
+        reviewActiveLearningSample(sid, label);
+      }
     });
   }
 

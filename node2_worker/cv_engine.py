@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -661,6 +662,9 @@ def _geometric_grid_fallback(
         else:
             rows, cols = 10, 6
 
+    rows = max(1, min(rows, max(1, active_h)))
+    cols = max(1, min(cols, max(1, active_w)))
+
     logger.warning(
         "Applying geometric aspect-ratio fallback for grid segmentation "
         "(active_w=%d, active_h=%d, AR=%.2f -> fallback=%dx%d).",
@@ -670,6 +674,146 @@ def _geometric_grid_fallback(
     y_bounds = [int(round(y)) for y in np.linspace(y_start, y_end + 1, rows + 1)]
     x_bounds = [int(round(x)) for x in np.linspace(x_start, x_end + 1, cols + 1)]
     return rows, cols, y_bounds, x_bounds
+
+
+def _normalize_interior_profile(
+    prof: np.ndarray,
+    margin: int,
+    robust_hi_pct: Optional[float] = None,
+) -> np.ndarray:
+    """
+    Normalizes a 1D profile using only the interior [margin : L - margin] so dark outer
+    aluminum frames cannot suppress interior inter-cell valleys. When robust_hi_pct is None,
+    uses the exact interior max (preserving sharp unclipped peak apexes for find_peaks).
+    """
+    length = len(prof)
+    if length == 0:
+        return np.zeros(0, dtype=np.float32)
+    if length > 2 * margin + 4:
+        interior = prof[margin:length - margin]
+    else:
+        interior = prof
+    lo = float(np.min(interior))
+    hi = float(np.percentile(interior, robust_hi_pct)) if robust_hi_pct is not None else float(np.max(interior))
+    span = hi - lo
+    if span < 1e-4:
+        lo = float(np.min(prof))
+        hi = float(np.max(prof))
+        span = hi - lo
+    if span < 1e-4:
+        return np.zeros(length, dtype=np.float32)
+    return np.clip((prof - lo) / (span + 1e-6), 0.0, 1.0).astype(np.float32)
+
+
+def _prune_subharmonic_dividers(
+    divs: List[int],
+    spans: List[Tuple[int, int]],
+    length: int,
+    norm_vp80: np.ndarray,
+    p80_prof: Optional[np.ndarray] = None,
+    p50_prof: Optional[np.ndarray] = None,
+    is_wide_axis: bool = True,
+) -> Tuple[List[int], List[Tuple[int, int]]]:
+    """
+    Removes spurious sub-pitch dividers caused by strong internal Multi-Busbar (MBB)
+    lines (~0.5x pitch from a true inter-cell gap or module edge) while preserving
+    genuine periodic inter-cell dividers.
+    """
+    if len(divs) < 3:
+        return divs, spans
+
+    cur_divs = list(divs)
+    cur_spans = list(spans)
+
+    # 0. Alternating-lattice MBB center-busbar rejection:
+    # When every cell has a prominent centered busbar, peaks alternate:
+    # [busbar_0, gap_1, busbar_1, gap_2, ..., busbar_{k-1}] (odd count >= 7, all ~0.5x pitch).
+    # True inter-cell gaps (odd indices) are systematically darker in both P50 and P80 than
+    # internal busbars (even indices).
+    if (
+        not is_wide_axis
+        and len(cur_divs) >= 7
+        and len(cur_divs) % 2 == 1
+        and p80_prof is not None
+        and p50_prof is not None
+    ):
+        even_divs = cur_divs[0::2]
+        odd_divs = cur_divs[1::2]
+        odd_pts = [0] + odd_divs + [length]
+        odd_diffs = np.diff(odd_pts).astype(np.float32)
+        odd_cv = float(np.std(odd_diffs) / (np.mean(odd_diffs) + 1e-6))
+        even_p80_m = float(np.mean([p80_prof[d] for d in even_divs]))
+        odd_p80_m = float(np.mean([p80_prof[d] for d in odd_divs]))
+        even_p50_m = float(np.mean([p50_prof[d] for d in even_divs]))
+        odd_p50_m = float(np.mean([p50_prof[d] for d in odd_divs]))
+        if (
+            odd_cv < 0.12
+            and (even_p80_m - odd_p80_m) >= 8.0
+            and (even_p50_m - odd_p50_m) >= 10.0
+        ):
+            cur_divs = odd_divs
+            cur_spans = cur_spans[1::2]
+
+    for _ in range(4):
+        if len(cur_divs) < 3:
+            break
+        pts = [0] + cur_divs + [length]
+        diffs = np.diff(pts).astype(np.float32)
+        p75 = float(np.percentile(diffs, 75))
+        upper_diffs = diffs[diffs >= 0.72 * p75]
+        dominant_pitch = float(np.median(upper_diffs)) if upper_diffs.size > 0 else float(np.median(diffs))
+        if dominant_pitch < 10.0:
+            break
+
+        removed_any = False
+
+        # 1. Spurious leading busbar peak (~0.5x pitch from start edge while next peak is ~1.0x pitch)
+        if len(cur_divs) >= 2:
+            first_step = float(cur_divs[0])
+            combined_lead = float(cur_divs[1])
+            if (
+                first_step < 0.65 * dominant_pitch
+                and abs(combined_lead - dominant_pitch) <= 0.25 * dominant_pitch
+                and norm_vp80[cur_divs[0]] <= norm_vp80[cur_divs[1]] * 1.15
+            ):
+                cur_divs.pop(0)
+                cur_spans.pop(0)
+                removed_any = True
+
+        # 2. Spurious trailing busbar peak (~0.5x pitch from end edge while prev peak is ~1.0x pitch)
+        if len(cur_divs) >= 2:
+            last_step = float(length - cur_divs[-1])
+            combined_tail = float(length - cur_divs[-2])
+            if (
+                last_step < 0.65 * dominant_pitch
+                and abs(combined_tail - dominant_pitch) <= 0.25 * dominant_pitch
+                and norm_vp80[cur_divs[-1]] <= norm_vp80[cur_divs[-2]] * 1.15
+            ):
+                cur_divs.pop()
+                cur_spans.pop()
+                removed_any = True
+
+        # 3. Interior sub-pitch peaks where (step_left + step_right) ≈ dominant_pitch
+        idx = 0
+        while idx < len(cur_divs) and len(cur_divs) >= 3:
+            prev_p = 0 if idx == 0 else cur_divs[idx - 1]
+            next_p = length if idx == len(cur_divs) - 1 else cur_divs[idx + 1]
+            step_l = float(cur_divs[idx] - prev_p)
+            step_r = float(next_p - cur_divs[idx])
+            if (
+                min(step_l, step_r) < 0.65 * dominant_pitch
+                and abs((step_l + step_r) - dominant_pitch) <= 0.28 * dominant_pitch
+            ):
+                cur_divs.pop(idx)
+                cur_spans.pop(idx)
+                removed_any = True
+                continue
+            idx += 1
+
+        if not removed_any:
+            break
+
+    return cur_divs, cur_spans
 
 
 def _detect_1d_dividers(
@@ -682,10 +826,12 @@ def _detect_1d_dividers(
     Detects cell dividers along a given axis (axis=1 for rows along Y, axis=0 for cols along X)
     using a hybrid of:
     - High-percentile & mean intensity projection valleys (resistant to dead cells),
+    - Border-free interior normalization (resistant to dark aluminum frames & wide central gaps),
     - Directional Sobel edge energy,
     - Continuous dark-trough coalescing (prevents splitting wide Half-Cut central junction
-      gaps into double Sobel peaks), and
-    - Harmonic pitch interpolation (recovers missing dividers between adjacent dead cells).
+      gaps into double Sobel peaks),
+    - Sub-harmonic MBB busbar pruning, and
+    - Harmonic pitch interpolation (recovers missing dividers between adjacent dead/low-contrast cells).
 
     Returns:
       (dividers, gap_spans) where dividers are relative coordinates in [0, L]
@@ -697,12 +843,22 @@ def _detect_1d_dividers(
 
     # 1. Projection profiles along perpendicular axis
     mean_prof = np.mean(active_sub, axis=axis).astype(np.float32)
+    p50_prof = np.percentile(active_sub, 50, axis=axis).astype(np.float32)
     p80_prof = np.percentile(active_sub, 80, axis=axis).astype(np.float32)
     # Blending p80 with mean ensures inter-cell gaps stay dark while rows/cols
     # containing several dead cells remain bright in the profile
     intensity_prof = 0.50 * mean_prof + 0.50 * p80_prof
 
-    sigma = max(2.0, length * 0.003)
+    is_wide_axis = (axis == 0 and active_sub.shape[1] >= active_sub.shape[0]) or (
+        axis == 1 and active_sub.shape[0] > active_sub.shape[1]
+    )
+    # Resolution-adaptive smoothing: preserves narrow 1-2px gaps on tightly packed long axes
+    # (e.g. 20-24 half-cut rows in ~400px) and very narrow short axes (< 260px), while keeping
+    # smooth gap centering (sigma >= 2.0) on standard 400-1700px panels
+    if (is_wide_axis and length < 520) or length < 260:
+        sigma = max(0.95, min(2.2, length * 0.0028))
+    else:
+        sigma = max(2.0, length * 0.003)
     if axis == 1:
         sobel = np.abs(cv2.Sobel(active_sub, cv2.CV_32F, 0, 1, ksize=3))
     else:
@@ -712,24 +868,24 @@ def _detect_1d_dividers(
     valley_prof = gaussian_filter1d(np.max(intensity_prof) - intensity_prof, sigma=sigma)
     valley_p80 = gaussian_filter1d(np.max(p80_prof) - p80_prof, sigma=sigma)
 
-    # Check if the 1D projection profile has sufficient valley contrast (SNR) above random noise
-    if float(np.ptp(valley_p80)) < 10.0 and float(np.ptp(valley_prof)) < 10.0:
+    margin = int(length * (0.025 if is_wide_axis else 0.035))
+
+    # Check if the interior 1D projection profile has sufficient valley contrast (SNR) above noise
+    v80_int = valley_p80[margin:length - margin] if length > 2 * margin + 4 else valley_p80
+    vp_int = valley_prof[margin:length - margin] if length > 2 * margin + 4 else valley_prof
+    if float(np.ptp(v80_int)) < 8.0 and float(np.ptp(vp_int)) < 8.0:
         return [], []
 
-    norm_g = (grad_prof - np.min(grad_prof)) / (np.ptp(grad_prof) + 1e-6)
-    norm_v = (valley_prof - np.min(valley_prof)) / (np.ptp(valley_prof) + 1e-6)
-    norm_vp80 = (valley_p80 - np.min(valley_p80)) / (np.ptp(valley_p80) + 1e-6)
+    norm_g = _normalize_interior_profile(grad_prof, margin, robust_hi_pct=None)
+    norm_v = _normalize_interior_profile(valley_prof, margin, robust_hi_pct=None)
+    norm_vp80 = _normalize_interior_profile(valley_p80, margin, robust_hi_pct=98.5)
 
     combined = 0.45 * norm_g + 0.55 * norm_v
 
-    is_wide_axis = (axis == 0 and active_sub.shape[1] >= active_sub.shape[0]) or (
-        axis == 1 and active_sub.shape[0] > active_sub.shape[1]
-    )
     default_max_cells = 28 if is_wide_axis else 17
-    min_dist = max(18 if is_wide_axis else 30, length // default_max_cells)
+    min_dist = max(12 if is_wide_axis else 20, int(length // default_max_cells))
     peaks, _ = find_peaks(combined, distance=min_dist, prominence=0.06 if is_wide_axis else 0.08)
-    margin = int(length * (0.025 if is_wide_axis else 0.035))
-    # Require that any valid divider is a genuine dark valley in the P80 profile
+    # Require that any valid divider is a genuine dark valley in the interior-normalized P80 profile
     # (rejects thin internal cell fingers and single-cell half-dark grid faults)
     raw_divs = [
         int(p) for p in peaks
@@ -740,20 +896,26 @@ def _detect_1d_dividers(
         return [], []
 
     # Reject internal cell busbars: true inter-cell gaps exhibit deep P80 valleys
-    # (norm_vp80 >= 0.70), whereas internal cell busbars are significantly shallower.
-    strong_divs = [d for d in raw_divs if norm_vp80[d] >= 0.70]
+    # (norm_vp80 >= 0.72), whereas shallow internal busbars are significantly weaker.
+    strong_divs = [d for d in raw_divs if norm_vp80[d] >= 0.72]
     if len(strong_divs) >= 3:
         s_pts = [0] + strong_divs + [length]
         s_diffs = np.diff(s_pts).astype(np.float32)
         s_cv = float(np.std(s_diffs) / (np.mean(s_diffs) + 1e-6))
-        if s_cv < 0.28:
-            min_valid_vp80 = 0.65 * float(np.median([norm_vp80[d] for d in strong_divs]))
+        if s_cv < 0.24:
+            min_valid_vp80 = 0.62 * float(np.median([norm_vp80[d] for d in strong_divs]))
             raw_divs = [d for d in raw_divs if norm_vp80[d] >= min_valid_vp80]
 
     # 2. Coalesce double-peaks caused by wide Half-Cut central junction gaps
-    # If two adjacent candidate dividers bound a continuous dark trough (no bright cell body
-    # between them), merge them into a single wide-gap divider
-    dark_thresh = float(np.min(p80_prof) + 0.40 * np.ptp(p80_prof))
+    # Only merge two adjacent peaks if they are close AND the entire span between them
+    # stays strictly dark (well below bright cell body intensity).
+    p80_int = p80_prof[margin:length - margin] if length > 2 * margin + 4 else p80_prof
+    cell_bright_ref = float(np.percentile(p80_int, 75))
+    dark_thresh = min(
+        float(np.min(p80_prof) + 0.35 * np.ptp(p80_prof)),
+        cell_bright_ref * 0.62,
+    )
+    max_merge_span = max(24, int(length * 0.045))
     coalesced_divs: List[int] = []
     coalesced_spans: List[Tuple[int, int]] = []
 
@@ -771,8 +933,12 @@ def _detect_1d_dividers(
         if i + 1 < len(raw_divs):
             d_next = raw_divs[i + 1]
             span_between = p80_prof[d_curr:d_next + 1]
-            # Check if the region between d_curr and d_next is continuously dark (a single wide gap)
-            if len(span_between) > 0 and float(np.median(span_between)) <= dark_thresh * 1.15:
+            # Check if the region between d_curr and d_next is a single narrow dark junction trough
+            if (
+                (d_next - d_curr) <= max_merge_span
+                and len(span_between) > 0
+                and float(np.percentile(span_between, 75)) <= dark_thresh * 1.08
+            ):
                 merged_center = int(round(0.5 * (d_curr + d_next)))
                 g_right_next = d_next
                 while g_right_next < length - 1 and p80_prof[g_right_next + 1] <= dark_thresh:
@@ -786,8 +952,19 @@ def _detect_1d_dividers(
         coalesced_spans.append((g_left, g_right))
         i += 1
 
-    # 3. Harmonic Pitch Regularization: interpolate missing dividers if adjacent dead cells
-    # suppressed a valley, or remove spurious internal finger peaks
+    # 2.5 Prune spurious sub-harmonic peaks caused by prominent MBB internal busbars
+    coalesced_divs, coalesced_spans = _prune_subharmonic_dividers(
+        coalesced_divs,
+        coalesced_spans,
+        length,
+        norm_vp80,
+        p80_prof=p80_prof,
+        p50_prof=p50_prof,
+        is_wide_axis=is_wide_axis,
+    )
+
+    # 3. Harmonic Pitch Regularization: interpolate missing dividers if adjacent dead/low-contrast
+    # cells suppressed a valley
     if len(coalesced_divs) >= 2:
         pts_all = [0] + coalesced_divs + [length]
         diffs = np.diff(pts_all).astype(np.float32)
@@ -799,9 +976,9 @@ def _detect_1d_dividers(
             prev_pos = 0
             for d_pos, d_span in zip(coalesced_divs, coalesced_spans):
                 step = d_pos - prev_pos
-                # If a gap is ~2x or ~3x the median cell pitch, interpolate the missing divider(s)
+                # If a gap is ~2x, ~3x or ~4x the median cell pitch, interpolate the missing divider(s)
                 n_missing = int(round(step / median_pitch)) - 1
-                if 1 <= n_missing <= 2 and abs(step - (n_missing + 1) * median_pitch) <= 0.28 * median_pitch:
+                if 1 <= n_missing <= 3 and abs(step - (n_missing + 1) * median_pitch) <= 0.30 * median_pitch:
                     for m_idx in range(1, n_missing + 1):
                         interp_d = int(round(prev_pos + m_idx * (step / float(n_missing + 1))))
                         refined_divs.append(interp_d)
@@ -813,7 +990,7 @@ def _detect_1d_dividers(
             # Also check trailing interval from last divider to `length`
             tail_step = length - prev_pos
             n_tail_missing = int(round(tail_step / median_pitch)) - 1
-            if 1 <= n_tail_missing <= 2 and abs(tail_step - (n_tail_missing + 1) * median_pitch) <= 0.28 * median_pitch:
+            if 1 <= n_tail_missing <= 3 and abs(tail_step - (n_tail_missing + 1) * median_pitch) <= 0.30 * median_pitch:
                 for m_idx in range(1, n_tail_missing + 1):
                     interp_d = int(round(prev_pos + m_idx * (tail_step / float(n_tail_missing + 1))))
                     refined_divs.append(interp_d)
@@ -821,6 +998,18 @@ def _detect_1d_dividers(
 
             coalesced_divs = refined_divs
             coalesced_spans = refined_spans
+
+    # 3.5 Post-interpolation alternating-lattice check: catches MBB internal busbars
+    # that became a full 2x alternating lattice after harmonic interpolation
+    coalesced_divs, coalesced_spans = _prune_subharmonic_dividers(
+        coalesced_divs,
+        coalesced_spans,
+        length,
+        norm_vp80,
+        p80_prof=p80_prof,
+        p50_prof=p50_prof,
+        is_wide_axis=is_wide_axis,
+    )
 
     return coalesced_divs, coalesced_spans
 
@@ -917,12 +1106,14 @@ def detect_grid_topology(rectified_img: np.ndarray) -> Tuple[int, int, List[int]
     active_sub = rectified_img[y_start:y_end + 1, x_start:x_end + 1]
     ah, aw = active_sub.shape[:2]
 
-    if ah < 32 or aw < 32:
-        return _geometric_grid_fallback(h, w, 0, h - 1, 0, w - 1)
-
     img_ar = float(w) / float(max(1, h))
     active_ar = float(aw) / float(max(1, ah))
     is_square_like = (0.82 <= img_ar <= 1.22) or (0.82 <= active_ar <= 1.22)
+
+    if ah < 32 or aw < 32:
+        if min(h, w) < 32 and (is_square_like or min(h, w) < 12):
+            return 1, 1, [0, h], [0, w]
+        return _geometric_grid_fallback(h, w, 0, h - 1, 0, w - 1)
 
     # 2. Dynamic 1D projection valley & edge detection along Y (rows) and X (cols)
     row_divs, _ = _detect_1d_dividers(active_sub, axis=1, min_cells=4, max_cells=26)
@@ -1014,19 +1205,25 @@ def segment_panel_cells(
     if rows >= 6 and rows % 2 == 0:
         mid_r = rows // 2
         center_div_y = y_bounds[mid_r]
-        band_y0 = max(0, center_div_y - 25)
-        band_y1 = min(rectified_img.shape[0], center_div_y + 25)
+        cell_h_above = max(1, y_bounds[mid_r] - y_bounds[mid_r - 1])
+        cell_h_below = max(1, y_bounds[mid_r + 1] - y_bounds[mid_r])
+        min_cell_h = min(cell_h_above, cell_h_below)
+        half_band_y = min(25, max(6, int(round(min_cell_h * 0.45))))
+        band_y0 = max(0, center_div_y - half_band_y)
+        band_y1 = min(rectified_img.shape[0], center_div_y + half_band_y + 1)
         prof_y = np.mean(rectified_img[band_y0:band_y1, x_bounds[0]:x_bounds[-1]], axis=1)
         if prof_y.size > 0:
-            dark_th = float(np.min(prof_y) + 0.35 * np.ptp(prof_y))
+            dark_th = float(np.min(prof_y) + 0.40 * np.ptp(prof_y))
             dark_idx = np.where(prof_y <= dark_th)[0]
-            if len(dark_idx) >= 10:
+            min_gap_px = 10 if min_cell_h >= 45 else max(4, int(round(min_cell_h * 0.18)))
+            if len(dark_idx) >= min_gap_px:
                 # Wide central half-cut gap detected along Y
-                half_gap = max(0, (int(dark_idx[-1] - dark_idx[0]) - 4) // 2)
-                cell_h_above = y_bounds[mid_r] - y_bounds[mid_r - 1]
-                cell_h_below = y_bounds[mid_r + 1] - y_bounds[mid_r]
-                y_trim_bot[mid_r - 1] = min(half_gap, int(cell_h_above * 0.22))
-                y_trim_top[mid_r] = min(half_gap, int(cell_h_below * 0.22))
+                gap_start_y = band_y0 + int(dark_idx[0])
+                gap_end_y = band_y0 + int(dark_idx[-1]) + 1
+                trim_above = max(0, center_div_y - gap_start_y)
+                trim_below = max(0, gap_end_y - center_div_y)
+                y_trim_bot[mid_r - 1] = min(trim_above, int(cell_h_above * 0.25))
+                y_trim_top[mid_r] = min(trim_below, int(cell_h_below * 0.25))
 
     x_trim_left = [0] * cols
     x_trim_right = [0] * cols
@@ -1242,6 +1439,7 @@ def inspect_cell_region(
 DEFAULT_YOLO_DEFECT_THRESHOLD = 0.68
 _DEFECTIVE_CLASS_LABELS = frozenset({"defeituosa", "defeito", "defect", "defective"})
 _YOLO_CLASSIFIER: Optional[YOLO] = None
+_YOLO_LOCK = threading.RLock()
 _MODEL_SHA256_CACHE: Dict[Tuple[str, float], str] = {}
 
 
@@ -1350,17 +1548,20 @@ def get_model_sha256(weights_path: Optional[str] = None) -> str:
 
 def get_yolo_classifier(weights_path: Optional[str] = None) -> YOLO:
     """
-    Carrega e mantém em cache o modelo YOLOv8-cls (best.pt).
+    Carrega e mantém em cache o modelo YOLOv8-cls (best.pt) de forma thread-safe.
     Busca no caminho explícito, variável de ambiente MODEL_PATH ou diretórios padrão.
     """
     global _YOLO_CLASSIFIER
     if _YOLO_CLASSIFIER is not None and weights_path is None:
         return _YOLO_CLASSIFIER
 
-    target_path = resolve_model_path(weights_path)
-    logger.info(f"Carregando modelo YOLOv8-cls a partir de: {target_path}")
-    _YOLO_CLASSIFIER = YOLO(target_path)
-    return _YOLO_CLASSIFIER
+    with _YOLO_LOCK:
+        if _YOLO_CLASSIFIER is not None and weights_path is None:
+            return _YOLO_CLASSIFIER
+        target_path = resolve_model_path(weights_path)
+        logger.info(f"Carregando modelo YOLOv8-cls a partir de: {target_path}")
+        _YOLO_CLASSIFIER = YOLO(target_path)
+        return _YOLO_CLASSIFIER
 
 
 def _trim_cell_gap_margins(cell_crop: np.ndarray, trim_ratio: float = 0.05) -> np.ndarray:
@@ -1576,7 +1777,8 @@ def classify_cell_yolo(
         apply_letterbox=apply_letterbox
     )
 
-    results = model(cell_input, verbose=False)
+    with _YOLO_LOCK:
+        results = model(cell_input, verbose=False)
     prob_def = _extract_defect_probability(results[0])
     is_defective, defect_type, confidence = _decision_from_defect_prob(prob_def, threshold)
 
@@ -1610,7 +1812,8 @@ def _classify_cells_batch_yolo_detailed(
         _format_cell_crop_bgr(crop, trim_border=True, apply_letterbox=apply_letterbox)
         for crop in cell_crops
     ]
-    results = model(batch_inputs, verbose=False)
+    with _YOLO_LOCK:
+        results = model(batch_inputs, verbose=False)
 
     detailed_preds: List[Tuple[bool, DefectType, float, float]] = []
     suppressed_count = 0
@@ -1667,7 +1870,8 @@ def _classify_single_cell_tta_detailed(
     hflip_bgr = _format_cell_crop_bgr(cv2.flip(cell_crop, 1), trim_border=False, apply_letterbox=apply_letterbox)
     vflip_bgr = _format_cell_crop_bgr(cv2.flip(cell_crop, 0), trim_border=False, apply_letterbox=apply_letterbox)
 
-    results = model([orig_bgr, hflip_bgr, vflip_bgr], verbose=False)
+    with _YOLO_LOCK:
+        results = model([orig_bgr, hflip_bgr, vflip_bgr], verbose=False)
     def_probs = [_extract_defect_probability(res) for res in results]
 
     mean_def_prob = float(np.mean(def_probs)) if def_probs else 0.0
@@ -2100,6 +2304,16 @@ def evaluate_module(
             inner_stds = [float(np.std(ic)) for ic in inner_crops]
             median_cell_std = float(np.median(inner_stds)) if inner_stds else 15.0
             std_clean_limit = max(9.5, median_cell_std * 1.32)
+            inner_drop_p2_list: List[float] = []
+            for ic in inner_crops:
+                if ic.size > 0:
+                    p2_i, p50_i = np.percentile(ic, [2, 50])
+                    inner_drop_p2_list.append(float(p50_i - p2_i) / max(float(p50_i), 1.0))
+                else:
+                    inner_drop_p2_list.append(0.0)
+            median_drop_p2 = float(np.median(inner_drop_p2_list)) if inner_drop_p2_list else 0.15
+            # Adapts cleanly to 5-busbar/MBB panels where even healthy cells have higher baseline drop_p2
+            drop_p2_clean_limit = max(0.29, min(0.42, median_drop_p2 * 1.25))
 
             # Diagonal edge energy min(|Gx|, |Gy|) isolates 45°/135° crystalline micro-cracks
             # while suppressing purely horizontal busbars and purely vertical grid fingers
@@ -2122,8 +2336,8 @@ def evaluate_module(
             diag_max_thresh = max(118.0, median_diag_max * 1.28)
 
             batch_preds = []
-            for item, inner, dp99, dmax, (y_def, y_type, y_conf, prob_def) in zip(
-                segmented_cells, inner_crops, diag_p99_list, diag_max_list, raw_yolo_preds
+            for item, inner, drop_p2, dp99, dmax, (y_def, y_type, y_conf, prob_def) in zip(
+                segmented_cells, inner_crops, inner_drop_p2_list, diag_p99_list, diag_max_list, raw_yolo_preds
             ):
                 cell_img = item["image"]
                 r_idx, c_idx = int(item["row"]), int(item["col"])
@@ -2133,25 +2347,20 @@ def evaluate_module(
                 c_mean = float(np.mean(inner)) if inner.size > 0 else float(np.mean(cell_img))
                 c_std = float(np.std(inner)) if inner.size > 0 else float(np.std(cell_img))
                 rel_b = c_mean / max(module_median_int, 20.0)
-                if inner.size > 0:
-                    p2, p50 = np.percentile(inner, [2, 50])
-                    drop_p2 = float(p50 - p2) / max(float(p50), 1.0)
-                else:
-                    drop_p2 = 0.0
 
                 has_diag_crack = bool(dp99 >= diag_p99_thresh and dmax >= diag_max_thresh)
                 has_diag_borderline = bool(
                     dmax >= diag_max_thresh and (dp99 >= max(46.0, median_diag_p99 * 1.05) and c_std >= median_cell_std * 1.25)
                 )
                 has_rad_support = bool(
-                    h_def or has_diag_crack or drop_p2 >= 0.29 or rel_b < 0.85 or rel_b > 1.15
+                    h_def or has_diag_crack or drop_p2 >= drop_p2_clean_limit or rel_b < 0.85 or rel_b > 1.15
                 )
                 is_rad_clean_veto = bool(
                     not h_def
                     and not has_diag_crack
                     and not has_diag_borderline
                     and c_std < std_clean_limit
-                    and drop_p2 < 0.29
+                    and drop_p2 < drop_p2_clean_limit
                     and (0.85 <= rel_b <= 1.15)
                 )
                 radiometric_support[(r_idx, c_idx)] = has_rad_support

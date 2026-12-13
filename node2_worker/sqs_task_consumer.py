@@ -30,7 +30,7 @@ elif __name__ == "sqs_task_consumer" and "node2_worker.sqs_task_consumer" not in
 
 import redis.asyncio as aioredis
 
-from cv_engine import evaluate_module, get_model_sha256, ModuleResult
+from cv_engine import evaluate_module, generate_module_id, get_model_sha256, ModuleResult
 
 try:
     from node2_worker.active_learning import active_learning_collector
@@ -800,28 +800,34 @@ class WorkerTaskConsumer:
             result_payload: Optional[Dict[str, Any]] = None
 
             try:
-                # 1. Check distributed replica cache by content SHA-256 if available
+                # 1. Check distributed replica cache by content SHA-256 if available (YOLO mode)
                 if self.replicator is not None and content_sha256:
                     try:
-                        cached_replica = await self.replicator.get_replica_by_sha256(content_sha256)
+                        try:
+                            cached_replica = await self.replicator.get_replica_by_sha256(
+                                content_sha256, use_yolo=True
+                            )
+                        except TypeError:
+                            cached_replica = await self.replicator.get_replica_by_sha256(content_sha256)
                         if cached_replica:
                             self.cache_hits += 1
                             metrics_collector.record_cache_hit()
+                            result_payload = dict(cached_replica)
+                            result_payload["filename"] = filename
+                            result_payload["module_id"] = generate_module_id(filename)
+                            result_payload["cache_hit"] = True
                             emit_event(
                                 logger,
                                 "INFO",
                                 "MODULE_CACHE_HIT",
                                 f"[{self.node_id}] Cache HIT for task '{scan_id}' (sha256={content_sha256[:12]}...)",
                                 batch_id=batch_id,
-                                module_id=cached_replica.get("module_id"),
+                                module_id=result_payload.get("module_id"),
                                 user_id=task_uid,
                                 correlation_id=cid,
                                 service="node2_worker",
                                 node_id=self.node_id,
                             )
-                            result_payload = dict(cached_replica)
-                            result_payload["filename"] = filename
-                            result_payload["cache_hit"] = True
                     except Exception:
                         pass
 

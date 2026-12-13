@@ -1336,11 +1336,17 @@ async def trigger_cluster_election(
     }
 
 
+class ActiveLearningReviewBody(BaseModel):
+    sample_id: str
+    human_label: str
+
+
 @app.get("/api/v1/ai/active-learning/queue", tags=["AI & Active Learning"])
 async def proxy_active_learning_queue(
     review_status: Optional[str] = Query("pending", description="Filtrar por status: pending, reviewed, approved, curated ou all"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    include_thumbs: bool = Query(False, description="Quando true, anexa miniatura base64 PNG de cada crop"),
     current_user: UserRecord = Depends(require_roles("engineer", "auditor", "admin")),
 ):
     """
@@ -1348,9 +1354,11 @@ async def proxy_active_learning_queue(
     consultar a fila de curadoria Active Learning dos workers de visão.
     """
     endpoints = await resolver.get_healthy_endpoints()
-    params = {"limit": limit, "offset": offset}
+    params: Dict[str, Any] = {"limit": limit, "offset": offset}
     if review_status is not None:
         params["review_status"] = review_status
+    if include_thumbs:
+        params["include_thumbs"] = "true"
     internal_headers = _build_internal_headers()
 
     for ep in endpoints:
@@ -1373,11 +1381,97 @@ async def proxy_active_learning_queue(
             limit=limit,
             offset=offset,
             flush_pending=False,
+            include_thumbs=include_thumbs,
         )
 
     raise HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Nenhum worker ativo disponível para consultar a fila de Active Learning.",
+    )
+
+
+@app.post("/api/v1/ai/active-learning/review", tags=["AI & Active Learning"])
+async def proxy_active_learning_review(
+    body: ActiveLearningReviewBody,
+    current_user: UserRecord = Depends(require_roles("engineer", "auditor", "admin")),
+):
+    """
+    Proxy protegido por RBAC (engineer, auditor, admin) para registrar o rótulo humano
+    ('boa' ou 'defeituosa') de uma amostra da fila Active Learning.
+    """
+    label = str(body.human_label or "").strip().lower()
+    if label not in ("boa", "defeituosa"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="human_label deve ser 'boa' ou 'defeituosa'.",
+        )
+
+    endpoints = await resolver.get_healthy_endpoints()
+    internal_headers = _build_internal_headers()
+    req_payload = {
+        "sample_id": body.sample_id,
+        "human_label": label,
+        "reviewed_by": current_user.email,
+    }
+
+    saw_404 = False
+    last_404_detail = f"Amostra Active Learning '{body.sample_id}' não encontrada."
+    saw_auth_error: Optional[int] = None
+
+    for ep in endpoints:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as http_c:
+                resp = await http_c.post(
+                    f"{ep.rstrip('/')}/api/v1/ai/active-learning/review",
+                    json=req_payload,
+                    headers=internal_headers,
+                )
+                if resp.status_code == 200:
+                    return resp.json()
+                if resp.status_code == 400:
+                    try:
+                        detail = resp.json().get("detail", "Erro ao revisar amostra.")
+                    except Exception:
+                        detail = "Erro ao revisar amostra."
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+                if resp.status_code == 404:
+                    saw_404 = True
+                    try:
+                        last_404_detail = resp.json().get("detail", last_404_detail)
+                    except Exception:
+                        pass
+                    continue
+                if resp.status_code in (401, 403):
+                    saw_auth_error = resp.status_code
+                    continue
+        except HTTPException:
+            raise
+        except Exception:
+            continue
+
+    if _local_active_learning_collector is not None:
+        updated = await asyncio.to_thread(
+            _local_active_learning_collector.review_sample,
+            body.sample_id,
+            label,
+            current_user.email,
+        )
+        if updated is not None:
+            return {"status": "reviewed", "item": updated}
+        saw_404 = True
+
+    if saw_404:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=last_404_detail)
+
+    if saw_auth_error is not None:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Falha de autenticação interna (X-Internal-Service-Token) ao contatar workers Active Learning.",
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Nenhum worker ativo disponível para registrar curadoria de Active Learning.",
     )
 
 

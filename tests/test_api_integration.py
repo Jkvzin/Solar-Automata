@@ -189,10 +189,18 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         self.assertEqual(d2["content_sha256"], content_hash)
         self.assertEqual(d2["filename"], "scan_02.png")
 
-        # Verify GET /api/v1/replicas/{content_sha256}
+        # Verify GET /api/v1/replicas/{content_sha256} (generic lookup + strict use_yolo isolation)
         replica_resp = self.worker_client.get(f"/api/v1/replicas/{content_hash}")
         self.assertEqual(replica_resp.status_code, 200)
         self.assertEqual(replica_resp.json()["content_sha256"], content_hash)
+        self.assertEqual(
+            self.worker_client.get(f"/api/v1/replicas/{content_hash}?use_yolo=false").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.worker_client.get(f"/api/v1/replicas/{content_hash}?use_yolo=true").status_code,
+            404,
+        )
 
         # Verify GET /api/v1/replicas/stats
         stats_resp = self.worker_client.get("/api/v1/replicas/stats")

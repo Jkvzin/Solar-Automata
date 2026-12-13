@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 import redis.asyncio as aioredis
 
 from cv_engine import (
@@ -347,7 +348,7 @@ class DistributedResultReplicator:
 
         # 1. Atualiza réplica local em memória (garantindo Read-Your-Writes local imediato)
         _LOCAL_REPLICA_STORE[content_key] = payload_dict
-        if result.content_sha256:
+        if use_yolo and result.content_sha256:
             _LOCAL_REPLICA_STORE[result.content_sha256] = payload_dict
 
         # 2. Propaga para o store distribuído Redis (Primary-Backup store compartilhado)
@@ -360,11 +361,12 @@ class DistributedResultReplicator:
                     ex=REPLICA_TTL_SECONDS
                 )
                 if result.content_sha256:
-                    await client.set(
-                        f"{REPLICA_KEY_PREFIX}:{result.content_sha256}",
-                        json.dumps(payload_dict),
-                        ex=REPLICA_TTL_SECONDS
-                    )
+                    if use_yolo:
+                        await client.set(
+                            f"{REPLICA_KEY_PREFIX}:{result.content_sha256}",
+                            json.dumps(payload_dict),
+                            ex=REPLICA_TTL_SECONDS
+                        )
                     await client.sadd(REPLICA_INDEX_KEY, result.content_sha256)
                 if result.model_sha256:
                     await client.set(MODEL_HASH_KEY, result.model_sha256)
@@ -400,7 +402,8 @@ class DistributedResultReplicator:
                     raw_data = json.loads(cached_str)
                     # Sincroniza réplica local (Consistência Eventual)
                     _LOCAL_REPLICA_STORE[content_key] = raw_data
-                    _LOCAL_REPLICA_STORE[content_sha256] = raw_data
+                    if use_yolo:
+                        _LOCAL_REPLICA_STORE[content_sha256] = raw_data
             except Exception:
                 raw_data = None
 
@@ -443,29 +446,54 @@ class DistributedResultReplicator:
         self.cache_hits += 1
         return result_obj
 
-    async def get_replica_by_sha256(self, content_sha256: str) -> Optional[Dict[str, Any]]:
+    async def get_replica_by_sha256(
+        self,
+        content_sha256: str,
+        use_yolo: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         Recupera uma réplica específica pelo seu hash SHA-256 de conteúdo,
         validando model_sha256 para evitar servir inferências obsoletas (model drift).
+        Quando use_yolo é informado, consulta prioritariamente a chave qualificada `:yolo=<0|1>`.
         """
         current_model_hash = get_model_sha256()
+        if use_yolo is True:
+            lookup_keys = [f"{content_sha256}:yolo=1", content_sha256]
+        elif use_yolo is False:
+            lookup_keys = [f"{content_sha256}:yolo=0"]
+        else:
+            lookup_keys = [
+                content_sha256,
+                f"{content_sha256}:yolo=1",
+                f"{content_sha256}:yolo=0",
+            ]
         data: Optional[Dict[str, Any]] = None
+        matched_key: Optional[str] = None
         client = self.registry.redis_client
         if client is not None:
-            try:
-                raw = await client.get(f"{REPLICA_KEY_PREFIX}:{content_sha256}")
-                if raw:
-                    data = json.loads(raw)
-                    _LOCAL_REPLICA_STORE[content_sha256] = data
-            except Exception:
-                pass
+            for lk in lookup_keys:
+                try:
+                    raw = await client.get(f"{REPLICA_KEY_PREFIX}:{lk}")
+                    if raw:
+                        data = json.loads(raw)
+                        _LOCAL_REPLICA_STORE[lk] = data
+                        matched_key = lk
+                        break
+                except Exception:
+                    pass
         if data is None:
-            data = _LOCAL_REPLICA_STORE.get(content_sha256)
+            for lk in lookup_keys:
+                candidate = _LOCAL_REPLICA_STORE.get(lk)
+                if isinstance(candidate, dict):
+                    data = candidate
+                    matched_key = lk
+                    break
         if not isinstance(data, dict):
             return None
         cached_model_hash = data.get("model_sha256")
         if cached_model_hash and cached_model_hash != current_model_hash:
-            _LOCAL_REPLICA_STORE.pop(content_sha256, None)
+            if matched_key:
+                _LOCAL_REPLICA_STORE.pop(matched_key, None)
             return None
         return data
 
@@ -477,9 +505,9 @@ class DistributedResultReplicator:
         """
         local_hash = get_model_sha256()
         cluster_model_hash = local_hash
-        replicated_keys: List[str] = [
-            k for k in _LOCAL_REPLICA_STORE.keys() if ":yolo=" not in k
-        ]
+        replicated_keys: List[str] = sorted(
+            {k.split(":yolo=", 1)[0] for k in _LOCAL_REPLICA_STORE.keys()}
+        )
 
         client = self.registry.redis_client
         if client is not None:
@@ -491,16 +519,22 @@ class DistributedResultReplicator:
                 if members:
                     valid_members: List[str] = []
                     for member in members:
-                        exists = await client.exists(f"{REPLICA_KEY_PREFIX}:{member}")
+                        exists = (
+                            await client.exists(f"{REPLICA_KEY_PREFIX}:{member}")
+                            or await client.exists(f"{REPLICA_KEY_PREFIX}:{member}:yolo=1")
+                            or await client.exists(f"{REPLICA_KEY_PREFIX}:{member}:yolo=0")
+                        )
                         if exists:
                             valid_members.append(member)
                         else:
                             await client.srem(REPLICA_INDEX_KEY, member)
                             _LOCAL_REPLICA_STORE.pop(member, None)
-                    replicated_keys = [
-                        k for k in _LOCAL_REPLICA_STORE.keys() if ":yolo=" not in k
-                    ]
-                    replicated_keys = sorted(list(set(replicated_keys) | set(valid_members)))
+                            _LOCAL_REPLICA_STORE.pop(f"{member}:yolo=1", None)
+                            _LOCAL_REPLICA_STORE.pop(f"{member}:yolo=0", None)
+                    replicated_keys = sorted(
+                        {k.split(":yolo=", 1)[0] for k in _LOCAL_REPLICA_STORE.keys()}
+                        | set(valid_members)
+                    )
             except Exception:
                 pass
 
@@ -1047,11 +1081,14 @@ async def get_replicas_stats():
 
 
 @app.get("/api/v1/replicas/{content_sha256}", tags=["Replication & Consistency"])
-async def get_replicated_module(content_sha256: str):
+async def get_replicated_module(
+    content_sha256: str,
+    use_yolo: Optional[bool] = Query(default=None),
+):
     """
     Recupera um resultado de inspeção replicado a partir do hash SHA-256 da imagem.
     """
-    replica = await replicator.get_replica_by_sha256(content_sha256)
+    replica = await replicator.get_replica_by_sha256(content_sha256, use_yolo=use_yolo)
     if replica is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1060,11 +1097,18 @@ async def get_replicated_module(content_sha256: str):
     return replica
 
 
+class ActiveLearningReviewRequest(BaseModel):
+    sample_id: str
+    human_label: str
+    reviewed_by: Optional[str] = None
+
+
 @app.get("/api/v1/ai/active-learning/queue", tags=["AI & Active Learning"])
 async def get_active_learning_queue(
     review_status: Optional[str] = Query("pending", description="Filtrar por status: pending, reviewed, approved, curated ou all"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    include_thumbs: bool = Query(False, description="Quando true, anexa miniatura base64 PNG de cada crop"),
 ):
     """
     Lista amostras de células isoladas na zona cinzenta (0.50 <= P(defeituosa) <= 0.75)
@@ -1076,7 +1120,31 @@ async def get_active_learning_queue(
         limit=limit,
         offset=offset,
         flush_pending=False,
+        include_thumbs=include_thumbs,
     )
+
+
+@app.post("/api/v1/ai/active-learning/review", tags=["AI & Active Learning"])
+async def review_active_learning_sample(payload: ActiveLearningReviewRequest):
+    """
+    Registra a curadoria humana ('boa' ou 'defeituosa') para uma amostra da fila Active Learning.
+    """
+    try:
+        updated = await asyncio.to_thread(
+            active_learning_collector.review_sample,
+            payload.sample_id,
+            payload.human_label,
+            payload.reviewed_by,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Amostra Active Learning '{payload.sample_id}' não encontrada.",
+        )
+    return {"status": "reviewed", "item": updated}
 
 
 @app.post(

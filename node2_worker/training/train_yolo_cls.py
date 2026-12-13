@@ -208,6 +208,31 @@ def _collect_labeled_images(
                 if shard.is_file() and shard not in manifest_files:
                     manifest_files.append(shard)
 
+        review_overlay: Dict[str, Dict[str, Any]] = {}
+        if base_dir.is_dir():
+            review_files: List[Path] = []
+            default_rev = base_dir / "reviews.jsonl"
+            if default_rev.is_file():
+                review_files.append(default_rev)
+            for rshard in sorted(base_dir.glob("reviews.*.jsonl")):
+                if rshard.is_file() and rshard not in review_files:
+                    review_files.append(rshard)
+            for rf in review_files:
+                for raw_rline in rf.read_text(encoding="utf-8").splitlines():
+                    rline = raw_rline.strip()
+                    if not rline:
+                        continue
+                    try:
+                        rrec = json.loads(rline)
+                    except Exception:
+                        continue
+                    rsid = str(rrec.get("sample_id") or "").strip()
+                    if not rsid:
+                        continue
+                    prev_r = review_overlay.get(rsid)
+                    if prev_r is None or str(rrec.get("reviewed_at") or "") >= str(prev_r.get("reviewed_at") or ""):
+                        review_overlay[rsid] = rrec
+
         resolved_base = base_dir.resolve()
         seen_ids: set = set()
         for mf in manifest_files:
@@ -224,11 +249,18 @@ def _collect_labeled_images(
                     if sid in seen_ids:
                         continue
                     seen_ids.add(sid)
+                    if sid in review_overlay:
+                        rec = {**rec, **review_overlay[sid]}
                 status_val = str(rec.get("review_status", "pending")).strip().lower()
                 if status_val not in _CURATED_STATUSES:
                     al_stats["pending_skipped"] += 1
                     continue
-                label_raw = rec.get("reviewed_label") or rec.get("curated_label") or rec.get("label")
+                label_raw = (
+                    rec.get("human_label")
+                    or rec.get("reviewed_label")
+                    or rec.get("curated_label")
+                    or rec.get("label")
+                )
                 cls_name = _normalize_class_label(str(label_raw or ""))
                 if cls_name is None:
                     continue

@@ -1469,6 +1469,130 @@ class TestCVEngine(unittest.TestCase):
         self.assertEqual(false_positives, [])
         self.assertEqual(res.status, "FAIL")
 
+    def test_real_pvel_panels_grid_topology_and_classification(self):
+        """
+        Issue #48 / #49: Validates adaptive grid segmentation (Half-Cut portrait 20x6 / 24x6,
+        5-busbar MBB 12x6, and low-res LRF 12x6) and classification on real PVEL panels.
+        """
+        fixtures_dir = Path(__file__).resolve().parent / "fixtures"
+        expected = [
+            ("04022_4a_size_PVEL_opt.jpeg", 20, 6, "PASS"),
+            ("04022_4b_size_PVEL_opt.jpeg", 24, 6, "FAIL"),
+            ("04022_6b_MBB_PVEL_opt.jpeg", 12, 6, "FAIL"),
+            ("04022_7b_LRF_PVEL_opt.jpeg", 12, 6, "FAIL"),
+        ]
+        for fname, exp_r, exp_c, exp_status in expected:
+            fpath = fixtures_dir / fname
+            if not fpath.is_file():
+                continue
+            res = evaluate_module(fpath.read_bytes(), filename=fname, use_yolo=True)
+            self.assertEqual(
+                (res.rows, res.cols),
+                (exp_r, exp_c),
+                f"Wrong grid topology for real PVEL panel {fname}: got {res.rows}x{res.cols}",
+            )
+            self.assertEqual(res.total_cells, exp_r * exp_c)
+            self.assertEqual(res.status, exp_status, f"Unexpected status for {fname}: {res.status}")
+
+    def test_small_valid_image_under_32px_does_not_crash(self):
+        """
+        Issue #48: Ensures valid PNG images smaller than 32px in one or both dimensions
+        do not crash letterbox_square_pad with empty crops.
+        """
+        for h, w in [(8, 8), (16, 16), (6, 48)]:
+            arr = np.full((h, w), 180, dtype=np.uint8)
+            _, buf = cv2.imencode(".png", arr)
+            res = evaluate_module(buf.tobytes(), filename=f"tiny_{h}x{w}.png", use_yolo=True)
+            self.assertGreaterEqual(res.total_cells, 1)
+            self.assertEqual(len(res.cells), res.total_cells)
+
+    def test_yolo_classifier_thread_safety_under_concurrent_threads(self):
+        """
+        Issue #49: Runs evaluate_module(..., use_yolo=True) concurrently across 4 threads
+        to confirm _YOLO_LOCK prevents race conditions on the shared Ultralytics predictor.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        fixture_path = Path(__file__).resolve().parent / "fixtures" / "scan_module_6x10_pass.png"
+        img_bytes = fixture_path.read_bytes()
+
+        def _run_once(idx: int):
+            r = evaluate_module(img_bytes, filename=f"concurrent_{idx}.png", use_yolo=True)
+            return (r.rows, r.cols, r.defective_cells_count, r.status)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outputs = list(pool.map(_run_once, range(4)))
+
+        self.assertEqual(len(outputs), 4)
+        self.assertEqual(len(set(outputs)), 1)
+        self.assertEqual(outputs[0][:2], (6, 10))
+        self.assertEqual(outputs[0][3], "PASS")
+
+    def test_active_learning_review_sample_append_only_and_training_ingestion(self):
+        """
+        Issue #49: Verifies ActiveLearningCollector.review_sample() writes append-only
+        reviews.<node>.jsonl without rewriting manifest shards, and train_yolo_cls ingests
+        100% of human-reviewed samples via human_label/reviewed_label.
+        """
+        from node2_worker.active_learning import ActiveLearningCollector
+        from node2_worker.training.train_yolo_cls import _collect_labeled_images
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            collector = ActiveLearningCollector(
+                base_dir=base,
+                enabled=True,
+                min_conf=0.50,
+                max_conf=0.75,
+                node_id="worker-1",
+            )
+            try:
+                crop = create_synthetic_el_cell(64, 64, defect_type="micro-crack")
+                collector.enqueue_if_uncertain(
+                    raw_crop=crop,
+                    module_id="MOD-AL-TEST",
+                    filename="al_panel.png",
+                    row=1,
+                    col=2,
+                    prob_defeituosa=0.64,
+                    predicted_label="boa",
+                    model_sha256="test-hash",
+                )
+                collector.flush(timeout=5.0)
+                manifest_before = (base / "manifest.worker-1.jsonl").read_text(encoding="utf-8")
+
+                q_before = collector.get_queue(review_status="pending", include_thumbs=True)
+                self.assertEqual(q_before["pending_count"], 1)
+                self.assertEqual(len(q_before["items"]), 1)
+                self.assertTrue(q_before["items"][0].get("thumb_data_uri", "").startswith("data:image/png;base64,"))
+                sid = q_before["items"][0]["sample_id"]
+
+                updated = collector.review_sample(sid, "defeituosa", reviewed_by="eng@luminapv.local")
+                self.assertIsNotNone(updated)
+                self.assertEqual(updated["human_label"], "defeituosa")
+                self.assertEqual(updated["reviewed_label"], "defeituosa")
+                self.assertEqual(updated["review_status"], "reviewed")
+
+                # Original manifest shard must remain untouched (append-only reviews shard used)
+                manifest_after = (base / "manifest.worker-1.jsonl").read_text(encoding="utf-8")
+                self.assertEqual(manifest_before, manifest_after)
+                self.assertTrue((base / "reviews.worker-1.jsonl").is_file())
+
+                q_after = collector.get_queue(review_status="reviewed")
+                self.assertEqual(q_after["pending_count"], 0)
+                self.assertEqual(q_after["reviewed_count"], 1)
+                self.assertEqual(q_after["items"][0]["human_label"], "defeituosa")
+
+                # Fine-tuning collector must ingest the reviewed crop from reviews shard
+                grouped, al_stats = _collect_labeled_images(
+                    source_dirs=[],
+                    active_learning_manifest=base / "manifest.jsonl",
+                )
+                self.assertEqual(al_stats["curated_ingested"], 1)
+                self.assertEqual(len(grouped["defeituosa"]), 1)
+            finally:
+                collector.shutdown(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

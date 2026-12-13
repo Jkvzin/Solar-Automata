@@ -812,8 +812,13 @@ function clearAuthSession() {
   }
   if (state.al) {
     state.al.items = [];
+    state.al.pendingCount = 0;
+    state.al.reviewedCount = 0;
+    state.al.totalSamples = 0;
     state.al.loading = false;
     state.al.error = null;
+    state.al.reviewingId = null;
+    state.al._reqSeq = (state.al._reqSeq || 0) + 1;
   }
   try {
     localStorage.removeItem("luminapv.auth.token");
@@ -1394,4 +1399,98 @@ function fetchObservabilityData() {
     if (typeof renderObservability === "function") renderObservability();
     return state.obs;
   });
+}
+
+/* ---------- active learning (human-in-the-loop) ---------- */
+function fetchActiveLearningQueue() {
+  if (!state.al) return Promise.resolve(null);
+  var endpoint = (typeof ACTIVE_LEARNING_QUEUE_ENDPOINT !== "undefined")
+    ? ACTIVE_LEARNING_QUEUE_ENDPOINT
+    : "/api/v1/ai/active-learning/queue";
+
+  if (!state.auth || !state.auth.authenticated || !state.auth.token) {
+    state.al.error = "AUTH_REQUIRED";
+    state.al.loading = false;
+    if (typeof renderActiveLearning === "function") renderActiveLearning();
+    return Promise.resolve(null);
+  }
+
+  var statusFilter = state.al.statusFilter || "pending";
+  var url = endpoint + "?review_status=" + encodeURIComponent(statusFilter) + "&limit=36&offset=0&include_thumbs=true";
+  var reqSeq = (state.al._reqSeq || 0) + 1;
+  state.al._reqSeq = reqSeq;
+  state.al.loading = true;
+  state.al.error = null;
+  if (typeof renderActiveLearning === "function") renderActiveLearning();
+
+  return fetch(url, {
+    cache: "no-store",
+    credentials: "same-origin",
+    headers: { "Authorization": "Bearer " + state.auth.token }
+  })
+    .then(function(res) {
+      if (res.status === 401) throw new Error("AUTH_REQUIRED");
+      if (res.status === 403) throw new Error("RBAC_FORBIDDEN");
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    })
+    .then(function(data) {
+      if (state.al._reqSeq !== reqSeq) return null;
+      state.al.items = Array.isArray(data.items) ? data.items : [];
+      state.al.pendingCount = +data.pending_count || 0;
+      state.al.reviewedCount = +data.reviewed_count || 0;
+      state.al.totalSamples = +data.total_samples || 0;
+      if (data.gray_zone) state.al.grayZone = data.gray_zone;
+      state.al.loading = false;
+      state.al.error = null;
+      if (typeof renderActiveLearning === "function") renderActiveLearning();
+      return data;
+    })
+    .catch(function(err) {
+      if (state.al._reqSeq !== reqSeq) return null;
+      state.al.loading = false;
+      state.al.error = (err && err.message) ? err.message : "Erro ao consultar fila de Active Learning";
+      if (typeof renderActiveLearning === "function") renderActiveLearning();
+      return null;
+    });
+}
+
+function reviewActiveLearningSample(sampleId, humanLabel) {
+  if (!sampleId || !humanLabel || !state.auth || !state.auth.token) return Promise.resolve(false);
+  var endpoint = (typeof ACTIVE_LEARNING_REVIEW_ENDPOINT !== "undefined")
+    ? ACTIVE_LEARNING_REVIEW_ENDPOINT
+    : "/api/v1/ai/active-learning/review";
+
+  state.al.reviewingId = sampleId;
+  if (typeof renderActiveLearning === "function") renderActiveLearning();
+
+  return fetch(endpoint, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": "Bearer " + state.auth.token
+    },
+    body: JSON.stringify({ sample_id: sampleId, human_label: humanLabel })
+  })
+    .then(function(res) {
+      if (!res.ok) {
+        return res.json().catch(function() { return {}; }).then(function(j) {
+          throw new Error(j.detail || ("HTTP " + res.status));
+        });
+      }
+      return res.json();
+    })
+    .then(function(data) {
+      state.al.reviewingId = null;
+      log("ok", "Curadoria Active Learning salva: amostra " + sampleId + " marcada como '" + humanLabel.toUpperCase() + "'");
+      live("Amostra " + sampleId + " rotulada como " + humanLabel + ".");
+      return fetchActiveLearningQueue().then(function() { return data; });
+    })
+    .catch(function(err) {
+      state.al.reviewingId = null;
+      log("error", "Falha ao salvar curadoria Active Learning: " + (err && err.message ? err.message : "erro"));
+      if (typeof renderActiveLearning === "function") renderActiveLearning();
+      return false;
+    });
 }
