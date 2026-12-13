@@ -738,7 +738,7 @@ function renderActiveLearning() {
   if (al.error === "AUTH_REQUIRED" || !state.auth || !state.auth.authenticated) {
     grid.innerHTML = '<div class="empty-mini history-empty">' +
       'A fila de curadoria Active Learning é protegida por <strong>RBAC</strong> (roles <span class="mono">engineer</span>, <span class="mono">auditor</span> ou <span class="mono">admin</span>).<br>' +
-      'Faça login (ex.: <span class="mono">operador@luminapv.local</span> / <span class="mono">LuminaPV@2026</span>) para inspecionar e rotular células incertas.' +
+      'Faça login com uma conta autorizada para inspecionar e rotular células incertas.' +
       '<div style="margin-top:8px"><button type="button" class="btn btn-primary" id="alLoginBtn">Entrar para Curadoria</button></div>' +
       '</div>';
     var loginBtn = $("#alLoginBtn");

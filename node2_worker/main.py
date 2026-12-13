@@ -322,12 +322,13 @@ class DistributedResultReplicator:
                     json.dumps(payload_dict),
                     ex=REPLICA_TTL_SECONDS
                 )
-                if use_yolo and result.content_sha256:
-                    await client.set(
-                        f"{REPLICA_KEY_PREFIX}:{result.content_sha256}",
-                        json.dumps(payload_dict),
-                        ex=REPLICA_TTL_SECONDS
-                    )
+                if result.content_sha256:
+                    if use_yolo:
+                        await client.set(
+                            f"{REPLICA_KEY_PREFIX}:{result.content_sha256}",
+                            json.dumps(payload_dict),
+                            ex=REPLICA_TTL_SECONDS
+                        )
                     await client.sadd(REPLICA_INDEX_KEY, result.content_sha256)
                 if result.model_sha256:
                     await client.set(MODEL_HASH_KEY, result.model_sha256)
@@ -363,7 +364,8 @@ class DistributedResultReplicator:
                     raw_data = json.loads(cached_str)
                     # Sincroniza réplica local (Consistência Eventual)
                     _LOCAL_REPLICA_STORE[content_key] = raw_data
-                    _LOCAL_REPLICA_STORE[content_sha256] = raw_data
+                    if use_yolo:
+                        _LOCAL_REPLICA_STORE[content_sha256] = raw_data
             except Exception:
                 raw_data = None
 
@@ -417,11 +419,16 @@ class DistributedResultReplicator:
         Quando use_yolo é informado, consulta prioritariamente a chave qualificada `:yolo=<0|1>`.
         """
         current_model_hash = get_model_sha256()
-        lookup_keys = (
-            [f"{content_sha256}:yolo={int(use_yolo)}", content_sha256]
-            if use_yolo is True
-            else ([f"{content_sha256}:yolo=0"] if use_yolo is False else [content_sha256])
-        )
+        if use_yolo is True:
+            lookup_keys = [f"{content_sha256}:yolo=1", content_sha256]
+        elif use_yolo is False:
+            lookup_keys = [f"{content_sha256}:yolo=0"]
+        else:
+            lookup_keys = [
+                content_sha256,
+                f"{content_sha256}:yolo=1",
+                f"{content_sha256}:yolo=0",
+            ]
         data: Optional[Dict[str, Any]] = None
         matched_key: Optional[str] = None
         client = self.registry.redis_client
@@ -460,9 +467,9 @@ class DistributedResultReplicator:
         """
         local_hash = get_model_sha256()
         cluster_model_hash = local_hash
-        replicated_keys: List[str] = [
-            k for k in _LOCAL_REPLICA_STORE.keys() if ":yolo=" not in k
-        ]
+        replicated_keys: List[str] = sorted(
+            {k.split(":yolo=", 1)[0] for k in _LOCAL_REPLICA_STORE.keys()}
+        )
 
         client = self.registry.redis_client
         if client is not None:
@@ -474,16 +481,22 @@ class DistributedResultReplicator:
                 if members:
                     valid_members: List[str] = []
                     for member in members:
-                        exists = await client.exists(f"{REPLICA_KEY_PREFIX}:{member}")
+                        exists = (
+                            await client.exists(f"{REPLICA_KEY_PREFIX}:{member}")
+                            or await client.exists(f"{REPLICA_KEY_PREFIX}:{member}:yolo=1")
+                            or await client.exists(f"{REPLICA_KEY_PREFIX}:{member}:yolo=0")
+                        )
                         if exists:
                             valid_members.append(member)
                         else:
                             await client.srem(REPLICA_INDEX_KEY, member)
                             _LOCAL_REPLICA_STORE.pop(member, None)
-                    replicated_keys = [
-                        k for k in _LOCAL_REPLICA_STORE.keys() if ":yolo=" not in k
-                    ]
-                    replicated_keys = sorted(list(set(replicated_keys) | set(valid_members)))
+                            _LOCAL_REPLICA_STORE.pop(f"{member}:yolo=1", None)
+                            _LOCAL_REPLICA_STORE.pop(f"{member}:yolo=0", None)
+                    replicated_keys = sorted(
+                        {k.split(":yolo=", 1)[0] for k in _LOCAL_REPLICA_STORE.keys()}
+                        | set(valid_members)
+                    )
             except Exception:
                 pass
 
@@ -914,11 +927,14 @@ async def get_replicas_stats():
 
 
 @app.get("/api/v1/replicas/{content_sha256}", tags=["Replication & Consistency"])
-async def get_replicated_module(content_sha256: str):
+async def get_replicated_module(
+    content_sha256: str,
+    use_yolo: Optional[bool] = Query(default=None),
+):
     """
     Recupera um resultado de inspeção replicado a partir do hash SHA-256 da imagem.
     """
-    replica = await replicator.get_replica_by_sha256(content_sha256)
+    replica = await replicator.get_replica_by_sha256(content_sha256, use_yolo=use_yolo)
     if replica is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
