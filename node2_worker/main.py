@@ -108,6 +108,44 @@ LEADER_TERM_KEY = "luminapv:leader:term"
 LEADER_LEASE_TTL_SECONDS = int(os.getenv("LEADER_LEASE_TTL_SECONDS", "8"))
 ELECTION_CHECK_INTERVAL_SECONDS = float(os.getenv("ELECTION_CHECK_INTERVAL_SECONDS", "2.0"))
 
+_LUA_RENEW_LEADER = """
+local raw = redis.call("GET", KEYS[1])
+if not raw then
+    return 0
+end
+local ok, parsed = pcall(cjson.decode, raw)
+if not ok or type(parsed) ~= "table" then
+    return 0
+end
+if tostring(parsed["leader_id"] or "") == ARGV[1] and tonumber(parsed["term"] or -1) == tonumber(ARGV[2]) then
+    redis.call("SET", KEYS[1], ARGV[3], "EX", tonumber(ARGV[4]))
+    return 1
+end
+return 0
+"""
+
+_LUA_STEP_DOWN_LEADER = """
+local raw = redis.call("GET", KEYS[1])
+if not raw then
+    return 0
+end
+local ok, parsed = pcall(cjson.decode, raw)
+if ok and type(parsed) == "table" then
+    if tostring(parsed["leader_id"] or "") == ARGV[1] then
+        if ARGV[2] == "" or tonumber(parsed["term"] or -1) == tonumber(ARGV[2]) then
+            redis.call("DEL", KEYS[1])
+            return 1
+        end
+    end
+    return 0
+end
+if raw == ARGV[1] then
+    redis.call("DEL", KEYS[1])
+    return 1
+end
+return 0
+"""
+
 AWS_INGESTION_ENABLED = os.getenv("AWS_INGESTION_ENABLED", "false").lower() in ("true", "1", "yes")
 AWS_REGION = os.getenv("AWS_DEFAULT_REGION", os.getenv("AWS_REGION", "us-east-2"))
 BUCKET_NAME = os.getenv("AWS_S3_BUCKET", "dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026")
@@ -534,8 +572,7 @@ class LeaderElectionManager:
                     self.leader_id = current_leader_id
 
                     if current_leader_id == self.node_id:
-                        # Este nó é o líder: renova o lease no Redis
-                        self.role = "LEADER"
+                        # Este nó é o líder: renova o lease no Redis atomicamente via Lua (compare-and-renew)
                         renew_payload = json.dumps({
                             "leader_id": self.node_id,
                             "dns_name": self.registry.dns_name,
@@ -543,7 +580,47 @@ class LeaderElectionManager:
                             "term": self.term,
                             "renewed_at": now_iso,
                         })
-                        await client.set(LEADER_KEY, renew_payload, ex=self.lease_ttl)
+                        renewed_via_lua: Optional[int] = None
+                        if hasattr(client, "eval"):
+                            try:
+                                lua_res = await client.eval(
+                                    _LUA_RENEW_LEADER,
+                                    1,
+                                    LEADER_KEY,
+                                    self.node_id,
+                                    str(self.term),
+                                    renew_payload,
+                                    str(self.lease_ttl),
+                                )
+                                if isinstance(lua_res, int) and not isinstance(lua_res, bool):
+                                    renewed_via_lua = lua_res
+                            except Exception as lua_err:
+                                logger.debug(f"[{self.node_id}] Lua leader renew fallback: {lua_err}")
+
+                        if renewed_via_lua is not None:
+                            if renewed_via_lua == 1:
+                                self.role = "LEADER"
+                            else:
+                                self.role = "FOLLOWER"
+                                winner_raw = await client.get(LEADER_KEY)
+                                if winner_raw:
+                                    winner_str = (
+                                        winner_raw.decode("utf-8")
+                                        if isinstance(winner_raw, (bytes, bytearray))
+                                        else str(winner_raw)
+                                    )
+                                    try:
+                                        w_dict = json.loads(winner_str)
+                                        self.leader_id = w_dict.get("leader_id")
+                                        if "term" in w_dict:
+                                            self.term = max(self.term, int(w_dict["term"]))
+                                    except Exception:
+                                        self.leader_id = winner_str
+                                else:
+                                    self.leader_id = None
+                        else:
+                            await client.set(LEADER_KEY, renew_payload, ex=self.lease_ttl)
+                            self.role = "LEADER"
                     else:
                         # Outro worker detém o lease: manter-se como seguidor
                         self.role = "FOLLOWER"
@@ -624,21 +701,57 @@ class LeaderElectionManager:
     async def step_down(self) -> Dict[str, Any]:
         """
         Renuncia voluntariamente à liderança para permitir simulação de failover e reeleição.
+        Usa Lua compare-and-delete (ou comparação exata no fallback) para nunca apagar lease de outro nó.
         """
         was_leader = (self.role == "LEADER")
         client = self.registry.redis_client
         if client is not None:
             try:
-                curr = await client.get(LEADER_KEY)
-                if curr and self.node_id in str(curr):
-                    await client.delete(LEADER_KEY)
+                stepped_via_lua: Optional[int] = None
+                if hasattr(client, "eval"):
+                    try:
+                        lua_res = await client.eval(
+                            _LUA_STEP_DOWN_LEADER,
+                            1,
+                            LEADER_KEY,
+                            self.node_id,
+                            str(self.term),
+                        )
+                        if isinstance(lua_res, int) and not isinstance(lua_res, bool):
+                            stepped_via_lua = lua_res
+                    except Exception as lua_err:
+                        logger.debug(f"[{self.node_id}] Lua step_down fallback: {lua_err}")
+
+                if stepped_via_lua is None:
+                    curr = await client.get(LEADER_KEY)
+                    if curr:
+                        curr_str = (
+                            curr.decode("utf-8")
+                            if isinstance(curr, (bytes, bytearray))
+                            else str(curr)
+                        )
+                        curr_leader_id: Optional[str] = None
+                        curr_term: Optional[int] = None
+                        try:
+                            parsed = json.loads(curr_str)
+                            if isinstance(parsed, dict):
+                                curr_leader_id = parsed.get("leader_id")
+                                if "term" in parsed:
+                                    curr_term = int(parsed["term"])
+                        except Exception:
+                            curr_leader_id = curr_str.strip()
+
+                        if curr_leader_id == self.node_id and (curr_term is None or curr_term == self.term):
+                            await client.delete(LEADER_KEY)
             except Exception as e:
                 logger.warning(f"Erro ao liberar lease no step_down: {e}")
 
-        _LOCAL_LEADER_STATE["leader_id"] = None
-        _LOCAL_LEADER_STATE["lease_expires_at"] = 0.0
+        if _LOCAL_LEADER_STATE.get("leader_id") == self.node_id:
+            _LOCAL_LEADER_STATE["leader_id"] = None
+            _LOCAL_LEADER_STATE["lease_expires_at"] = 0.0
         self.role = "FOLLOWER"
-        self.leader_id = None
+        if self.leader_id == self.node_id:
+            self.leader_id = None
         emit_event(
             logger,
             "WARN" if was_leader else "INFO",

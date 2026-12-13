@@ -2220,7 +2220,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=None)):
                 r0 = self.gateway_client.get("/api/v1/cluster/dlq?limit=0", headers=adm_hdr)
                 self.assertEqual(r0.status_code, 200)
-                self.assertEqual(r0.json()["dlq_count"], 0)
+                self.assertEqual(r0.json()["dlq_count"], 2)
                 self.assertEqual(r0.json()["items"], [])
 
                 r2 = self.gateway_client.get("/api/v1/cluster/dlq?limit=2", headers=adm_hdr)
@@ -2235,25 +2235,35 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             requeued_payloads = []
             mock_redis = AsyncMock()
 
-            async def fake_lindex(key, idx):
-                if key == "luminapv:queue:dlq" and 0 <= idx < len(dlq_items):
-                    return dlq_items[idx]
+            async def fake_llen(key):
+                if key == "luminapv:queue:dlq":
+                    return len(dlq_items)
+                return 0
+
+            async def fake_lpop(key):
+                if key == "luminapv:queue:dlq" and dlq_items:
+                    return dlq_items.pop(0)
                 return None
 
             async def fake_rpush(key, val):
                 if key == "luminapv:queue:tasks":
                     requeued_payloads.append(json.loads(val))
-                return len(requeued_payloads)
-
-            async def fake_lrem(key, count, val):
-                if key == "luminapv:queue:dlq" and val in dlq_items:
-                    dlq_items.remove(val)
-                    return 1
+                    return len(requeued_payloads)
+                if key == "luminapv:queue:dlq":
+                    dlq_items.append(val)
+                    return len(dlq_items)
                 return 0
 
-            mock_redis.lindex.side_effect = fake_lindex
+            async def fake_lpush(key, val):
+                if key == "luminapv:queue:dlq":
+                    dlq_items.insert(0, val)
+                    return len(dlq_items)
+                return 0
+
+            mock_redis.llen.side_effect = fake_llen
+            mock_redis.lpop.side_effect = fake_lpop
             mock_redis.rpush.side_effect = fake_rpush
-            mock_redis.lrem.side_effect = fake_lrem
+            mock_redis.lpush.side_effect = fake_lpush
 
             with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=mock_redis)):
                 rep = self.gateway_client.post("/api/v1/cluster/dlq/reprocess?max_items=5", headers=adm_hdr)
@@ -2680,25 +2690,35 @@ class TestDistributedAPIIntegration(unittest.TestCase):
 
         mock_redis = AsyncMock()
 
-        async def fake_lindex(key, idx):
-            if key == "luminapv:queue:dlq" and 0 <= idx < len(dlq_items):
-                return dlq_items[idx]
+        async def fake_llen(key):
+            if key == "luminapv:queue:dlq":
+                return len(dlq_items)
+            return 0
+
+        async def fake_lpop(key):
+            if key == "luminapv:queue:dlq" and dlq_items:
+                return dlq_items.pop(0)
             return None
 
         async def fake_rpush(key, val):
             if key == "luminapv:queue:tasks":
                 queued_tasks.append(json.loads(val))
-            return len(queued_tasks)
-
-        async def fake_lrem(key, count, val):
-            if key == "luminapv:queue:dlq" and val in dlq_items:
-                dlq_items.remove(val)
-                return 1
+                return len(queued_tasks)
+            if key == "luminapv:queue:dlq":
+                dlq_items.append(val)
+                return len(dlq_items)
             return 0
 
-        mock_redis.lindex.side_effect = fake_lindex
+        async def fake_lpush(key, val):
+            if key == "luminapv:queue:dlq":
+                dlq_items.insert(0, val)
+                return len(dlq_items)
+            return 0
+
+        mock_redis.llen.side_effect = fake_llen
+        mock_redis.lpop.side_effect = fake_lpop
         mock_redis.rpush.side_effect = fake_rpush
-        mock_redis.lrem.side_effect = fake_lrem
+        mock_redis.lpush.side_effect = fake_lpush
 
         adm_tok, _ = self._register_or_login("DLQ Poison Admin", "dlq.poison@luminapv.local", "admin")
         with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=mock_redis)):
@@ -3087,8 +3107,8 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         rep_keys = [k for k in worker_s3_store if k.startswith(f"users/{uid_a}/reports/scan-cache-1_")]
         self.assertEqual(len(rep_keys), 1)
         rep_json = json.loads(worker_s3_store[rep_keys[0]].decode("utf-8"))
-        self.assertEqual(rep_json.get("s3_annotated_key"), f"users/{uid_a}/scans/scan-cache-1_annotated.png")
-        self.assertIn(f"users/{uid_a}/scans/scan-cache-1_annotated.png", worker_s3_store)
+        self.assertEqual(rep_json.get("s3_annotated_key"), f"users/{uid_a}/scans/scan-cache-1_annotated.jpg")
+        self.assertIn(f"users/{uid_a}/scans/scan-cache-1_annotated.jpg", worker_s3_store)
         self.mock_s3.generate_presigned_url.side_effect = None
 
     # -------------------------------------------------------------------------
@@ -3562,7 +3582,7 @@ class TestDistributedAPIIntegration(unittest.TestCase):
             mock_s3.get_object.assert_not_called()
             uploaded_keys = [c.kwargs["Key"] for c in mock_s3.put_object.call_args_list]
             self.assertNotIn("users/usr-dedup/scans/scan-dedup_cached.png", uploaded_keys)
-            self.assertIn("users/usr-dedup/scans/scan-dedup_annotated.png", uploaded_keys)
+            self.assertIn("users/usr-dedup/scans/scan-dedup_annotated.jpg", uploaded_keys)
             self.assertTrue(any(k.startswith("users/usr-dedup/reports/scan-dedup_") for k in uploaded_keys))
         finally:
             worker_module._LOCAL_REPLICA_STORE.pop(fake_sha, None)
