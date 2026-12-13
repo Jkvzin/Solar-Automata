@@ -58,6 +58,37 @@ def _load_sample_files(sample_dir: Path) -> List[Tuple[str, bytes]]:
     return loaded
 
 
+def _guess_image_mime(filename: str) -> str:
+    lower = filename.lower()
+    if lower.endswith((".jpg", ".jpeg")):
+        return "image/jpeg"
+    if lower.endswith(".webp"):
+        return "image/webp"
+    return "image/png"
+
+
+def _resolve_real_panel(
+    real_panel_arg: Optional[str],
+    include_real_panel: bool,
+) -> Optional[Tuple[str, bytes]]:
+    if real_panel_arg:
+        p = Path(real_panel_arg).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"Real panel fixture not found: {p}")
+        return (p.name, p.read_bytes())
+    if not include_real_panel:
+        return None
+    candidates = [
+        ROOT_DIR / "tests" / "fixtures" / "04022_6b_MBB_PVEL_opt.jpeg",
+        ROOT_DIR / "tests" / "fixtures" / "04022_4a_size_PVEL_opt.jpeg",
+        ROOT_DIR / "tests" / "fixtures" / "Electroluminescence+(EL)+Testing+for+PV+Modules.webp",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return (cand.name, cand.read_bytes())
+    return None
+
+
 def _run_docker_command(args: List[str]) -> Tuple[int, str, str]:
     proc = subprocess.run(
         ["docker", *args],
@@ -376,7 +407,18 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
         # ------------------------------------------------------------------
         _banner("ATO 3 — Inspeção em Lote (6x10, 6x12, Tilted, 6x24 Half-Cut, 1x1 AL)")
         t_act3 = time.perf_counter()
-        multipart_files = [("files", (name, data, "image/png")) for name, data in samples]
+        real_panel = _resolve_real_panel(
+            getattr(args, "real_panel", None),
+            bool(getattr(args, "include_real_panel", False)),
+        )
+        act3_inputs = list(samples)
+        if real_panel is not None:
+            act3_inputs.append(real_panel)
+
+        multipart_files = [
+            ("files", (name, data, _guess_image_mime(name)))
+            for name, data in act3_inputs
+        ]
         bulk_resp = client.request("POST", "/api/v1/analyze/bulk", files=multipart_files, headers=auth_headers)
         if bulk_resp.status_code != 202:
             raise RuntimeError(f"POST /api/v1/analyze/bulk failed ({bulk_resp.status_code}): {bulk_resp.text}")
@@ -384,12 +426,16 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
 
         if args.no_docker:
             _simulate_inprocess_batch_drain_with_failover(client, act3_batch_id, simulate_failover=False)
+            al_collector = getattr(client._worker_module, "active_learning_collector", None)
+            if al_collector is not None and hasattr(al_collector, "flush"):
+                al_collector.flush(timeout=5.0)
 
         act3_result = _poll_batch_http(client, act3_batch_id, auth_headers, timeout_s=args.timeout)
         act3_elapsed_ms = round((time.perf_counter() - t_act3) * 1000.0, 2)
 
         gray_zone_hits = 0
         modules_summary: List[Dict[str, Any]] = []
+        real_panel_validation: Optional[Dict[str, Any]] = None
         for mod in act3_result.get("modules", []):
             cells = mod.get("cells") or []
             gz = [c.get("index") for c in cells if 0.50 <= float(c.get("confidence", 1.0)) <= 0.75]
@@ -404,15 +450,78 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
                 "gray_zone_cells": len(gz),
             }
             modules_summary.append(item)
+            if real_panel is not None and mod.get("filename") == real_panel[0]:
+                real_panel_validation = dict(item)
             print(
                 f"  - {item['filename']:<40} | Grid={item['grid']:<5} | "
                 f"Def={item['defective_cells']:<2} ({item['damage_pct']:>5.1f}%) | "
                 f"Status={item['status']:<4} | GrayZone={item['gray_zone_cells']}"
             )
 
-        assert int(act3_result["completed_modules"]) == len(samples), (
-            f"Act 3 incomplete: {act3_result['completed_modules']} != {len(samples)}"
+        assert int(act3_result["completed_modules"]) == len(act3_inputs), (
+            f"Act 3 incomplete: {act3_result['completed_modules']} != {len(act3_inputs)}"
         )
+
+        # Active Learning curation step (GET queue -> POST review -> verify pending -> reviewed)
+        al_summary: Dict[str, Any] = {
+            "queue_status": None,
+            "pending_before": 0,
+            "sample_id": None,
+            "review_status": "skipped",
+            "verified_transition": False,
+        }
+        al_q_resp = client.request(
+            "GET",
+            "/api/v1/ai/active-learning/queue?review_status=pending&limit=10&include_thumbs=true",
+            headers=auth_headers,
+        )
+        al_summary["queue_status"] = al_q_resp.status_code
+        if al_q_resp.status_code == 200:
+            al_q_data = al_q_resp.json()
+            pending_items = al_q_data.get("items") or []
+            al_summary["pending_before"] = int(al_q_data.get("pending_count", len(pending_items)))
+            if pending_items:
+                chosen_sample_id = str(pending_items[0].get("sample_id") or "")
+                al_summary["sample_id"] = chosen_sample_id
+                rev_resp = client.request(
+                    "POST",
+                    "/api/v1/ai/active-learning/review",
+                    json={"sample_id": chosen_sample_id, "human_label": "defeituosa"},
+                    headers=auth_headers,
+                )
+                if rev_resp.status_code == 200:
+                    al_rev_check = client.request(
+                        "GET",
+                        "/api/v1/ai/active-learning/queue?review_status=reviewed&limit=20",
+                        headers=auth_headers,
+                    )
+                    reviewed_ids = (
+                        [it.get("sample_id") for it in (al_rev_check.json().get("items") or [])]
+                        if al_rev_check.status_code == 200
+                        else []
+                    )
+                    transition_ok = chosen_sample_id in reviewed_ids
+                    al_summary["review_status"] = "reviewed"
+                    al_summary["verified_transition"] = transition_ok
+                    print(
+                        f"  Active Learning: amostra '{chosen_sample_id}' curada (pending -> reviewed={transition_ok})"
+                    )
+                elif rev_resp.status_code in (404, 405):
+                    al_summary["review_status"] = "pending_issue_49_pr57"
+                    al_summary["http_status"] = rev_resp.status_code
+                    print(
+                        f"  Active Learning: fila pendente={al_summary['pending_before']} "
+                        f"(POST /review aguarda merge da PR #57 / Issue #49; HTTP {rev_resp.status_code})"
+                    )
+                else:
+                    raise RuntimeError(
+                        f"POST /api/v1/ai/active-learning/review failed ({rev_resp.status_code}): {rev_resp.text}"
+                    )
+            else:
+                al_summary["review_status"] = "no_pending_samples"
+        else:
+            print(f"  Active Learning: consulta à fila retornou HTTP {al_q_resp.status_code}")
+
         report["batches"].append({
             "act": 3,
             "batch_id": act3_batch_id,
@@ -426,6 +535,8 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
             "latency_ms": act3_elapsed_ms,
             "gray_zone_cells_total": gray_zone_hits,
             "modules": modules_summary,
+            "active_learning": al_summary,
+            "real_panel_validation": real_panel_validation,
         }
 
         # ------------------------------------------------------------------
@@ -449,58 +560,65 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
             raise RuntimeError(f"Act 4 bulk submit failed ({fo_bulk_resp.status_code}): {fo_bulk_resp.text}")
         act4_batch_id = fo_bulk_resp.json()["batch_id"]
 
-        if args.no_docker:
-            fo_details = _simulate_inprocess_batch_drain_with_failover(
-                client,
-                act4_batch_id,
-                simulate_failover=bool(args.simulate_failover),
-            )
-        else:
-            leader_id, leader_container = _discover_leader_container(cluster_data)
-            fo_details = {
-                "mode": "docker",
-                "initial_leader": leader_id,
-                "killed_container": leader_container if args.simulate_failover else None,
-                "new_leader": leader_id,
-                "failover_duration_ms": 0.0,
-            }
-            if args.simulate_failover:
-                inflight_deadline = time.perf_counter() + 3.0
-                while time.perf_counter() < inflight_deadline:
-                    c_probe = client.request("GET", "/api/v1/cluster/status", headers=corr_headers)
-                    if c_probe.status_code == 200:
-                        c_json = c_probe.json()
-                        if "inflight_tasks" in c_json:
-                            if int(c_json.get("inflight_tasks", 0)) >= 1:
+        killed_container_to_restore: Optional[str] = None
+        try:
+            if args.no_docker:
+                fo_details = _simulate_inprocess_batch_drain_with_failover(
+                    client,
+                    act4_batch_id,
+                    simulate_failover=bool(args.simulate_failover),
+                )
+            else:
+                leader_id, leader_container = _discover_leader_container(cluster_data)
+                fo_details = {
+                    "mode": "docker",
+                    "initial_leader": leader_id,
+                    "killed_container": leader_container if args.simulate_failover else None,
+                    "new_leader": leader_id,
+                    "failover_duration_ms": 0.0,
+                }
+                if args.simulate_failover:
+                    inflight_deadline = time.perf_counter() + 3.0
+                    while time.perf_counter() < inflight_deadline:
+                        c_probe = client.request("GET", "/api/v1/cluster/status", headers=corr_headers)
+                        if c_probe.status_code == 200:
+                            c_json = c_probe.json()
+                            if "inflight_tasks" in c_json:
+                                if int(c_json.get("inflight_tasks", 0)) >= 1:
+                                    break
+                            elif time.perf_counter() >= (inflight_deadline - 2.6):
                                 break
-                        elif time.perf_counter() >= (inflight_deadline - 2.6):
-                            break
-                    time.sleep(0.1)
-                t_kill = time.perf_counter()
-                rc, _, stderr = _run_docker_command(["kill", leader_container])
-                if rc != 0:
-                    raise RuntimeError(f"Failed to execute 'docker kill {leader_container}': {stderr}")
-                print(f"  [FAULT INJECTED] docker kill {leader_container} executado!")
+                        time.sleep(0.1)
+                    t_kill = time.perf_counter()
+                    rc, _, stderr = _run_docker_command(["kill", leader_container])
+                    if rc != 0:
+                        raise RuntimeError(f"Failed to execute 'docker kill {leader_container}': {stderr}")
+                    killed_container_to_restore = leader_container
+                    print(f"  [FAULT INJECTED] docker kill {leader_container} executado!")
 
-                # Wait for leader re-election in /api/v1/cluster/status
-                new_leader = leader_id
-                deadline_fo = time.perf_counter() + 25.0
-                while time.perf_counter() < deadline_fo:
-                    c_poll = client.request("GET", "/api/v1/cluster/status", headers=corr_headers)
-                    if c_poll.status_code == 200:
-                        cand = str(c_poll.json().get("leader_id") or "")
-                        if cand and cand != leader_id:
-                            new_leader = cand
-                            break
-                    time.sleep(0.5)
-                fo_details["new_leader"] = new_leader
-                fo_details["failover_duration_ms"] = round((time.perf_counter() - t_kill) * 1000.0, 2)
+                    # Wait for leader re-election in /api/v1/cluster/status
+                    new_leader = leader_id
+                    deadline_fo = time.perf_counter() + 25.0
+                    while time.perf_counter() < deadline_fo:
+                        c_poll = client.request("GET", "/api/v1/cluster/status", headers=corr_headers)
+                        if c_poll.status_code == 200:
+                            cand = str(c_poll.json().get("leader_id") or "")
+                            if cand and cand != leader_id:
+                                new_leader = cand
+                                break
+                        time.sleep(0.5)
+                    fo_details["new_leader"] = new_leader
+                    fo_details["failover_duration_ms"] = round((time.perf_counter() - t_kill) * 1000.0, 2)
 
-        act4_result = _poll_batch_http(client, act4_batch_id, auth_headers, timeout_s=args.timeout)
-        act4_elapsed_ms = round((time.perf_counter() - t_act4) * 1000.0, 2)
-
-        if not args.no_docker and args.simulate_failover and not args.keep_worker_down:
-            _run_docker_command(["start", fo_details["killed_container"]])
+            act4_result = _poll_batch_http(client, act4_batch_id, auth_headers, timeout_s=args.timeout)
+            act4_elapsed_ms = round((time.perf_counter() - t_act4) * 1000.0, 2)
+        finally:
+            if not args.no_docker and killed_container_to_restore and not args.keep_worker_down:
+                rc_start, _, err_start = _run_docker_command(["start", killed_container_to_restore])
+                if rc_start == 0:
+                    print(f"  [RECOVERY] docker start {killed_container_to_restore} restaurado!")
+                else:
+                    print(f"  [WARN] Falha ao restaurar {killed_container_to_restore}: {err_start}")
 
         total_m = int(act4_result["total_modules"])
         completed_m = int(act4_result["completed_modules"])
@@ -578,6 +696,23 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
             "restored_history_total": hist_total,
         }
 
+        logs_resp = client.request(
+            "GET",
+            f"/api/v1/logs/recent?correlation_id={correlation_id}&limit=20",
+            headers=new_headers,
+        )
+        if logs_resp.status_code == 200:
+            report["observability"] = {
+                "correlation_id": correlation_id,
+                "logs_found": int(logs_resp.json().get("total", 0)),
+            }
+        else:
+            report["observability"] = {
+                "correlation_id": correlation_id,
+                "logs_status": logs_resp.status_code,
+            }
+        report["overall_status"] = "PASS"
+
     finally:
         client.close()
 
@@ -585,6 +720,7 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     _banner("RESUMO FINAL — DEMONSTRAÇÃO ENTREGA 5")
+    print(f"  Status Geral       : {report.get('overall_status', 'UNKNOWN')}")
     print(f"  Correlation ID     : {correlation_id}")
     print(f"  Ato 3 Batch ID     : {report['acts']['act_3_inspection']['batch_id']} ({report['acts']['act_3_inspection']['latency_ms']} ms)")
     print(f"  Ato 4 Batch ID     : {report['acts']['act_4_failover']['batch_id']} ({report['acts']['act_4_failover']['completed_modules']}/{report['acts']['act_4_failover']['total_modules']} completos, 0 perdidos)")
@@ -606,6 +742,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--password", default="LuminaPV@2026", help="Senha do operador para login")
     parser.add_argument("--timeout", type=float, default=120.0, help="Timeout em segundos por lote")
     parser.add_argument("--keep-worker-down", action="store_true", help="Não reinicia o container worker após docker kill")
+    parser.add_argument("--real-panel", default=None, help="Caminho opcional de painel real EL/PVEL para validar no Ato 3")
+    parser.add_argument("--include-real-panel", action="store_true", help="Inclui automaticamente um fixture real PVEL/EL no Ato 3 se disponível")
     return parser.parse_args(argv)
 
 
