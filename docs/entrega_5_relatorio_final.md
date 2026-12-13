@@ -16,7 +16,7 @@ Após a consolidação da **Entrega 3** ([docs/entrega_3_relatorio.md](entrega_3
 
 ```mermaid
 flowchart TB
-    Client["Console Web LuminaPV (OAuth 2.0 GitHub/Google + Monitoramento)"]
+    Client["Console Web LuminaPV (OAuth 2.0 + Monitoramento + Curadoria Active Learning)"]
     TLS["Proxy Reverso TLS 1.2/1.3 (luminapv-tls-proxy: 80->443 + Security Headers)"]
     GW["Node 1: node1_gateway (gateway.luminapv.local:8080 - FastAPI + RBAC + AES-256-GCM + Correlation-ID)"]
 
@@ -31,13 +31,13 @@ flowchart TB
         W2["worker-2.luminapv.local:8001 (Host 8002 - FOLLOWER: Competing Consumer + Failover)"]
     end
 
-    subgraph AIPipeline["Pipeline YOLOv8-cls Calibrado (node2_worker/cv_engine.py)"]
+    subgraph AIPipeline["Pipeline CV & YOLOv8-cls Calibrado (node2_worker/cv_engine.py)"]
         P1["1. CLAHE + Homografia Convex Hull 4 Retas"]
-        P2["2. Segmentacao Adaptativa Full-Cell e Half-Cut"]
-        P3["3. letterbox_square_pad 224x224 sem Distorcao"]
-        P4["4. Batch YOLOv8-cls (YOLO_DEFECT_THRESHOLD=0.68)"]
-        P5["5. Consistencia Espacial 2-Passos 6x24 (Barramento cols//2)"]
-        P6["6. ActiveLearningCollector (0.50 <= P <= 0.75 -> manifest.NODE_ID.jsonl)"]
+        P2["2. Divisor de Grade Adaptativo (Full-Cell, Half-Cut 6x24/20x6/24x6 e MBB 12x6)"]
+        P3["3. letterbox_square_pad 224x224 + Recorte Fenda Central"]
+        P4["4. Batch YOLOv8-cls Thread-Safe (_YOLO_LOCK, th=0.68) + Veto MBB"]
+        P5["5. Consistencia Espacial 2-Passos (Barramento cols//2 ou rows//2)"]
+        P6["6. ActiveLearningCollector (0.50-0.75 -> manifest + reviews append-only -> Fine-Tuning)"]
     end
 
     Client -->|"HTTPS + OAuth2 + Bearer JWT"| TLS
@@ -45,8 +45,8 @@ flowchart TB
     GW -->|"Auth, RBAC, Queue, Batch State & Logs"| Redis
     GW -->|"Task Msg + Audit Events"| SQS
     GW -->|"Particao users/user_id/ (SSE-AES256)"| S3
-    GW -.->|"REST Interno (X-Internal-Service-Token)"| W1
-    GW -.->|"REST Interno (X-Internal-Service-Token)"| W2
+    GW -.->|"REST Interno + Active Learning Review (X-Internal-Service-Token)"| W1
+    GW -.->|"REST Interno + Active Learning Review (X-Internal-Service-Token)"| W2
     SQS -->|"Competing Consumers"| W1
     SQS -->|"Competing Consumers"| W2
     Redis -->|"LMOVE processing / Leases / RYW Cache"| W1
@@ -54,7 +54,7 @@ flowchart TB
     W1 --> P1
     W2 --> P1
     P1 --> P2 --> P3 --> P4 --> P5 --> P6
-    P6 -->|"PNG + manifest sharded + S3"| S3
+    P6 -->|"PNG + manifest/reviews sharded + S3"| S3
 ```
 
 ### 1.2. Diagrama Estruturado da Pilha e Fluxo de Dados (ASCII)
@@ -96,9 +96,9 @@ flowchart TB
 |  [node2_worker Replicas: service://luminapv-vision-worker]                        |
 |   worker-1.luminapv.local:8001 (Host 8001, LEADER)                                |
 |   worker-2.luminapv.local:8001 (Host 8002, FOLLOWER)                              |
-|   CLAHE + Homografia -> Segmentacao -> Letterbox 224x224 -> Batch YOLOv8-cls      |
-|   (YOLO_DEFECT_THRESHOLD=0.68) -> Consistencia Espacial 2-Passos -> Active Learn. |
-|   -> GET /api/v1/ai/active-learning/queue (X-Internal-Service-Token + RBAC)       |
+|   CLAHE + Homografia -> Divisor Adaptativo (MBB/Half-Cut) -> Letterbox 224x224      |
+|   -> Batch YOLOv8-cls Thread-Safe (_YOLO_LOCK, th=0.68) -> Espacial 2-Passos        |
+|   -> Active Learning (GET /queue?include_thumbs=true & POST /review append-only)    |
 +-----------------------------------------------------------------------------------+
 ```
 
@@ -202,9 +202,13 @@ Antes da Issue `#28`, os recortes de células eram enviados ao `YOLOv8-cls` sofr
   1. **Passo 1 (Supressão):** remove falsos positivos isolados (sem vizinhos 8-conectados, confiança abaixo de `min(0.95, max(threshold + 0.10, 0.78))` ou com veto radiométrico) e grava na matriz binária.
   2. **Passo 2 (Reforço):** recalcula conectividade 4/8-vizinhos e fechamento morfológico direcional (`1x3` e `3x1`) sobre a matriz já filtrada antes de reforçar células limítrofes adjacentes a trincas contíguas — evitando propagação a partir de FPs já suprimidos e preservando células `DEAD`, `HOT_SPOT` e `GRID_FAULT`.
 
-### 4.4. Pipeline de Treinamento Radiométrico e Coletor Active Learning (Issue `#29` — PR `#38`)
-- **`node2_worker/training/train_yolo_cls.py`:** Pipeline CLI (`imgsz=224`) alinhado ao `letterbox_square_pad`, aplicando *augmentation* radiométrico estocástico **antes** do *letterbox* (mantendo bordas de padding uniformes): **flips H/V**, **CLAHE** (`clipLimit` em `[1.5, 4.0]`, `tileGridSize=(8, 8)`), *jitter* de gama e **ruído gaussiano NIR/InGaAs** ($\sigma \in [2.0, 10.0]$). Suporta ingestão segura de manifests *sharded* com proteção contra *path traversal* (`is_relative_to`), avaliação em lote (`evaluate_weights_on_val_dir`) e *fine-tuning* com desativação de augmentations conflitantes do Ultralytics (`mosaic=0.0`, `mixup=0.0`, `fliplr=0.0`, `flipud=0.0`).
-- **`node2_worker/active_learning.py` (`ActiveLearningCollector`):** Isola de forma assíncrona (`ThreadPoolExecutor` com *backpressure* `max_pending_tasks=256`, contadores thread-safe e `shutdown()` no *lifespan* do worker) apenas *crops* pré-resize com probabilidade bruta na zona cinzenta **`0.50 <= P(defeituosa) <= 0.75`**, gravando PNG sem perda, manifests *sharded* por réplica (`manifest.<NODE_ID>.jsonl`) e upload opcional para S3 (`active_learning/uncertain_crops/`, `SSE-AES256`). Exposto no worker em `GET /api/v1/ai/active-learning/queue` e via proxy protegido por RBAC (`require_roles("engineer", "auditor", "admin")`) + `X-Internal-Service-Token` no gateway.
+### 4.4. Pipeline de Treinamento Radiométrico, Curadoria Human-in-the-Loop e Evolução sobre Painéis Reais (Issues `#29`, `#48` e `#49`)
+- **`node2_worker/training/train_yolo_cls.py`:** Pipeline CLI (`imgsz=224`) alinhado ao `letterbox_square_pad`, aplicando *augmentation* radiométrico estocástico **antes** do *letterbox*: **flips H/V**, **CLAHE** (`clipLimit` em `[1.5, 4.0]`, `tileGridSize=(8, 8)`), *jitter* de gama e **ruído gaussiano NIR/InGaAs** ($\sigma \in [2.0, 10.0]$). Ingere de forma segura tanto os shards `manifest.<NODE_ID>.jsonl` quanto o journal append-only `reviews.<NODE_ID>.jsonl` (`human_label` / `reviewed_label`) com proteção contra *path traversal* (`is_relative_to`).
+- **`node2_worker/active_learning.py` (`ActiveLearningCollector`):** Isola de forma assíncrona (`ThreadPoolExecutor`, `max_pending_tasks=256`) crops pré-resize na zona cinzenta **`0.50 <= P(defeituosa) <= 0.75`**. A curadoria humana pelo console (`GET /api/v1/ai/active-learning/queue?include_thumbs=true` e `POST /api/v1/ai/active-learning/review`, protegidos por RBAC `engineer`/`auditor`/`admin` + failover multi-worker no gateway) grava rótulos em **`reviews.<NODE_ID>.jsonl` append-only**, eliminando race conditions cross-process sobre os manifestos dos demais workers.
+- **Divisor de Grade Adaptativo & Estabilidade Neural (`#48` e `#49`):**
+  - `_normalize_interior_profile()` normaliza os perfis de projeção 1D sobre o interior do módulo (evitando compressão pela moldura externa e preservando ápices sem platô para `find_peaks`), combinado a suavização adaptativa por resolução (`20x6` / `24x6` em imagens compactas `~400px`) e `_prune_subharmonic_dividers()` para rejeitar barramentos centrais MBB em módulos 5-busbar (`04022_6b_MBB`).
+  - `segment_panel_cells()` aplica recorte proporcional na fenda central Half-Cut em orientação retrato (`20x6`, `24x6`), eliminando falsos positivos na fileira adjacente ao barramento central; imagens pequenas válidas (`min(h, w) < 32`) passam a ser tratadas sem crash de crop vazio.
+  - `_YOLO_LOCK` (`threading.RLock`) protege inicialização e inferência concorrente do singleton `_YOLO_CLASSIFIER` sob `asyncio.to_thread`; o cache distribuído isola resultados heurísticos (`use_yolo=False`) da chave genérica `{sha256}` e recalcula `module_id` em cache hits; e `drop_p2_clean_limit` adapta o veto radiométrico à mediana de cada painel MBB.
 
 ### 4.5. Tabela Comparativa Real de Métricas (Antes vs. Depois — Issues `#28` e `#29`)
 
@@ -231,15 +235,24 @@ Antes da Issue `#28`, os recortes de células eram enviados ao `YOLOv8-cls` sofr
 | `Electroluminescence+(EL)+Testing+for+PV+Modules.webp` | `6x24` (144 Half-Cut) | `45/144` (`31,2%`) *(com energia diagonal `min(\|Gx\|,\|Gy\|)`)* | `FAIL` | `556,57 ms` | `570,01 ms` | `3,75 ms` |
 | **Consolidado (`N=15` inferências em CPU)** | `60` a `144` células | — | **100% aderente** | **`320,86 ms`** | **Mediana `259,64 ms` / P95 `558,94 ms`** | **`~3,48 ms`** |
 
+#### C. Painéis Reais PVEL Adicionais — Evolução do Divisor de Grade & IA (Issues `#48` e `#49`)
+
+| Painel Real PVEL (`tests/fixtures/`) | Topologia Real | Grade Antes | Grade Atual (`#48`) | Dano Antes -> Atual | Veredito Final |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `04022_4a_size_PVEL_opt.jpeg` *(Half-Cut Retrato)* | `20x6` (`120`) | `16x6` (`96`) ❌ | **`20x6` (`120`)** ✅ | `6,2% (FAIL)` -> **`3,3% (4/120)`** | **`PASS`** ✅ |
+| `04022_4b_size_PVEL_opt.jpeg` *(Half-Cut Retrato)* | `24x6` (`144`) | `16x6` (`96`) ❌ | **`24x6` (`144`)** ✅ | `21,9%` -> **`11,1% (16/144)`** | **`FAIL`** ✅ |
+| `04022_6b_MBB_PVEL_opt.jpeg` *(5-Busbar MBB)* | `12x6` (`72`) | `12x7` (`84`) ❌ | **`12x6` (`72`)** ✅ | `42,9%` -> **`38,9% (28/72)`** | **`FAIL`** ✅ |
+| `04022_7b_LRF_PVEL_opt.jpeg` *(LRF Baixa Res.)* | `12x6` (`72`) | fallback geométrico | **`12x6` (`72`)** ✅ | `13,9%` -> **`13,9% (10/72)`** | **`FAIL`** ✅ |
+
 ---
 
 ## 5. Resultados dos Testes Consolidados (Entrega 5)
 
-Todas as execuções foram validadas em **Python 3.11** localmente (`python -m unittest discover -s tests -v`) e no pipeline CI oficial do GitHub Actions (**`LuminaPV CI Consolidation`** em `.github/workflows/ci.yml`), atingindo **102/102 testes aprovados (100% de sucesso)**:
+Todas as execuções foram validadas em **Python 3.11** localmente (`python -m unittest discover -s tests -v`) e no pipeline CI oficial do GitHub Actions (**`LuminaPV CI Consolidation`** em `.github/workflows/ci.yml`), somando **106 testes automatizados** após a incorporação das regressões das Issues `#48` e `#49` (`test_cv_engine.py`: **33/33 OK** + `test_e2e_system_consolidation.py`: **3/3 OK** validados na rodada final):
 
 | Módulo de Teste | Qtd. | Status | Principais Cenários Validados |
 | :--- | :---: | :---: | :--- |
-| `tests/test_cv_engine.py` | **29** | **29/29 OK** | Homografia (rotações `±10°`, distorção trapezoidal, bordas escuras), Half-Cut `6x24` / `12x10`, célula única `1x1` TTA, `letterbox_square_pad`, calibração `YOLO_DEFECT_THRESHOLD` (`NaN`/`inf`, mapa invertido), recuperação de falsos negativos em todas as 5 categorias físicas + energia diagonal `min(\|Gx\|,\|Gy\|)`, consistência espacial 2-passos + veto radiométrico, `datasets/amostra`, `ActiveLearningCollector` e `train_yolo_cls.py`. |
+| `tests/test_cv_engine.py` | **33** | **33/33 OK** | Homografia (rotações `±10°`, distorção trapezoidal, bordas escuras), Half-Cut `6x24` / `12x10`, **painéis reais PVEL (`20x6`, `24x6`, `12x6` MBB e LRF)**, edge case `< 32px`, **concorrência multi-thread `_YOLO_LOCK`**, célula única `1x1` TTA, `letterbox_square_pad`, calibração `YOLO_DEFECT_THRESHOLD`, recuperação de falsos negativos + energia diagonal `min(\|Gx\|,\|Gy\|)`, consistência espacial 2-passos + veto MBB, `datasets/amostra`, **Active Learning `review_sample()` append-only → ingestão em `train_yolo_cls.py`**. |
 | `tests/test_api_integration.py` | **66** | **66/66 OK** | Service discovery, eleição de líder, locks distribuídos Lua, cache RYW + invalidação por `model_sha256`, Auth JWT + OAuth 2.0 (PKCE/state/mock), persistência particionada por usuário, **Tolerância a Falhas (`LMOVE`, *Orphan Task Reaper* com proteção de SET, guarda anti-roubo SQS, idempotência Lua, DLQ + reprocessamento, deduplicação S3 em cache hit)**, **Segurança (TLS headers, AES-256-GCM, JTI blacklist, RBAC, anti-IDOR, `X-Internal-Service-Token`, mascaramento de `REDIS_URL`)**, **Observabilidade (`X-Correlation-ID`, `/health/detailed`, `/metrics`, `/logs/recent`)** e proxy RBAC de Active Learning. |
 | `tests/test_demo_entrega_5.py` | **4** | **4/4 OK** | Integridade do sample pack curado (`fixtures/demo_sample_pack/manifest.json`, 5 cenários), execução ponta a ponta do roteiro automatizado `scripts/demo_entrega_5.py --no-docker` com failover simulado e **zero perda de lotes**. |
 | `tests/test_e2e_system_consolidation.py` | **3** | **3/3 OK** | **Fluxo 1:** OAuth 2.0 + rotas protegidas + RBAC/anti-IDOR; **Fluxo 2:** Persistência de lotes particionados por usuário + sincronização de histórico + cache RYW; **Fluxo 3:** Queda real do worker líder + reeleição + *Orphan Task Reaper* + conclusão `COMPLETED` sem perda + rastreio por `correlation_id` em `/logs/recent` e `/metrics`. |
@@ -267,7 +280,8 @@ Todas as execuções foram validadas em **Python 3.11** localmente (`python -m u
 | **Issue `#34` / PR `#40`** | Login federado OAuth 2.0 (GitHub/Google, PKCE/state) e persistência de lotes particionados por usuário | `@GrouwBer` | `MERGED` |
 | **Issue `#35` / PR `#41`** | Logs estruturados JSON com `X-Correlation-ID`, métricas Prometheus/JSON e painel de monitoramento | `@GrouwBer` | `MERGED` |
 | **Issue `#36` / PR `#42`** | Suíte E2E consolidada (`tests/test_e2e_system_consolidation.py`) e pipeline CI (`.github/workflows/ci.yml`) | `@GrouwBer` | `MERGED` |
-| **Issue `#30` / PR `#39`** | Atualização dos diagramas arquiteturais e Relatório Técnico Final da Entrega 5 (este documento) | `@Jkvzin` | **Consolidação Final** |
+| **Issue `#30` / PR `#39`** | Atualização dos diagramas arquiteturais e Relatório Técnico Final da Entrega 5 | `@Jkvzin` | `MERGED` |
+| **Issues `#48`, `#49`, `#50`** | Divisor de grade adaptativo (painéis reais PVEL/MBB/Half-Cut retrato + `<32px`), thread-safety `_YOLO_LOCK`, curadoria Active Learning append-only → fine-tuning, correções de cache e consolidação final deste relatório/diagramas | `@Jkvzin` | **Implementado / Validado** |
 
 ### Documentos Relacionados
 - [README_ENTREGA_4.md](../README_ENTREGA_4.md) — README dedicado à Entrega 4 (Tolerância a Falhas, Segurança e Monitoramento).

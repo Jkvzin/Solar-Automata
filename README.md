@@ -40,14 +40,14 @@ Solar-Automata (**LuminaPV**) is engineered around an asynchronous, fault-tolera
 
 ```mermaid
 flowchart TB
-    Browser["Browser / LuminaPV Console (OAuth 2.0 GitHub/Google + Observability)"]
+    Browser["Browser / LuminaPV Console (OAuth 2.0 + Observability + Active Learning Review)"]
     TLS["TLS 1.2/1.3 Reverse Proxy (luminapv-tls-proxy: 80->443 + Security Headers)"]
     Gateway["Node 1: node1_gateway (gateway.luminapv.local:8080 - RBAC + AES-256-GCM + Correlation-ID)"]
     Redis["Redis State Store (state.luminapv.local:6379 - Discovery, Leases, Lua Locks, Reliable Queue/DLQ, RYW Cache, Logs)"]
     AWS["AWS S3 (users/user_id/, SSE-AES256, active_learning/) & AWS SQS"]
     Worker1["Node 2: worker-1.luminapv.local:8001 (Host 8001 - LEADER: Competing Consumer + Reaper)"]
     Worker2["Node 2: worker-2.luminapv.local:8001 (Host 8002 - FOLLOWER: Competing Consumer)"]
-    CV["CV/AI Engine: CLAHE + Homografia -> Letterbox 224x224 -> Batch YOLOv8-cls (0.68) -> Espacial 2-Passos 6x24 -> Active Learning"]
+    CV["CV/AI Engine: CLAHE + Homografia -> Divisor Adaptativo MBB/Half-Cut -> Letterbox 224x224 -> Batch YOLOv8-cls Thread-Safe (0.68) -> Espacial 2-Passos -> Active Learning Review"]
 
     Browser -->|"HTTPS + OAuth2 + Bearer JWT"| TLS
     TLS --> Gateway
