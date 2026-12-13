@@ -716,12 +716,18 @@ async def get_work_queue_metrics(client: Optional[aioredis.Redis]) -> Dict[str, 
         try:
             pending = int(await client.llen(TASK_QUEUE_KEY) or 0)
             dlq_count = int(await client.llen(DLQ_KEY) or 0)
-            inflight_keys = await client.keys(f"{INFLIGHT_KEY_PREFIX}:*")
+            inflight_keys = await client.keys(f"{INFLIGHT_KEY_PREFIX}:*") if hasattr(client, "keys") else []
+            inflight_count = len(inflight_keys or [])
+            if inflight_count == 0 and hasattr(client, "smembers"):
+                worker_ids = await client.smembers("luminapv:queue:processing:workers")
+                for wid in worker_ids or []:
+                    wid_str = wid.decode("utf-8") if isinstance(wid, (bytes, bytearray)) else str(wid)
+                    inflight_count += int(await client.llen(f"luminapv:queue:processing:{wid_str}") or 0)
             raw_rec = await client.get(RECOVERED_TASKS_COUNTER_KEY)
             recovered = int(raw_rec) if raw_rec else int(_SHARED_LOCAL_QUEUE_METRICS.get("recovered_tasks_count", 0))
             return {
                 "pending_tasks": pending,
-                "inflight_tasks": len(inflight_keys or []),
+                "inflight_tasks": inflight_count,
                 "dlq_count": dlq_count,
                 "recovered_tasks_count": recovered,
             }
@@ -1519,23 +1525,14 @@ async def get_detailed_health(request: Request):
 @app.get("/api/v1/metrics", tags=["Observability"])
 async def get_system_metrics(format: Optional[str] = Query(default="json")):
     """Consolidated runtime metrics (batches, inference stage latencies, queues, remote workers, cache hit rate)."""
-    pending = len(_SHARED_LOCAL_TASK_QUEUE)
-    inflight = 0
-    dlq = 0
     remote_workers: List[Dict[str, Any]] = []
     client = await resolver.get_client()
+    queue_metrics = await get_work_queue_metrics(client)
+    pending = queue_metrics["pending_tasks"]
+    inflight = queue_metrics["inflight_tasks"]
+    dlq = queue_metrics["dlq_count"]
     if client is not None:
         try:
-            pending = int(await client.llen("luminapv:queue:tasks") or 0)
-            dlq = int(await client.llen("luminapv:queue:dlq") or 0)
-            if hasattr(client, "keys"):
-                inf_keys = await client.keys("luminapv:task:inflight:*")
-                inflight = len(inf_keys or [])
-            if inflight == 0 and hasattr(client, "smembers"):
-                worker_ids = await client.smembers("luminapv:queue:processing:workers")
-                for wid in worker_ids or []:
-                    wid_str = wid.decode("utf-8") if isinstance(wid, (bytes, bytearray)) else str(wid)
-                    inflight += int(await client.llen(f"luminapv:queue:processing:{wid_str}") or 0)
             if hasattr(client, "hgetall"):
                 raw_workers = await client.hgetall(METRICS_WORKERS_HASH_KEY) or {}
                 for raw_val in raw_workers.values():
