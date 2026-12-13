@@ -1005,15 +1005,22 @@ async def analyze_bulk(
                 except Exception:
                     pass
 
-            if not redis_raw_saved and not (AWS_INGESTION_ENABLED and raw_s3_ok):
+            need_local_raw = not redis_raw_saved and not (AWS_INGESTION_ENABLED and raw_s3_ok)
+            need_local_user_raw = (
+                bool(user_image_key)
+                and not redis_raw_saved
+                and not (AWS_INGESTION_ENABLED and user_raw_uploaded_in_s3)
+            )
+            if need_local_raw or need_local_user_raw:
                 async with _SHARED_LOCK:
-                    _bounded_store_put(
-                        _SHARED_LOCAL_RAW_STORAGE,
-                        s3_image_key,
-                        content,
-                        MAX_LOCAL_RAW_STORAGE_ITEMS,
-                    )
-                    if user_image_key:
+                    if need_local_raw:
+                        _bounded_store_put(
+                            _SHARED_LOCAL_RAW_STORAGE,
+                            s3_image_key,
+                            content,
+                            MAX_LOCAL_RAW_STORAGE_ITEMS,
+                        )
+                    if need_local_user_raw:
                         _bounded_store_put(
                             _SHARED_LOCAL_RAW_STORAGE,
                             user_image_key,
@@ -1429,7 +1436,7 @@ async def reprocess_dlq_tasks_protected(
             while requeued < max_items and inspected < limit_scans:
                 raw = await client.lpop(DLQ_KEY)
                 used_redis = True
-                if not raw:
+                if raw is None:
                     break
                 inspected += 1
                 s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)

@@ -320,6 +320,122 @@ class TestIssue51FaultTolerance(unittest.TestCase):
         finally:
             worker_module._LOCAL_REPLICA_STORE.pop(fake_sha, None)
 
+    def test_leader_lease_renew_and_step_down_ignore_bumped_term_key_from_lost_race(self) -> None:
+        """
+        Regression for concurrent election race:
+        If worker-1 holds term=1 and worker-2 bumps LEADER_TERM_KEY to 2 before losing SET NX,
+        worker-1's subsequent elect_or_renew() and step_down() must still use held lease term=1
+        so the leader does not spuriously demote itself on _LUA_RENEW_LEADER or fail _LUA_STEP_DOWN_LEADER.
+        """
+        coord = FakeCoordinatorRedis()
+        reg1 = WorkerServiceRegistry()
+        reg1.node_id = "worker-1"
+        reg1.dns_name = "worker-1.luminapv.local"
+        reg1.redis_client = coord
+
+        reg2 = WorkerServiceRegistry()
+        reg2.node_id = "worker-2"
+        reg2.dns_name = "worker-2.luminapv.local"
+        reg2.redis_client = coord
+
+        el1 = LeaderElectionManager(reg1)
+        el2 = LeaderElectionManager(reg2)
+
+        # Simulate worker-1 winning term=1, while worker-2 lost SET NX after INCR bumped LEADER_TERM_KEY to 2
+        asyncio.run(coord.set(LEADER_TERM_KEY, "2"))
+        asyncio.run(coord.set(
+            LEADER_KEY,
+            json.dumps({"leader_id": "worker-1", "term": 1}),
+            ex=8,
+        ))
+        el1.role = "LEADER"
+        el1.leader_id = "worker-1"
+        el1.term = 1
+        el1._held_lease_term = 1
+
+        # Follower check sees higher term while remaining FOLLOWER
+        f_out = asyncio.run(el2.elect_or_renew())
+        self.assertEqual(f_out["role"], "FOLLOWER")
+        self.assertEqual(f_out["leader_id"], "worker-1")
+
+        # Leader renew must NOT bump its Lua expected term to 2 from LEADER_TERM_KEY
+        r_out = asyncio.run(el1.elect_or_renew())
+        self.assertEqual(r_out["role"], "LEADER")
+        self.assertEqual(r_out["term"], 1)
+        self.assertEqual(r_out["leader_id"], "worker-1")
+        lease_after_renew = asyncio.run(coord.get(LEADER_KEY))
+        self.assertIsNotNone(lease_after_renew)
+        self.assertEqual(json.loads(lease_after_renew)["term"], 1)
+
+        # Step-down must also pass held term=1 and delete LEADER_KEY cleanly
+        s_out = asyncio.run(el1.step_down())
+        self.assertEqual(s_out["role"], "FOLLOWER")
+        self.assertIsNone(asyncio.run(coord.get(LEADER_KEY)))
+
+    def test_dlq_reprocess_skips_empty_string_entry_and_requeues_following_task(self) -> None:
+        """reprocess_dlq_tasks_protected uses `if raw is None: break` so empty entries do not stop the loop."""
+        coord = FakeCoordinatorRedis()
+        asyncio.run(coord.rpush(DLQ_KEY, ""))
+        asyncio.run(coord.rpush(DLQ_KEY, json.dumps({"scan_id": "d-valid", "batch_id": "b-valid", "attempt": 3})))
+
+        login = self.gateway_client.post(
+            "/api/auth/login",
+            json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+        )
+        self.assertEqual(login.status_code, 200)
+        adm_hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        with patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=coord)):
+            rep = self.gateway_client.post("/api/v1/cluster/dlq/reprocess?max_items=5", headers=adm_hdr)
+        self.assertEqual(rep.status_code, 200)
+        body = rep.json()
+        self.assertGreaterEqual(body["skipped_malformed"], 1)
+        self.assertEqual(body["requeued"], 1)
+        self.assertEqual(asyncio.run(coord.llen(TASK_QUEUE_KEY)), 1)
+
+    def test_analyze_bulk_partial_s3_failure_saves_user_raw_key_locally_only_when_needed(self) -> None:
+        """When raw_uploads succeeds in S3 but users/{uid}/scans fails without Redis, store only user_image_key locally."""
+        mock_s3 = MagicMock()
+
+        def _selective_put_object(**kwargs):
+            key = kwargs.get("Key", "")
+            if key.startswith("users/"):
+                raise RuntimeError("user prefix write error")
+            return {}
+
+        mock_s3.put_object.side_effect = _selective_put_object
+
+        reg = self.gateway_client.post(
+            "/api/auth/register",
+            json={
+                "name": "Partial S3 Tester",
+                "email": "partial.s3.51@luminapv.local",
+                "password": "StrongPassword#51",
+                "role": "operator",
+            },
+        )
+        self.assertIn(reg.status_code, (200, 201))
+        tok = reg.json()["access_token"]
+        uid = reg.json()["user"]["user_id"]
+
+        with (
+            patch.object(gateway_module.resolver, "get_client", AsyncMock(return_value=None)),
+            patch.object(gateway_module, "AWS_INGESTION_ENABLED", True),
+            patch.object(gateway_module, "s3_client", mock_s3),
+            patch.object(gateway_module, "sqs_client", None),
+        ):
+            resp = self.gateway_client.post(
+                "/api/v1/analyze/bulk",
+                headers={"Authorization": f"Bearer {tok}"},
+                files=[("files", ("partial.png", b"\x89PNG\r\n\x1a\nfake", "image/png"))],
+            )
+
+        self.assertEqual(resp.status_code, 202)
+        raw_keys = [k for k in _SHARED_LOCAL_RAW_STORAGE if k.startswith("raw_uploads/")]
+        user_keys = [k for k in _SHARED_LOCAL_RAW_STORAGE if k.startswith(f"users/{uid}/scans/")]
+        self.assertEqual(raw_keys, [])
+        self.assertEqual(len(user_keys), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
