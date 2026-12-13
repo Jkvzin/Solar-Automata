@@ -28,10 +28,13 @@ sys.path.insert(0, str(ROOT_DIR))
 sys.path.insert(0, str(ROOT_DIR / "node1_gateway"))
 sys.path.insert(0, str(ROOT_DIR / "node2_worker"))
 
+import node1_gateway.auth as auth_module
 import node1_gateway.main as gateway_module
 from node1_gateway.main import app as gateway_app
 import node2_worker.main as worker_module
 from node2_worker.main import app as worker_app
+
+ISOLATED_TEST_REDIS_URL = "redis://luminapv-test-isolated.invalid:6379/0"
 
 
 class TestDistributedAPIIntegration(unittest.TestCase):
@@ -41,6 +44,27 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         cls._al_temp_dir = tempfile.TemporaryDirectory()
         cls._orig_al_dir = os.environ.get("ACTIVE_LEARNING_DIR")
         os.environ["ACTIVE_LEARNING_DIR"] = cls._al_temp_dir.name
+
+        # Issue #56: isolate REDIS_URL by default so local Redis on localhost:6379
+        # cannot interfere with unmocked integration tests.
+        cls._redis_patchers = [
+            patch.dict(os.environ, {"REDIS_URL": ISOLATED_TEST_REDIS_URL}),
+            patch.object(auth_module, "REDIS_URL", ISOLATED_TEST_REDIS_URL),
+            patch.object(auth_module, "_AUTH_REDIS_CLIENT", None),
+            patch.object(gateway_module, "REDIS_URL", ISOLATED_TEST_REDIS_URL),
+            patch.object(gateway_module.lock_manager, "redis_url", ISOLATED_TEST_REDIS_URL),
+            patch.object(gateway_module.lock_manager, "redis_client", None),
+            patch.object(gateway_module.resolver, "redis_url", ISOLATED_TEST_REDIS_URL),
+            patch.object(gateway_module.resolver, "redis_client", None),
+            patch.object(worker_module, "REDIS_URL", ISOLATED_TEST_REDIS_URL),
+            patch.object(worker_module.registry, "redis_url", ISOLATED_TEST_REDIS_URL),
+            patch.object(worker_module.registry, "redis_client", None),
+            patch.object(worker_module.task_consumer, "redis_url", ISOLATED_TEST_REDIS_URL),
+            patch.object(worker_module.task_consumer, "redis_client", None),
+        ]
+        for p in cls._redis_patchers:
+            p.start()
+            cls.addClassCleanup(p.stop)
 
         def _cleanup_al_dir():
             try:
@@ -4004,6 +4028,142 @@ class TestDistributedAPIIntegration(unittest.TestCase):
                     self.assertEqual(q_after.json()["items"][0]["human_label"], "defeituosa")
             finally:
                 al_col.shutdown(timeout=2.0)
+
+    def test_issue_56_redis_url_is_isolated_from_local_redis(self):
+        """
+        Issue #56: Integration test suite must isolate REDIS_URL by default so
+        a developer's local Redis on localhost:6379 is never touched unexpectedly.
+        """
+        self.assertEqual(os.environ.get("REDIS_URL"), ISOLATED_TEST_REDIS_URL)
+        self.assertEqual(auth_module.REDIS_URL, ISOLATED_TEST_REDIS_URL)
+        self.assertEqual(gateway_module.REDIS_URL, ISOLATED_TEST_REDIS_URL)
+        self.assertEqual(gateway_module.lock_manager.redis_url, ISOLATED_TEST_REDIS_URL)
+        self.assertEqual(gateway_module.resolver.redis_url, ISOLATED_TEST_REDIS_URL)
+        self.assertEqual(worker_module.REDIS_URL, ISOLATED_TEST_REDIS_URL)
+        self.assertEqual(worker_module.registry.redis_url, ISOLATED_TEST_REDIS_URL)
+        self.assertEqual(worker_module.task_consumer.redis_url, ISOLATED_TEST_REDIS_URL)
+
+    def test_issue_56_active_learning_review_failover_on_404(self):
+        """
+        Issue #56: proxy_active_learning_review must fail over to subsequent healthy
+        workers when a worker returns 404 (sample stored on another node), return 404
+        when no worker holds the sample, and return 502 on internal auth errors.
+        """
+        adm_login = self.gateway_client.post(
+            "/api/auth/login",
+            json={"email": "operador@luminapv.local", "password": "LuminaPV@2026"},
+        )
+        self.assertEqual(adm_login.status_code, 200)
+        adm_hdr = {"Authorization": f"Bearer {adm_login.json()['access_token']}"}
+        self.gateway_client.cookies.clear()
+
+        called_urls: list[str] = []
+
+        class _FakeResponse:
+            def __init__(self, status_code: int, payload: dict):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        def _make_fake_client(responses_by_host: dict[str, _FakeResponse]):
+            class _FakeAsyncClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, exc_type, exc, tb):
+                    return False
+
+                async def post(self, url: str, json=None, headers=None):
+                    called_urls.append(url)
+                    for host, resp in responses_by_host.items():
+                        if url.startswith(host):
+                            return resp
+                    return _FakeResponse(404, {"detail": "not found"})
+
+            return _FakeAsyncClient
+
+        endpoints = ["http://worker-1.luminapv.local:8001", "http://worker-2.luminapv.local:8001"]
+
+        # 1) Worker-1 returns 404 -> failover to Worker-2 returns 200
+        called_urls.clear()
+        fake_cls_failover = _make_fake_client(
+            {
+                endpoints[0]: _FakeResponse(404, {"detail": "Amostra não está no worker-1"}),
+                endpoints[1]: _FakeResponse(
+                    200,
+                    {
+                        "status": "reviewed",
+                        "item": {
+                            "sample_id": "sample-failover-404",
+                            "human_label": "defeituosa",
+                            "review_status": "reviewed",
+                        },
+                    },
+                ),
+            }
+        )
+        with (
+            patch.object(gateway_module.resolver, "get_healthy_endpoints", AsyncMock(return_value=endpoints)),
+            patch.object(gateway_module, "_local_active_learning_collector", None),
+            patch.object(gateway_module.httpx, "AsyncClient", fake_cls_failover),
+        ):
+            resp = self.gateway_client.post(
+                "/api/v1/ai/active-learning/review",
+                json={"sample_id": "sample-failover-404", "human_label": "defeituosa"},
+                headers=adm_hdr,
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(resp.json()["status"], "reviewed")
+            self.assertEqual(resp.json()["item"]["sample_id"], "sample-failover-404")
+            self.assertEqual(len(called_urls), 2)
+            self.assertTrue(called_urls[0].startswith(endpoints[0]))
+            self.assertTrue(called_urls[1].startswith(endpoints[1]))
+
+        # 2) All workers return 404 -> gateway propagates 404
+        called_urls.clear()
+        fake_cls_all_404 = _make_fake_client(
+            {
+                endpoints[0]: _FakeResponse(404, {"detail": "missing on worker-1"}),
+                endpoints[1]: _FakeResponse(404, {"detail": "missing on worker-2"}),
+            }
+        )
+        with (
+            patch.object(gateway_module.resolver, "get_healthy_endpoints", AsyncMock(return_value=endpoints)),
+            patch.object(gateway_module, "_local_active_learning_collector", None),
+            patch.object(gateway_module.httpx, "AsyncClient", fake_cls_all_404),
+        ):
+            resp_404 = self.gateway_client.post(
+                "/api/v1/ai/active-learning/review",
+                json={"sample_id": "sample-missing", "human_label": "boa"},
+                headers=adm_hdr,
+            )
+            self.assertEqual(resp_404.status_code, 404)
+            self.assertIn("missing on worker-2", resp_404.json()["detail"])
+
+        # 3) Workers return 403 internal auth error -> gateway returns 502
+        called_urls.clear()
+        fake_cls_auth_err = _make_fake_client(
+            {
+                endpoints[0]: _FakeResponse(403, {"detail": "invalid internal token"}),
+                endpoints[1]: _FakeResponse(401, {"detail": "missing internal token"}),
+            }
+        )
+        with (
+            patch.object(gateway_module.resolver, "get_healthy_endpoints", AsyncMock(return_value=endpoints)),
+            patch.object(gateway_module, "_local_active_learning_collector", None),
+            patch.object(gateway_module.httpx, "AsyncClient", fake_cls_auth_err),
+        ):
+            resp_502 = self.gateway_client.post(
+                "/api/v1/ai/active-learning/review",
+                json={"sample_id": "sample-auth-err", "human_label": "boa"},
+                headers=adm_hdr,
+            )
+            self.assertEqual(resp_502.status_code, 502)
 
 
 if __name__ == "__main__":
