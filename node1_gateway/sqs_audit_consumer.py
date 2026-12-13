@@ -187,7 +187,9 @@ class SQSAuditConsumer:
     ) -> List[Dict[str, Any]]:
         """
         Polls a batch of messages from the SQS queue, processes them, and deletes them.
-        Returns list of processed audit event dictionaries.
+        Per-message failures are isolated so one poison pill does not abort remaining messages;
+        failed messages are intentionally left undeleted so AWS SQS Redrive Policy / DLQ
+        reclaims them after maxReceiveCount retries.
         """
         sqs = self.get_sqs_client()
         if sqs is None or not self.queue_url:
@@ -220,6 +222,7 @@ class SQSAuditConsumer:
                 if ev:
                     processed_events.append(ev)
             except Exception as msg_err:
+                # Intentionally leave undeleted for AWS SQS Redrive Policy / DLQ isolation after maxReceiveCount
                 logger.warning(
                     f"Skipping malformed/unreadable SQS audit message {msg.get('MessageId')}: {msg_err}"
                 )

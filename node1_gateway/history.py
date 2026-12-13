@@ -65,6 +65,12 @@ def sanitize_filename(filename: Optional[str]) -> str:
     return cleaned or "module.png"
 
 
+def _sanitize_user_id(user_id: Optional[str]) -> str:
+    """Normalizes a user_id for safe S3 prefix construction across reads and writes."""
+    raw_uid = (user_id or "").strip().replace("\\", "/")
+    return _SAFE_FILENAME_RE.sub("_", raw_uid).strip("._")
+
+
 def build_user_partition_keys(
     user_id: Optional[str],
     scan_id: str,
@@ -80,8 +86,7 @@ def build_user_partition_keys(
         Image:  anonymous/scans/{scan_id}_{filename}
         Report: anonymous/reports/{scan_id}_{module_id}.json
     """
-    raw_uid = (user_id or "").strip().replace("\\", "/")
-    clean_uid = _SAFE_FILENAME_RE.sub("_", raw_uid).strip("._")
+    clean_uid = _sanitize_user_id(user_id)
     prefix = f"users/{clean_uid}" if clean_uid and clean_uid != "anonymous" else "anonymous"
     safe_scan_id = _SAFE_FILENAME_RE.sub("_", str(scan_id or "").strip().replace("\\", "/")).strip("._") or "scan"
     safe_name = sanitize_filename(filename)
@@ -591,9 +596,11 @@ class UserHistoryService:
                     seen_scan_ids.add(sid)
 
         # 2. Attempt to list from S3 under users/{user_id}/reports/ if S3 client is configured
+        s3_total_reports = 0
         s3 = self.get_s3_client()
         if s3 is not None:
-            prefix = f"users/{user_id}/reports/"
+            safe_uid = _sanitize_user_id(user_id) or "anonymous"
+            prefix = f"users/{safe_uid}/reports/"
             try:
                 all_s3_objs: List[Dict[str, Any]] = []
                 next_token: Optional[str] = None
@@ -626,6 +633,7 @@ class UserHistoryService:
 
                     sorted_objs = sorted(all_s3_objs, key=_hist_obj_sort_key, reverse=True)
                     report_keys = [str(o["Key"]) for o in sorted_objs]
+                    s3_total_reports = len(set(report_keys))
                     target_keys = report_keys[:offset + limit] if limit > 0 else report_keys
 
                     s3_sem = asyncio.Semaphore(16)
@@ -683,7 +691,7 @@ class UserHistoryService:
 
         all_records = list(records_by_key.values())
         all_records.sort(key=lambda r: str(r.get("timestamp", "")), reverse=True)
-        total = len(all_records)
+        total = max(len(all_records), s3_total_reports)
 
         sliced = all_records[offset: offset + limit] if limit > 0 else all_records[offset:]
         enriched_items = [self._enrich_with_urls(item) for item in sliced]
@@ -850,7 +858,8 @@ class UserHistoryService:
 
         s3 = self.get_s3_client()
         if s3 is not None:
-            prefix = f"users/{user_id}/batches/"
+            safe_uid = _sanitize_user_id(user_id) or "anonymous"
+            prefix = f"users/{safe_uid}/batches/"
             try:
                 list_resp = await asyncio.to_thread(
                     s3.list_objects_v2,
@@ -1105,23 +1114,37 @@ async def get_user_history_image(
     if detail and detail.get("s3_image_key"):
         s3 = service.get_s3_client()
         if s3 is not None:
+            s3_key = str(detail["s3_image_key"])
+            lower_key = s3_key.lower()
+            inferred_ctype = (
+                "image/webp" if lower_key.endswith(".webp")
+                else "image/jpeg" if lower_key.endswith((".jpg", ".jpeg"))
+                else "image/tiff" if lower_key.endswith((".tif", ".tiff"))
+                else "image/png"
+            )
             try:
-                def _read_image_sync() -> Optional[bytes]:
-                    resp = s3.get_object(Bucket=service.bucket_name, Key=detail["s3_image_key"])
+                def _read_image_sync() -> Optional[Tuple[bytes, str]]:
+                    resp = s3.get_object(Bucket=service.bucket_name, Key=s3_key)
                     body = resp.get("Body") if isinstance(resp, dict) else None
+                    resp_ctype = resp.get("ContentType") if isinstance(resp, dict) else None
+                    media_type = (
+                        resp_ctype
+                        if isinstance(resp_ctype, str) and resp_ctype.startswith("image/")
+                        else inferred_ctype
+                    )
                     if body and hasattr(body, "read"):
                         try:
                             raw = body.read()
                             if isinstance(raw, (bytes, bytearray)):
-                                return bytes(raw)
+                                return bytes(raw), media_type
                         finally:
                             if hasattr(body, "close"):
                                 body.close()
                     return None
 
-                data = await asyncio.to_thread(_read_image_sync)
-                if data is not None:
-                    return Response(content=data, media_type="image/png")
+                img_res = await asyncio.to_thread(_read_image_sync)
+                if img_res is not None:
+                    return Response(content=img_res[0], media_type=img_res[1])
             except Exception:
                 pass
 

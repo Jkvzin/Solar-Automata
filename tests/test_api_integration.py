@@ -3696,7 +3696,36 @@ class TestDistributedAPIIntegration(unittest.TestCase):
         )
         page2_items, total_count = asyncio.run(hist_svc.list_user_history("usr-p55", limit=2, offset=2))
         self.assertEqual([it["module_id"] for it in page2_items], ["MOD-3", "MOD-2"])
-        self.assertGreaterEqual(total_count, 4)
+        self.assertEqual(total_count, 5)
+
+        # Sanitizes user_id prefix on S3 reads as well
+        asyncio.run(hist_svc.list_user_history("../usr/bad?id"))
+        last_prefix = mock_paginated_s3.list_objects_v2.call_args.kwargs["Prefix"]
+        self.assertNotIn("..", last_prefix)
+        self.assertNotIn("?", last_prefix)
+
+        # Preserves S3 ContentType / extension in /api/v1/user/history/{module_id}/image
+        webp_s3 = unittest.mock.MagicMock()
+        webp_s3.get_object.return_value = {"Body": io.BytesIO(b"RIFFWEBP"), "ContentType": "image/webp"}
+        orig_hist_prov = gateway_module.history_service._s3_client_provider
+        try:
+            gateway_module.history_service._s3_client_provider = lambda: webp_s3
+            reg_img = self.gateway_client.post("/api/auth/register", json={
+                "name": "Webp Check", "email": "issue55.webp@luminapv.local", "password": "Password55!1", "role": "operator"
+            }).json()
+            asyncio.run(gateway_module.history_service.memory_repo.save_record(
+                user_id=reg_img["user"]["user_id"],
+                module_id="MOD-WEBP-55",
+                report={"module_id": "MOD-WEBP-55", "s3_image_key": f"users/{reg_img['user']['user_id']}/scans/halfcut.webp"},
+            ))
+            img_r = self.gateway_client.get(
+                "/api/v1/user/history/MOD-WEBP-55/image",
+                headers={"Authorization": f"Bearer {reg_img['access_token']}"},
+            )
+            self.assertEqual(img_r.status_code, 200)
+            self.assertTrue(img_r.headers.get("content-type", "").startswith("image/webp"))
+        finally:
+            gateway_module.history_service._s3_client_provider = orig_hist_prov
 
         # 3. scan_id sanitization prevents key traversal / query injection
         img_k, rep_k = build_user_partition_keys("usr-sec", "../../etc/passwd?x=1#y", "panel.png", "MOD-9")
