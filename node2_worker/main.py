@@ -641,8 +641,11 @@ class LeaderElectionManager:
                                 )
                                 if isinstance(lua_res, int) and not isinstance(lua_res, bool):
                                     renewed_via_lua = lua_res
-                            except Exception as lua_err:
-                                logger.debug(f"[{self.node_id}] Lua leader renew fallback: {lua_err}")
+                            except NotImplementedError as lua_err:
+                                logger.debug(f"[{self.node_id}] Lua leader renew unsupported by client: {lua_err}")
+                            except Exception:
+                                # Never fall back to unconditional SET on Redis runtime/network errors (prevents split-brain).
+                                raise
 
                         if renewed_via_lua is not None:
                             if renewed_via_lua == 1:

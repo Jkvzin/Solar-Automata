@@ -107,9 +107,10 @@ def _should_seed_default_operator() -> bool:
     )
 
 AUTH_STORAGE_BACKEND = os.getenv("AUTH_STORAGE_BACKEND", "memory").lower()  # "memory" | "s3"
-AUTH_S3_BUCKET = os.getenv(
-    "AUTH_S3_BUCKET",
-    os.getenv("AWS_S3_BUCKET", "dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026")
+AUTH_S3_BUCKET = (
+    (os.getenv("AUTH_S3_BUCKET") or "").strip()
+    or (os.getenv("AWS_S3_BUCKET") or "").strip()
+    or "dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026"
 )
 AUTH_S3_PREFIX = os.getenv("AUTH_S3_PREFIX", "auth").strip("/")
 AWS_REGION = os.getenv("AWS_DEFAULT_REGION", os.getenv("AWS_REGION", "us-east-2"))
@@ -132,9 +133,9 @@ _OAUTH_PLACEHOLDER_CLIENT_IDS = frozenset({
     "changeme",
 })
 
-DEFAULT_OPERATOR_EMAIL = os.getenv("DEFAULT_OPERATOR_EMAIL", "operador@luminapv.local")
-DEFAULT_OPERATOR_PASSWORD = os.getenv("DEFAULT_OPERATOR_PASSWORD", "LuminaPV@2026")
-DEFAULT_OPERATOR_NAME = os.getenv("DEFAULT_OPERATOR_NAME", "Operador Chefe LuminaPV")
+DEFAULT_OPERATOR_EMAIL = (os.getenv("DEFAULT_OPERATOR_EMAIL") or "").strip() or "operador@luminapv.local"
+DEFAULT_OPERATOR_PASSWORD = (os.getenv("DEFAULT_OPERATOR_PASSWORD") or "").strip() or "LuminaPV@2026"
+DEFAULT_OPERATOR_NAME = (os.getenv("DEFAULT_OPERATOR_NAME") or "").strip() or "Operador Chefe LuminaPV"
 
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 ALLOWED_ROLES = {"user", "operator", "engineer", "auditor", "admin", "viewer"}
@@ -269,8 +270,24 @@ class AuthTokenResponse(BaseModel):
 # Redis Distributed Auth Store Helpers (JTI Blacklist & Encrypted OAuth Store)
 # -----------------------------------------------------------------------------
 _AUTH_REDIS_CLIENT: Optional[aioredis.Redis] = None
-_LOCAL_OAUTH_TOKEN_STORE: Dict[str, str] = {}
+_LOCAL_OAUTH_TOKEN_STORE: Dict[str, Any] = {}
+_MAX_LOCAL_OAUTH_TOKENS = int(os.getenv("MAX_LOCAL_OAUTH_TOKENS", "500"))
 _REVOKED_TOKENS: Dict[str, int] = {}
+
+
+def _prune_local_oauth_token_store() -> None:
+    now_ts = time.time()
+    expired = [
+        k for k, v in _LOCAL_OAUTH_TOKEN_STORE.items()
+        if isinstance(v, tuple) and len(v) == 2 and float(v[1]) <= now_ts
+    ]
+    for k in expired:
+        _LOCAL_OAUTH_TOKEN_STORE.pop(k, None)
+    max_items = max(1, _MAX_LOCAL_OAUTH_TOKENS)
+    if len(_LOCAL_OAUTH_TOKEN_STORE) > max_items:
+        overflow = len(_LOCAL_OAUTH_TOKEN_STORE) - max_items
+        for k in list(_LOCAL_OAUTH_TOKEN_STORE.keys())[:overflow]:
+            _LOCAL_OAUTH_TOKEN_STORE.pop(k, None)
 
 
 def set_auth_redis_client(client: Optional[aioredis.Redis]) -> None:
@@ -313,12 +330,15 @@ async def store_encrypted_oauth_tokens(
         "stored_at": datetime.now(timezone.utc).isoformat(),
     }
     encrypted = data_encryptor.encrypt_json(payload)
-    _LOCAL_OAUTH_TOKEN_STORE[user_id] = encrypted
+    ttl_eff = max(60, int(ttl_seconds))
+    _prune_local_oauth_token_store()
+    _LOCAL_OAUTH_TOKEN_STORE.pop(user_id, None)
+    _LOCAL_OAUTH_TOKEN_STORE[user_id] = (encrypted, time.time() + ttl_eff)
 
     client = redis_client if redis_client is not None else await _get_auth_redis_client()
     if client is not None:
         try:
-            await client.set(f"{OAUTH_TOKEN_KEY_PREFIX}:{user_id}", encrypted, ex=max(60, int(ttl_seconds)))
+            await client.set(f"{OAUTH_TOKEN_KEY_PREFIX}:{user_id}", encrypted, ex=ttl_eff)
         except Exception as exc:
             logger.debug(f"Redis encrypted OAuth token store fallback for '{user_id}': {exc}")
     return encrypted
@@ -340,7 +360,16 @@ async def load_encrypted_oauth_tokens(
             encrypted = None
 
     if not encrypted:
-        encrypted = _LOCAL_OAUTH_TOKEN_STORE.get(user_id)
+        _prune_local_oauth_token_store()
+        local_entry = _LOCAL_OAUTH_TOKEN_STORE.get(user_id)
+        if isinstance(local_entry, tuple) and len(local_entry) == 2:
+            val, exp_ts = local_entry
+            if float(exp_ts) > time.time():
+                encrypted = val
+            else:
+                _LOCAL_OAUTH_TOKEN_STORE.pop(user_id, None)
+        elif isinstance(local_entry, str):
+            encrypted = local_entry
     if not encrypted:
         return None
     return data_encryptor.decrypt_json(encrypted)
@@ -720,6 +749,16 @@ class UserRepository(ABC):
                 existing = by_email
 
         if existing is not None:
+            if existing.email != email_norm:
+                by_new_email = await self.get_user_by_email(email_norm)
+                if by_new_email is not None and by_new_email.user_id != existing.user_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            f"Conflito de identidade: o e-mail '{email_norm}' já está vinculado a outra conta "
+                            f"('{by_new_email.auth_provider}')."
+                        ),
+                    )
             updated = existing.model_copy(
                 update={
                     "email": email_norm,
@@ -965,6 +1004,13 @@ class S3UserRepository(UserRepository):
         return created
 
     async def update_user(self, user: UserRecord) -> UserRecord:
+        prev_record: Optional[UserRecord] = await self.get_user_by_id(user.user_id)
+        new_email_norm = user.email.strip().lower()
+        if prev_record is None or prev_record.email != new_email_norm:
+            existing_email_owner = await self.get_user_by_email(new_email_norm)
+            if existing_email_owner is not None and existing_email_owner.user_id != user.user_id:
+                raise ValueError(f"Email '{new_email_norm}' already registered.")
+
         updated = await self.fallback.update_user(user)
         if self.s3_client is not None:
             try:
@@ -995,6 +1041,15 @@ class S3UserRepository(UserRepository):
                     ContentType="application/json",
                     **SSE_S3_ENCRYPTION_PARAMS,
                 )
+                if prev_record is not None and prev_record.email and prev_record.email != updated.email:
+                    try:
+                        await asyncio.to_thread(
+                            self.s3_client.delete_object,
+                            Bucket=self.bucket_name,
+                            Key=self._email_index_key(prev_record.email),
+                        )
+                    except Exception as del_exc:
+                        logger.debug(f"S3 old email index delete skipped for '{updated.user_id}': {del_exc}")
             except Exception as exc:
                 logger.warning(f"S3 update_user persistence fallback: {exc}")
         return updated
@@ -1614,13 +1669,16 @@ def _validate_oauth_provider(provider: str) -> str:
 
 async def save_oauth_state(state_token: str, payload: Dict[str, Any], ttl_seconds: int = OAUTH_STATE_TTL_SECONDS) -> None:
     _prune_oauth_states()
-    _OAUTH_STATES[state_token] = payload
+    stored_in_redis = False
     client = await _get_oauth_redis_client()
     if client is not None:
         try:
             await client.set(f"luminapv:oauth:state:{state_token}", json.dumps(payload), ex=ttl_seconds)
+            stored_in_redis = True
         except Exception as exc:
             logger.debug(f"Redis OAuth state fallback for '{state_token}': {exc}")
+    if not stored_in_redis:
+        _OAUTH_STATES[state_token] = payload
 
 
 async def consume_oauth_state(
@@ -1635,7 +1693,8 @@ async def consume_oauth_state(
             detail="Parâmetro OAuth 'state' ausente (proteção anti-CSRF)."
         )
 
-    state_data: Optional[Dict[str, Any]] = _OAUTH_STATES.pop(state_token, None)
+    state_data: Optional[Dict[str, Any]] = None
+    redis_checked = False
     client = await _get_oauth_redis_client()
     if client is not None:
         redis_key = f"luminapv:oauth:state:{state_token}"
@@ -1654,12 +1713,19 @@ async def consume_oauth_state(
                 raw = await client.get(redis_key)
                 if raw is not None:
                     await client.delete(redis_key)
-            if raw is not None and state_data is None:
+            redis_checked = True
+            if raw is not None:
                 parsed = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
                 if isinstance(parsed, dict):
                     state_data = parsed
         except Exception as exc:
             logger.debug(f"Redis OAuth consume fallback for '{state_token}': {exc}")
+
+    # Only fall back to local memory if Redis was unavailable or errored (prevents multi-replica replay).
+    # Always pop any stale local copy to keep memory clean.
+    local_state = _OAUTH_STATES.pop(state_token, None)
+    if state_data is None and not redis_checked:
+        state_data = local_state
 
     if not state_data:
         raise HTTPException(

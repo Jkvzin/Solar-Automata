@@ -125,8 +125,8 @@ def run_pipeline(
     total_cells = rows * cols
     print(f"    Grade identificada: {rows} linhas x {cols} colunas (Total: {total_cells} células)")
 
-    # Obter versão BGR da imagem retificada para desenho
-    if len(img.shape) == 3 and (rectified_gray.shape == gray.shape):
+    # Obter versão BGR da imagem retificada para desenho (preservando normalização de ganho/warp)
+    if len(img.shape) == 3 and rectified_gray.shape == gray.shape and np.array_equal(rectified_gray, gray):
         rectified_bgr = img.copy()
     else:
         rectified_bgr = cv2.cvtColor(rectified_gray, cv2.COLOR_GRAY2BGR)

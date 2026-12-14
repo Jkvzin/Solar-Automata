@@ -333,24 +333,18 @@ def prepare_yolo_classification_dataset(
         train_items = items[val_count:]
 
         for idx, img_path in enumerate(val_items):
-            raw = cv2.imread(str(img_path), cv2.IMREAD_UNCHANGED)
-            if raw is None or raw.size == 0:
+            bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+            if bgr is None or bgr.size == 0:
                 continue
-            bgr = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR) if raw.ndim == 2 else (
-                cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR) if raw.shape[2] == 4 else raw
-            )
             padded = letterbox_square_pad(bgr, target_size=target_size)
             dst = out_dir / "val" / cls_name / f"{cls_name}_val_{idx:05d}.png"
             cv2.imwrite(str(dst), padded)
             counts["val"][cls_name] += 1
 
         for idx, img_path in enumerate(train_items):
-            raw = cv2.imread(str(img_path), cv2.IMREAD_UNCHANGED)
-            if raw is None or raw.size == 0:
+            bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+            if bgr is None or bgr.size == 0:
                 continue
-            bgr = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR) if raw.ndim == 2 else (
-                cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR) if raw.shape[2] == 4 else raw
-            )
             padded = letterbox_square_pad(bgr, target_size=target_size)
             base_dst = out_dir / "train" / cls_name / f"{cls_name}_tr_{idx:05d}_orig.png"
             cv2.imwrite(str(base_dst), padded)

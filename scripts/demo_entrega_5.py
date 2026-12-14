@@ -438,7 +438,12 @@ def run_demo(args: argparse.Namespace) -> Dict[str, Any]:
         real_panel_validation: Optional[Dict[str, Any]] = None
         for mod in act3_result.get("modules", []):
             cells = mod.get("cells") or []
-            gz = [c.get("index") for c in cells if 0.50 <= float(c.get("confidence", 1.0)) <= 0.75]
+            gz = []
+            for c in cells:
+                conf = float(c.get("confidence", 1.0))
+                prob_def = conf if c.get("is_defective") else (1.0 - conf)
+                if 0.50 <= prob_def <= 0.75:
+                    gz.append(c.get("index"))
             gray_zone_hits += len(gz)
             item = {
                 "filename": mod.get("filename"),

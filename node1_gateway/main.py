@@ -299,11 +299,14 @@ class DistributedLock:
                     if res:
                         self.acquired = True
                         self.acquired_at = now_iso
-                        await self.redis_client.hset(
-                            ACTIVE_LOCKS_KEY,
-                            self.resource,
-                            json.dumps(lock_info)
-                        )
+                        try:
+                            await self.redis_client.hset(
+                                ACTIVE_LOCKS_KEY,
+                                self.resource,
+                                json.dumps(lock_info)
+                            )
+                        except Exception as meta_exc:
+                            logger.debug(f"Falha não-fatal ao registrar metadados de lock '{self.resource}': {meta_exc}")
                         return True
                 except Exception as exc:
                     logger.debug(f"Redis indisponível para lock '{self.resource}' ({exc}); usando fallback local.")
@@ -315,19 +318,22 @@ class DistributedLock:
                 return False
             await asyncio.sleep(retry_interval)
 
-        # Fallback local em memória
-        async with _LOCAL_LOCK_SYNC:
-            now_ts = asyncio.get_event_loop().time()
-            entry = _LOCAL_ACTIVE_LOCKS.get(self.resource)
-            if entry and entry.get("expires_ts", 0) > now_ts:
+        # Fallback local em memória (respeitando timeout e retry_interval)
+        while True:
+            async with _LOCAL_LOCK_SYNC:
+                now_ts = asyncio.get_event_loop().time()
+                entry = _LOCAL_ACTIVE_LOCKS.get(self.resource)
+                if not entry or entry.get("expires_ts", 0) <= now_ts:
+                    _LOCAL_ACTIVE_LOCKS[self.resource] = {
+                        **lock_info,
+                        "expires_ts": now_ts + self.ttl_seconds
+                    }
+                    self.acquired = True
+                    self.acquired_at = now_iso
+                    return True
+            if (asyncio.get_event_loop().time() - start_time) >= timeout:
                 return False
-            _LOCAL_ACTIVE_LOCKS[self.resource] = {
-                **lock_info,
-                "expires_ts": now_ts + self.ttl_seconds
-            }
-            self.acquired = True
-            self.acquired_at = now_iso
-            return True
+            await asyncio.sleep(retry_interval)
 
     async def release(self) -> bool:
         if not self.acquired:
@@ -735,13 +741,19 @@ async def get_work_queue_metrics(client: Optional[aioredis.Redis]) -> Dict[str, 
         try:
             pending = int(await client.llen(TASK_QUEUE_KEY) or 0)
             dlq_count = int(await client.llen(DLQ_KEY) or 0)
-            inflight_keys = await client.keys(f"{INFLIGHT_KEY_PREFIX}:*") if hasattr(client, "keys") else []
-            inflight_count = len(inflight_keys or [])
-            if inflight_count == 0 and hasattr(client, "smembers"):
+            inflight_count = 0
+            if hasattr(client, "smembers"):
                 worker_ids = await client.smembers("luminapv:queue:processing:workers")
                 for wid in worker_ids or []:
                     wid_str = wid.decode("utf-8") if isinstance(wid, (bytes, bytearray)) else str(wid)
                     inflight_count += int(await client.llen(f"luminapv:queue:processing:{wid_str}") or 0)
+            if inflight_count == 0 and hasattr(client, "scan_iter"):
+                async for _ in client.scan_iter(match=f"{INFLIGHT_KEY_PREFIX}:*", count=100):
+                    inflight_count += 1
+            elif inflight_count == 0 and hasattr(client, "keys"):
+                # Compatibilidade apenas para test doubles sem scan_iter
+                inflight_keys = await client.keys(f"{INFLIGHT_KEY_PREFIX}:*")
+                inflight_count = len(inflight_keys or [])
             raw_rec = await client.get(RECOVERED_TASKS_COUNTER_KEY)
             recovered = int(raw_rec) if raw_rec else int(_SHARED_LOCAL_QUEUE_METRICS.get("recovered_tasks_count", 0))
             return {

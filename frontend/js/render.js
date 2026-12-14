@@ -74,6 +74,9 @@ function renderMetrics() {
   var mDegrSub = $("#mDegrSub");
   if (mDegrSub) mDegrSub.textContent = has ? "perda média de área por célula" : (state.loading ? "analisando..." : "aguardando lote");
 
+  var ing = $("#ingestBtn");
+  if (ing) ing.disabled = !!state.loading;
+
   var exp = $("#exportBtn");
   if (exp) exp.disabled = !has || state.loading;
 
@@ -343,6 +346,9 @@ function renderViewport() {
     ga.style.backgroundImage = "none";
     state.zoom.natW = 0;
     state.zoom.natH = 0;
+    if (!(m.image_width && m.image_height)) {
+      plate.style.aspectRatio = String(g.cols / g.rows);
+    }
   }
 
   applyCellSelection();
@@ -629,13 +635,23 @@ function renderJson() {
 }
 
 function highlightJson(text) {
-  return esc(text).replace(/("(?:\\u[\da-fA-F]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(?:true|false)\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g, function(match) {
+  var raw = String(text);
+  var re = /("(?:\\u[\da-fA-F]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(?:true|false)\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+  var out = "";
+  var lastIdx = 0;
+  var m;
+  while ((m = re.exec(raw)) !== null) {
+    if (m.index > lastIdx) out += esc(raw.slice(lastIdx, m.index));
+    var match = m[0];
     var cls = "j-num";
     if (match.charAt(0) === '"') cls = /:\s*$/.test(match) ? "j-key" : "j-str";
     else if (match === "true" || match === "false") cls = "j-bool";
     else if (match === "null") cls = "j-null";
-    return '<span class="' + cls + '">' + match + '</span>';
-  });
+    out += '<span class="' + cls + '">' + esc(match) + '</span>';
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx < raw.length) out += esc(raw.slice(lastIdx));
+  return out;
 }
 
 function setDockTab(name) {
@@ -1290,6 +1306,8 @@ function selectModule(id, opts) {
     state.zoom.scale = 1;
     state.zoom.tx = 0;
     state.zoom.ty = 0;
+    state.zoom.natW = 0;
+    state.zoom.natH = 0;
     var zf = $("#zFit");
     if (zf) zf.setAttribute("aria-pressed", "true");
   }

@@ -159,6 +159,15 @@ services:
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
       - AWS_INGESTION_ENABLED=${AWS_INGESTION_ENABLED:-false}
+      - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-2}
+      - AWS_S3_BUCKET=${AWS_S3_BUCKET:-dataset-paineis-solares-joaoguilherme-joaovictor-gustavo-2026}
+      - AWS_SQS_QUEUE_URL=${AWS_SQS_QUEUE_URL:-https://sqs.us-east-2.amazonaws.com/058835009582/fila-imagens-paineis-solares}
+      - AWS_SQS_AUDIT_QUEUE_URL=${AWS_SQS_AUDIT_QUEUE_URL:-}
+      - SQS_AUDIT_CONSUMER_ENABLED=${SQS_AUDIT_CONSUMER_ENABLED:-}
+      - AUTH_S3_BUCKET=${AUTH_S3_BUCKET:-}
+      - MAX_TASK_RETRIES=${MAX_TASK_RETRIES:-3}
+      - SEED_DEFAULT_OPERATOR=${SEED_DEFAULT_OPERATOR:-}
+      - DEFAULT_OPERATOR_PASSWORD=${DEFAULT_OPERATOR_PASSWORD:-}
       - PYTHONUNBUFFERED=1
     volumes:
       - ./node1_gateway/main.py:/app/main.py

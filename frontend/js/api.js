@@ -230,6 +230,10 @@ function ingestPayload(data, source, opts) {
 }
 
 function postBulk(files) {
+  if (state.controller) {
+    state.controller.__cancelled = true;
+    try { state.controller.abort(); } catch (e) {}
+  }
   var ctrl = new AbortController();
   ctrl.__cancelled = false;
   state.controller = ctrl;
@@ -383,7 +387,9 @@ function postBulk(files) {
     clearTimeout(timer);
     clearTimeout(slowTimer);
     clearInterval(tick);
-    if (e && e.status) {
+    if (e && e.__handled) {
+      // Error already surfaced to UI by pollBatchAsync
+    } else if (e && e.status) {
       setError(e);
     } else if (ctrl.__cancelled || (e && e.__cancelled)) {
       log("info", "Requisição cancelada pelo operador");
@@ -481,14 +487,16 @@ function pollBatchAsync(batchId, pollUrl, t0, signal) {
             var elapsedStr = ((performance.now() - t0) / 1000).toFixed(2).replace(".", ",");
             if (completed === 0 && failed > 0) {
               var firstErr = (Array.isArray(bData.errors) && bData.errors.length) ? bData.errors[0] : "Módulos enviados à DLQ.";
-              log("err", "Lote " + batchId + " finalizado com erro total: " + failed + " módulo(s) enviado(s) para DLQ (" + firstErr + ")");
+              log("error", "Lote " + batchId + " finalizado com erro total: " + failed + " módulo(s) enviado(s) para DLQ (" + firstErr + ")");
               setError({
                 title: "Falha no processamento do lote",
                 detail: failed + " módulo(s) falharam após esgotar tentativas e foram enviados para a DLQ.",
                 retriable: true,
                 status: 500
               });
-              reject(new Error(firstErr));
+              var dlqErr = new Error(firstErr);
+              dlqErr.__handled = true;
+              reject(dlqErr);
               return;
             }
             if (failed > 0) {
@@ -531,6 +539,7 @@ function pollBatchAsync(batchId, pollUrl, t0, signal) {
             retriable: true,
             status: null
           });
+          if (err && typeof err === "object") err.__handled = true;
           reject(err);
         });
     }
@@ -568,6 +577,10 @@ function ingest(files) {
     });
   }
   if (images.length) {
+    if (state.loading) {
+      log("warn", "Já existe um lote em processamento; aguarde a conclusão ou cancele antes de ingerir outro.");
+      return;
+    }
     state.pendingFiles = images;
     state.files = (state.files || []).concat(images);
     state.loading = true;
@@ -790,8 +803,25 @@ function stopClusterPolling() {
   }
 }
 
+function _formatApiErrorDetail(detail, fallbackMsg) {
+  if (!detail) return fallbackMsg;
+  if (Array.isArray(detail)) {
+    var parts = detail.map(function(item) {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object") return item.msg || JSON.stringify(item);
+      return String(item);
+    }).filter(Boolean);
+    return parts.length ? parts.join("; ") : fallbackMsg;
+  }
+  if (typeof detail === "object") {
+    return detail.msg || detail.message || JSON.stringify(detail);
+  }
+  return String(detail);
+}
+
 /* ---------- authentication & session management (JWT + S3 Adapter) ---------- */
 function saveAuthSession(token, user) {
+  state.auth._sessionSeq = (state.auth._sessionSeq || 0) + 1;
   state.auth.token = token || null;
   state.auth.user = user || null;
   state.auth.authenticated = !!(token && user);
@@ -806,6 +836,7 @@ function saveAuthSession(token, user) {
 }
 
 function clearAuthSession() {
+  state.auth._sessionSeq = (state.auth._sessionSeq || 0) + 1;
   state.auth.token = null;
   state.auth.user = null;
   state.auth.authenticated = false;
@@ -850,7 +881,7 @@ function authLogin(email, password) {
     .then(function(res) {
       return res.json().catch(function() { return {}; }).then(function(body) {
         if (!res.ok) {
-          var errMsg = (body && body.detail) ? String(body.detail) : ("Falha na autenticação (HTTP " + res.status + ").");
+          var errMsg = _formatApiErrorDetail(body && body.detail, "Falha na autenticação (HTTP " + res.status + ").");
           throw new Error(errMsg);
         }
         return body;
@@ -892,7 +923,7 @@ function authRegister(name, email, password, passwordConfirm) {
     .then(function(res) {
       return res.json().catch(function() { return {}; }).then(function(body) {
         if (!res.ok) {
-          var errMsg = (body && body.detail) ? String(body.detail) : ("Falha no cadastro (HTTP " + res.status + ").");
+          var errMsg = _formatApiErrorDetail(body && body.detail, "Falha no cadastro (HTTP " + res.status + ").");
           throw new Error(errMsg);
         }
         return body;
@@ -1111,6 +1142,7 @@ function syncAndLoadUserHistory() {
   if (!state.auth || !state.auth.authenticated || !state.auth.token) {
     return Promise.resolve([]);
   }
+  var sessionSeq = state.auth._sessionSeq || 0;
   var syncEndpoint = (typeof HISTORY_SYNC_ENDPOINT !== "undefined") ? HISTORY_SYNC_ENDPOINT : "/api/v1/user/history/sync";
   var localUnsynced = (state.modules || []).filter(function(m) {
     return m && (!m.persisted_in_s3 || m.user_id === "anonymous" || m.storage_scope === "local");
@@ -1145,6 +1177,9 @@ function syncAndLoadUserHistory() {
   }
 
   return syncPromise.then(function(list) {
+    if (!state.auth || !state.auth.authenticated || (state.auth._sessionSeq || 0) !== sessionSeq) {
+      return [];
+    }
     if (!Array.isArray(list)) list = [];
     state.history.items = list;
     state.history.loading = false;
@@ -1253,6 +1288,7 @@ function fetchUserBatches(limit) {
     if (typeof renderHistory === "function") renderHistory();
     return Promise.resolve([]);
   }
+  var sessionSeq = state.auth._sessionSeq || 0;
   var endpoint = (typeof USER_BATCHES_ENDPOINT !== "undefined") ? USER_BATCHES_ENDPOINT : "/api/v1/user/batches";
   return fetch(endpoint + "?limit=" + encodeURIComponent(limit || 25), {
     method: "GET",
@@ -1264,6 +1300,9 @@ function fetchUserBatches(limit) {
       return res.json();
     })
     .then(function(body) {
+      if (!state.auth || !state.auth.authenticated || (state.auth._sessionSeq || 0) !== sessionSeq) {
+        return [];
+      }
       var list = (body && Array.isArray(body.batches)) ? body.batches : [];
       if (state.history) state.history.batches = list;
       if (typeof renderHistory === "function") renderHistory();
@@ -1333,6 +1372,7 @@ function fetchUserHistory(limit) {
     return Promise.resolve([]);
   }
 
+  var sessionSeq = state.auth._sessionSeq || 0;
   var endpoint = (typeof HISTORY_ENDPOINT !== "undefined" ? HISTORY_ENDPOINT : "/api/v1/user/history");
   var maxItems = limit || 50;
   state.history.loading = true;
@@ -1356,6 +1396,9 @@ function fetchUserHistory(limit) {
       return res.json();
     })
     .then(function(body) {
+      if (!state.auth || !state.auth.authenticated || (state.auth._sessionSeq || 0) !== sessionSeq) {
+        return [];
+      }
       var list = [];
       if (Array.isArray(body)) {
         list = body;
@@ -1371,6 +1414,9 @@ function fetchUserHistory(limit) {
       return list;
     })
     .catch(function(err) {
+      if (!state.auth || !state.auth.authenticated || (state.auth._sessionSeq || 0) !== sessionSeq) {
+        return [];
+      }
       state.history.loading = false;
       state.history.error = (err && err.message) ? err.message : "Falha ao carregar histórico.";
       if (typeof renderHistory === "function") renderHistory();

@@ -69,6 +69,7 @@ HEARTBEAT_KEY_PREFIX = "luminapv:services:vision-worker"
 TASK_PROCESSING_TIMEOUT_SECONDS = int(os.getenv("TASK_PROCESSING_TIMEOUT_SECONDS", "60"))
 MAX_TASK_RETRIES = int(os.getenv("MAX_TASK_RETRIES", "3"))
 REAPER_INTERVAL_SECONDS = float(os.getenv("REAPER_INTERVAL_SECONDS", "4.0"))
+MAX_LOCAL_BATCH_STORE_ITEMS = int(os.getenv("MAX_LOCAL_BATCH_STORE_ITEMS", "256"))
 
 # Shared in-memory fallback storage for unit testing or single-process execution
 _SHARED_LOCAL_RAW_STORAGE: Dict[str, bytes] = {}
@@ -543,26 +544,32 @@ class WorkerTaskConsumer:
             except Exception as e:
                 logger.debug(f"[{self.node_id}] Redis batch update fallback for '{batch_id}': {e}")
 
-        # Update in-memory fallback store atomically
-        async with _SHARED_LOCK:
-            b = _SHARED_LOCAL_BATCH_STORE.setdefault(batch_id, {
-                "batch_id": batch_id,
-                "user_id": effective_uid or "anonymous",
-                "total_modules": 1,
-                "completed_modules": 0,
-                "failed_modules": 0,
-                "status": "PROCESSING",
-                "created_at": now_iso,
-                "results": [],
-                "errors": [],
-                "processed_scan_ids": {},
-            })
-            _apply_update(b)
-            if merged_batch is None:
-                merged_batch = json.loads(json.dumps(b))
+        # Update in-memory fallback store only when Redis failed OR batch_id was pre-seeded locally (avoids unbounded RAM leak)
+        if merged_batch is None or batch_id in _SHARED_LOCAL_BATCH_STORE:
+            async with _SHARED_LOCK:
+                if batch_id not in _SHARED_LOCAL_BATCH_STORE and len(_SHARED_LOCAL_BATCH_STORE) >= max(1, MAX_LOCAL_BATCH_STORE_ITEMS):
+                    overflow = len(_SHARED_LOCAL_BATCH_STORE) - max(1, MAX_LOCAL_BATCH_STORE_ITEMS) + 1
+                    for old_bid in list(_SHARED_LOCAL_BATCH_STORE.keys())[:overflow]:
+                        _SHARED_LOCAL_BATCH_STORE.pop(old_bid, None)
+                b = _SHARED_LOCAL_BATCH_STORE.setdefault(batch_id, {
+                    "batch_id": batch_id,
+                    "user_id": effective_uid or "anonymous",
+                    "total_modules": 1,
+                    "completed_modules": 0,
+                    "failed_modules": 0,
+                    "status": "PROCESSING",
+                    "created_at": now_iso,
+                    "results": [],
+                    "errors": [],
+                    "processed_scan_ids": {},
+                })
+                _apply_update(b)
+                if merged_batch is None:
+                    merged_batch = json.loads(json.dumps(b))
 
         resolved_uid = (merged_batch or {}).get("user_id") or effective_uid
-        if (merged_batch or {}).get("status") in ("COMPLETED", "COMPLETED_WITH_ERRORS"):
+        is_terminal_batch = (merged_batch or {}).get("status") in ("COMPLETED", "COMPLETED_WITH_ERRORS")
+        if is_terminal_batch:
             metrics_collector.record_batch_completed()
         if resolved_uid and resolved_uid != "anonymous" and merged_batch is not None:
             safe_uid = _safe_s3_segment(resolved_uid, "anonymous")
@@ -584,17 +591,19 @@ class WorkerTaskConsumer:
                 "results": mods,
             }
             if self._s3_client is not None and self.bucket_name:
-                try:
-                    await asyncio.to_thread(
-                        self._s3_client.put_object,
-                        Bucket=self.bucket_name,
-                        Key=s3_batch_key,
-                        Body=json.dumps(persisted_record, indent=2).encode("utf-8"),
-                        ContentType="application/json",
-                        **SSE_S3_ENCRYPTION_PARAMS,
-                    )
-                except Exception as s3_b_err:
-                    logger.debug(f"[{self.node_id}] Direct S3 batch persist fallback for '{batch_id}': {s3_b_err}")
+                # Only persist terminal snapshots to S3 so concurrent workers cannot overwrite COMPLETED with PROCESSING
+                if is_terminal_batch:
+                    try:
+                        await asyncio.to_thread(
+                            self._s3_client.put_object,
+                            Bucket=self.bucket_name,
+                            Key=s3_batch_key,
+                            Body=json.dumps(persisted_record, indent=2).encode("utf-8"),
+                            ContentType="application/json",
+                            **SSE_S3_ENCRYPTION_PARAMS,
+                        )
+                    except Exception as s3_b_err:
+                        logger.debug(f"[{self.node_id}] Direct S3 batch persist fallback for '{batch_id}': {s3_b_err}")
                 try:
                     from node1_gateway.history import history_service
                     if history_service is not None:
@@ -605,7 +614,10 @@ class WorkerTaskConsumer:
                 try:
                     from node1_gateway.history import history_service
                     if history_service is not None:
-                        await history_service.save_user_batch(resolved_uid, persisted_record)
+                        if is_terminal_batch:
+                            await history_service.save_user_batch(resolved_uid, persisted_record)
+                        else:
+                            await history_service.memory_repo.save_batch(resolved_uid, persisted_record)
                 except Exception:
                     pass
 
@@ -1322,14 +1334,18 @@ class WorkerTaskConsumer:
                                 self._missing_inflight_seen[seen_key] = current_ts
 
                         if not owner_alive or timed_out:
+                            # Clear the stale inflight key BEFORE rpush so we never delete a newly-claimed worker's fresh inflight lease.
+                            if scan_id:
+                                try:
+                                    await client.delete(self.inflight_key(scan_id))
+                                except Exception:
+                                    pass
                             task_with_owner = {**task, "recovered_from_node": owner_node}
                             reason = "heartbeat_expired" if not owner_alive else "processing_timeout"
                             req_d, dlq_d = await self._reap_single_orphan(task_with_owner, reason, client)
                             if (req_d + dlq_d) > 0:
                                 await client.lrem(proc_key, 1, raw_item)
                                 self._missing_inflight_seen.pop(seen_key, None)
-                                if scan_id:
-                                    await client.delete(self.inflight_key(scan_id))
                                 requeued += req_d
                                 moved_to_dlq += dlq_d
                 return {"inspected": inspected, "requeued": requeued, "moved_to_dlq": moved_to_dlq}
@@ -1459,6 +1475,12 @@ class WorkerTaskConsumer:
                     except Exception:
                         await client.lrem(self.processing_queue_key, 1, raw_item)
                         continue
+                    scan_id = str(task.get("scan_id") or "").strip()
+                    if scan_id:
+                        try:
+                            await client.delete(self.inflight_key(scan_id))
+                        except Exception:
+                            pass
                     req_d, dlq_d = await self._reap_single_orphan(
                         {**task, "recovered_from_node": self.node_id},
                         "worker_restart_recovery",
@@ -1466,9 +1488,6 @@ class WorkerTaskConsumer:
                     )
                     if (req_d + dlq_d) > 0:
                         await client.lrem(self.processing_queue_key, 1, raw_item)
-                        scan_id = str(task.get("scan_id") or "").strip()
-                        if scan_id:
-                            await client.delete(self.inflight_key(scan_id))
                         recovered += req_d
                 return recovered
             except Exception as exc:

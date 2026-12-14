@@ -17,6 +17,7 @@ Implements:
 
 import asyncio
 import base64
+from collections import OrderedDict
 from datetime import datetime, timezone
 import inspect
 import json
@@ -178,13 +179,21 @@ class InMemoryHistoryRepository:
     when AWS S3 is offline or mocked.
     """
 
-    def __init__(self) -> None:
-        # Maps user_id -> { module_id -> full_report_dict }
-        self._reports_by_user: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    def __init__(
+        self,
+        max_records_per_user: int = int(os.getenv("MAX_HISTORY_MEMORY_RECORDS", "200")),
+        max_images_total: int = int(os.getenv("MAX_HISTORY_MEMORY_IMAGES", "100")),
+        max_batches_per_user: int = int(os.getenv("MAX_HISTORY_MEMORY_BATCHES", "100")),
+    ) -> None:
+        self._max_records_per_user = max(1, int(max_records_per_user))
+        self._max_images_total = max(1, int(max_images_total))
+        self._max_batches_per_user = max(1, int(max_batches_per_user))
+        # Maps user_id -> OrderedDict(module_id -> full_report_dict)
+        self._reports_by_user: Dict[str, OrderedDict] = {}
         # Maps (user_id, module_id) -> (image_bytes, content_type)
-        self._images_by_user_mod: Dict[Tuple[str, str], Tuple[bytes, str]] = {}
-        # Maps user_id -> { batch_id -> batch_dict }
-        self._batches_by_user: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._images_by_user_mod: OrderedDict = OrderedDict()
+        # Maps user_id -> OrderedDict(batch_id -> batch_dict)
+        self._batches_by_user: Dict[str, OrderedDict] = {}
         # Tracks explicitly deleted module_id/scan_id per user to prevent Redis batch resurrection
         self._deleted_keys_by_user: Dict[str, set] = {}
         self._lock = asyncio.Lock()
@@ -195,7 +204,11 @@ class InMemoryHistoryRepository:
         batch_copy = json.loads(json.dumps(batch_data))
         async with self._lock:
             if uid and uid != "anonymous" and bid:
-                self._batches_by_user.setdefault(uid, {})[bid] = batch_copy
+                user_batches = self._batches_by_user.setdefault(uid, OrderedDict())
+                user_batches.pop(bid, None)
+                user_batches[bid] = batch_copy
+                while len(user_batches) > self._max_batches_per_user:
+                    user_batches.popitem(last=False)
         return batch_copy
 
     async def list_batches(self, user_id: str) -> List[Dict[str, Any]]:
@@ -229,8 +242,12 @@ class InMemoryHistoryRepository:
         uid = user_id or "anonymous"
         record_copy = json.loads(json.dumps(report))
         async with self._lock:
-            user_bucket = self._reports_by_user.setdefault(uid, {})
+            user_bucket = self._reports_by_user.setdefault(uid, OrderedDict())
+            user_bucket.pop(module_id, None)
             user_bucket[module_id] = record_copy
+            while len(user_bucket) > self._max_records_per_user:
+                evicted_mod, _ = user_bucket.popitem(last=False)
+                self._images_by_user_mod.pop((uid, evicted_mod), None)
             deleted = self._deleted_keys_by_user.get(uid)
             if deleted:
                 deleted.discard(module_id)
@@ -238,7 +255,11 @@ class InMemoryHistoryRepository:
                 if sid_val:
                     deleted.discard(str(sid_val))
             if image_bytes is not None:
-                self._images_by_user_mod[(uid, module_id)] = (image_bytes, content_type or "image/png")
+                img_key = (uid, module_id)
+                self._images_by_user_mod.pop(img_key, None)
+                self._images_by_user_mod[img_key] = (image_bytes, content_type or "image/png")
+                while len(self._images_by_user_mod) > self._max_images_total:
+                    self._images_by_user_mod.popitem(last=False)
         return record_copy
 
     async def list_records(self, user_id: str) -> List[Dict[str, Any]]:
@@ -953,19 +974,37 @@ class UserHistoryService:
             safe_uid = _sanitize_user_id(user_id) or "anonymous"
             prefix = f"users/{safe_uid}/batches/"
             try:
-                list_resp = await asyncio.to_thread(
-                    s3.list_objects_v2,
-                    Bucket=self.bucket_name,
-                    Prefix=prefix,
-                )
-                if isinstance(list_resp, dict) and isinstance(list_resp.get("Contents"), list):
+                all_s3_objs: List[Dict[str, Any]] = []
+                continuation_token: Optional[str] = None
+                while True:
+                    list_kwargs: Dict[str, Any] = {
+                        "Bucket": self.bucket_name,
+                        "Prefix": prefix,
+                    }
+                    if continuation_token is not None:
+                        list_kwargs["ContinuationToken"] = continuation_token
+                    list_resp = await asyncio.to_thread(
+                        s3.list_objects_v2,
+                        **list_kwargs,
+                    )
+                    if not isinstance(list_resp, dict):
+                        break
+                    contents = list_resp.get("Contents")
+                    if isinstance(contents, list):
+                        all_s3_objs.extend(contents)
+                    if list_resp.get("IsTruncated") and list_resp.get("NextContinuationToken"):
+                        continuation_token = list_resp["NextContinuationToken"]
+                    else:
+                        break
+
+                if all_s3_objs:
                     def _obj_sort_key(obj: Dict[str, Any]) -> Tuple[str, str]:
                         lm = obj.get("LastModified")
                         lm_str = lm.isoformat() if hasattr(lm, "isoformat") else str(lm or "")
                         return (lm_str, str(obj.get("Key") or ""))
 
                     sorted_objs = sorted(
-                        [o for o in list_resp["Contents"] if isinstance(o.get("Key"), str) and o["Key"].endswith(".json")],
+                        [o for o in all_s3_objs if isinstance(o.get("Key"), str) and o["Key"].endswith(".json")],
                         key=_obj_sort_key,
                         reverse=True,
                     )
@@ -976,8 +1015,16 @@ class UserHistoryService:
                         resp = s3.get_object(Bucket=self.bucket_name, Key=key)
                         body_stream = resp.get("Body") if isinstance(resp, dict) else None
                         if body_stream and hasattr(body_stream, "read"):
-                            raw = body_stream.read()
-                            return json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+                            try:
+                                raw = body_stream.read()
+                                return json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+                            finally:
+                                close_fn = getattr(body_stream, "close", None)
+                                if callable(close_fn):
+                                    try:
+                                        close_fn()
+                                    except Exception:
+                                        pass
                         return None
 
                     async def _fetch_s3_batch(key: str) -> Optional[Dict[str, Any]]:
