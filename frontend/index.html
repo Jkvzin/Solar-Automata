@@ -405,6 +405,44 @@
   </div>
 </div>
 
+<!-- Modal de Zoom & Inspeção Detalhada (Active Learning) -->
+<div class="auth-backdrop al-zoom-backdrop" id="alZoomBackdrop" hidden>
+  <div class="al-zoom-modal" id="alZoomModal" role="dialog" aria-modal="true" aria-labelledby="alZoomTitle">
+    <div class="auth-head al-zoom-head">
+      <div class="al-zoom-title-wrap">
+        <span class="sec-label" id="alZoomTitle">Inspeção de Célula · Active Learning</span>
+        <span class="mono al-zoom-meta" id="alZoomMeta">--</span>
+      </div>
+      <span class="spacer"></span>
+      <div class="al-zoom-tools" role="group" aria-label="Controles de zoom da célula">
+        <button type="button" class="btn" id="alZoomOut" title="Diminuir zoom (-)">−</button>
+        <span class="mono al-zoom-pct" id="alZoomPct">100%</span>
+        <button type="button" class="btn" id="alZoomIn" title="Aumentar zoom (+)">+</button>
+        <button type="button" class="btn" id="alZoomReset" title="Resetar zoom (0)">100%</button>
+        <button type="button" class="btn" id="alZoomPixel" aria-pressed="true" title="Alternar renderização nítida (pixelada) ou suavizada">Pixel</button>
+      </div>
+      <button class="btn btn-icon" id="alZoomClose" type="button" aria-label="Fechar zoom da célula" title="Fechar (ESC)">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="al-zoom-stage" id="alZoomStage" title="Use a roda do mouse para dar zoom, arraste para mover ou clique duplo para ampliar">
+      <img id="alZoomImg" class="al-zoom-img is-pixelated" alt="Recorte ampliado de célula EL" draggable="false" />
+    </div>
+    <div class="al-zoom-foot">
+      <div class="al-zoom-nav">
+        <button type="button" class="btn" id="alZoomPrev" title="Amostra anterior (←)">← Anterior</button>
+        <span class="mono al-zoom-pos" id="alZoomPos">--/--</span>
+        <button type="button" class="btn" id="alZoomNext" title="Próxima amostra (→)">Próxima →</button>
+      </div>
+      <span class="mono al-zoom-hint">Scroll: zoom · Arrastar: mover · Duplo clique: 3x · ESC: fechar</span>
+      <div class="al-zoom-review">
+        <button type="button" class="btn al-btn-good" id="alZoomGood">✓ Boa</button>
+        <button type="button" class="btn al-btn-bad" id="alZoomBad">✕ Defeituosa</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Payload de exemplo de fallback (usado quando o fetch externo falha) -->
 <script type="application/json" id="samplePayload">
 {

@@ -822,7 +822,7 @@ function renderActiveLearning() {
     var hLabel = it.human_label ? String(it.human_label).toUpperCase() : null;
     var isBusy = al.reviewingId === sid;
     var thumbHtml = it.thumb_data_uri
-      ? '<img class="al-thumb" src="' + esc(it.thumb_data_uri) + '" alt="Crop célula ' + esc(sid) + '" />'
+      ? '<button type="button" class="al-thumb-btn" data-al-zoom="' + esc(sid) + '" aria-label="Ampliar imagem da célula ' + esc(sid) + '" title="Clique para abrir e dar zoom"><img class="al-thumb" src="' + esc(it.thumb_data_uri) + '" alt="Crop célula ' + esc(sid) + '" /></button>'
       : '<div class="al-thumb al-thumb-empty mono">SEM IMG</div>';
 
     var statusTag = rStatus === "pending"
@@ -841,6 +841,144 @@ function renderActiveLearning() {
       '</div>' +
     '</article>';
   }).join("");
+
+  if (typeof syncAlZoomModalWithList === "function") syncAlZoomModalWithList();
+}
+
+/* ---------- active learning zoom modal ---------- */
+var _alZoomState = {
+  open: false,
+  sampleId: null,
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  pixelated: true
+};
+
+function applyAlZoomTransform() {
+  var img = $("#alZoomImg");
+  var pctEl = $("#alZoomPct");
+  if (img) {
+    img.style.transform = "translate3d(" + _alZoomState.tx.toFixed(1) + "px, " + _alZoomState.ty.toFixed(1) + "px, 0) scale(" + _alZoomState.scale.toFixed(3) + ")";
+    img.classList.toggle("is-pixelated", !!_alZoomState.pixelated);
+  }
+  if (pctEl) pctEl.textContent = Math.round(_alZoomState.scale * 100) + "%";
+  var pixBtn = $("#alZoomPixel");
+  if (pixBtn) pixBtn.setAttribute("aria-pressed", _alZoomState.pixelated ? "true" : "false");
+}
+
+function setAlZoomScale(nextScale, resetPan) {
+  _alZoomState.scale = Math.max(1, Math.min(8, Number(nextScale) || 1));
+  if (resetPan || _alZoomState.scale <= 1.001) {
+    _alZoomState.tx = 0;
+    _alZoomState.ty = 0;
+  }
+  applyAlZoomTransform();
+}
+
+function _getAlZoomItems() {
+  return (state.al && Array.isArray(state.al.items))
+    ? state.al.items.filter(function(it) { return !!(it && it.thumb_data_uri); })
+    : [];
+}
+
+function openAlZoomModal(sampleId) {
+  var backdrop = $("#alZoomBackdrop");
+  if (!backdrop) return;
+  var items = _getAlZoomItems();
+  var idx = -1;
+  for (var i = 0; i < items.length; i++) {
+    if (String(items[i].sample_id || "") === String(sampleId || "")) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) return;
+  var it = items[idx];
+  _alZoomState.open = true;
+  _alZoomState.sampleId = String(it.sample_id || "");
+  _alZoomState.scale = 1;
+  _alZoomState.tx = 0;
+  _alZoomState.ty = 0;
+
+  var titleEl = $("#alZoomTitle");
+  var metaEl = $("#alZoomMeta");
+  var imgEl = $("#alZoomImg");
+  var posEl = $("#alZoomPos");
+  var prevBtn = $("#alZoomPrev");
+  var nextBtn = $("#alZoomNext");
+  var goodBtn = $("#alZoomGood");
+  var badBtn = $("#alZoomBad");
+
+  var rawProb = (it.prob_defeituosa != null) ? it.prob_defeituosa : it.raw_prob_defeituosa;
+  var prob = confPct(rawProb, 1);
+  var pred = String(it.predicted_label || "--").toUpperCase();
+  var rStatus = String(it.review_status || "pending").toLowerCase();
+  var hLabel = it.human_label ? String(it.human_label).toUpperCase() : null;
+  var isBusy = !!(state.al && state.al.reviewingId === _alZoomState.sampleId);
+
+  if (titleEl) {
+    titleEl.textContent = (it.module_id || "--") + " · R" + pad2((+it.row || 0) + 1) + "C" + pad2((+it.col || 0) + 1);
+  }
+  if (metaEl) {
+    metaEl.textContent = "P(def): " + prob + " · IA: " + pred +
+      (rStatus !== "pending" ? (" · Revisada: " + (hLabel || "OK")) : " · Pendente") +
+      " · " + (it.filename || "--");
+  }
+  if (imgEl) {
+    imgEl.src = it.thumb_data_uri;
+    imgEl.alt = "Recorte ampliado da célula " + _alZoomState.sampleId;
+  }
+  if (posEl) posEl.textContent = (idx + 1) + "/" + items.length;
+  if (prevBtn) prevBtn.disabled = items.length <= 1;
+  if (nextBtn) nextBtn.disabled = items.length <= 1;
+  if (goodBtn) goodBtn.disabled = isBusy;
+  if (badBtn) badBtn.disabled = isBusy;
+
+  backdrop.hidden = false;
+  applyAlZoomTransform();
+}
+
+function closeAlZoomModal() {
+  var backdrop = $("#alZoomBackdrop");
+  if (backdrop) backdrop.hidden = true;
+  _alZoomState.open = false;
+  _alZoomState.sampleId = null;
+}
+
+function stepAlZoomSample(delta) {
+  if (!_alZoomState.open) return;
+  var items = _getAlZoomItems();
+  if (!items.length) {
+    closeAlZoomModal();
+    return;
+  }
+  var idx = 0;
+  for (var i = 0; i < items.length; i++) {
+    if (String(items[i].sample_id || "") === _alZoomState.sampleId) {
+      idx = i;
+      break;
+    }
+  }
+  var nextIdx = (idx + delta + items.length) % items.length;
+  openAlZoomModal(items[nextIdx].sample_id);
+}
+
+function syncAlZoomModalWithList() {
+  if (!_alZoomState.open) return;
+  var items = _getAlZoomItems();
+  if (!items.length) {
+    closeAlZoomModal();
+    return;
+  }
+  for (var i = 0; i < items.length; i++) {
+    if (String(items[i].sample_id || "") === _alZoomState.sampleId) {
+      openAlZoomModal(_alZoomState.sampleId);
+      return;
+    }
+  }
+  // Current sample left the filtered list (e.g. pending -> reviewed); advance to first remaining item
+  openAlZoomModal(items[0].sample_id);
 }
 
 /* ---------- render: cluster topology ---------- */

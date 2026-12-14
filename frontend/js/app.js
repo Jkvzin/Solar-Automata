@@ -424,6 +424,39 @@ function initEvents() {
         }
       }
     }
+    var alZoomBg = $("#alZoomBackdrop");
+    if (alZoomBg && !alZoomBg.hidden) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (typeof closeAlZoomModal === "function") closeAlZoomModal();
+        return;
+      }
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        if (typeof setAlZoomScale === "function") setAlZoomScale((_alZoomState.scale || 1) * 1.25);
+        return;
+      }
+      if (e.key === "-") {
+        e.preventDefault();
+        if (typeof setAlZoomScale === "function") setAlZoomScale((_alZoomState.scale || 1) / 1.25);
+        return;
+      }
+      if (e.key === "0") {
+        e.preventDefault();
+        if (typeof setAlZoomScale === "function") setAlZoomScale(1, true);
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        if (typeof stepAlZoomSample === "function") stepAlZoomSample(-1);
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        if (typeof stepAlZoomSample === "function") stepAlZoomSample(1);
+        return;
+      }
+    }
     if (e.key === "Escape") {
       if (authBg && !authBg.hidden) {
         closeAuthModal();
@@ -600,6 +633,14 @@ function initEvents() {
   var alGrid = $("#alGrid");
   if (alGrid) {
     alGrid.addEventListener("click", function(e) {
+      var zoomBtn = e.target.closest("[data-al-zoom]");
+      if (zoomBtn) {
+        var zSid = zoomBtn.getAttribute("data-al-zoom");
+        if (zSid && typeof openAlZoomModal === "function") {
+          openAlZoomModal(zSid);
+        }
+        return;
+      }
       var revBtn = e.target.closest("[data-al-review]");
       if (!revBtn) return;
       var sid = revBtn.getAttribute("data-sample-id");
@@ -607,6 +648,99 @@ function initEvents() {
       if (sid && label && typeof reviewActiveLearningSample === "function") {
         reviewActiveLearningSample(sid, label);
       }
+    });
+  }
+
+  var alZoomBackdrop = $("#alZoomBackdrop");
+  if (alZoomBackdrop) {
+    alZoomBackdrop.addEventListener("click", function(e) {
+      if (e.target === alZoomBackdrop && typeof closeAlZoomModal === "function") closeAlZoomModal();
+    });
+  }
+  var alZoomClose = $("#alZoomClose");
+  if (alZoomClose) alZoomClose.addEventListener("click", function() { if (typeof closeAlZoomModal === "function") closeAlZoomModal(); });
+  var alZoomIn = $("#alZoomIn");
+  if (alZoomIn) alZoomIn.addEventListener("click", function() { if (typeof setAlZoomScale === "function") setAlZoomScale((_alZoomState.scale || 1) * 1.35); });
+  var alZoomOut = $("#alZoomOut");
+  if (alZoomOut) alZoomOut.addEventListener("click", function() { if (typeof setAlZoomScale === "function") setAlZoomScale((_alZoomState.scale || 1) / 1.35); });
+  var alZoomReset = $("#alZoomReset");
+  if (alZoomReset) alZoomReset.addEventListener("click", function() { if (typeof setAlZoomScale === "function") setAlZoomScale(1, true); });
+  var alZoomPixel = $("#alZoomPixel");
+  if (alZoomPixel) {
+    alZoomPixel.addEventListener("click", function() {
+      if (typeof _alZoomState !== "undefined") {
+        _alZoomState.pixelated = !_alZoomState.pixelated;
+        if (typeof applyAlZoomTransform === "function") applyAlZoomTransform();
+      }
+    });
+  }
+  var alZoomPrev = $("#alZoomPrev");
+  if (alZoomPrev) alZoomPrev.addEventListener("click", function() { if (typeof stepAlZoomSample === "function") stepAlZoomSample(-1); });
+  var alZoomNext = $("#alZoomNext");
+  if (alZoomNext) alZoomNext.addEventListener("click", function() { if (typeof stepAlZoomSample === "function") stepAlZoomSample(1); });
+  var alZoomGood = $("#alZoomGood");
+  if (alZoomGood) {
+    alZoomGood.addEventListener("click", function() {
+      if (typeof _alZoomState !== "undefined" && _alZoomState.sampleId && typeof reviewActiveLearningSample === "function") {
+        reviewActiveLearningSample(_alZoomState.sampleId, "boa");
+      }
+    });
+  }
+  var alZoomBad = $("#alZoomBad");
+  if (alZoomBad) {
+    alZoomBad.addEventListener("click", function() {
+      if (typeof _alZoomState !== "undefined" && _alZoomState.sampleId && typeof reviewActiveLearningSample === "function") {
+        reviewActiveLearningSample(_alZoomState.sampleId, "defeituosa");
+      }
+    });
+  }
+
+  var alZoomStage = $("#alZoomStage");
+  if (alZoomStage) {
+    var _alDragging = false;
+    var _alStartX = 0;
+    var _alStartY = 0;
+    var _alOrigTx = 0;
+    var _alOrigTy = 0;
+
+    alZoomStage.addEventListener("wheel", function(e) {
+      e.preventDefault();
+      if (typeof setAlZoomScale !== "function" || typeof _alZoomState === "undefined") return;
+      var factor = e.deltaY < 0 ? 1.2 : (1 / 1.2);
+      setAlZoomScale((_alZoomState.scale || 1) * factor);
+    }, { passive: false });
+
+    alZoomStage.addEventListener("dblclick", function() {
+      if (typeof setAlZoomScale !== "function" || typeof _alZoomState === "undefined") return;
+      if ((_alZoomState.scale || 1) > 1.2) {
+        setAlZoomScale(1, true);
+      } else {
+        setAlZoomScale(3, true);
+      }
+    });
+
+    alZoomStage.addEventListener("mousedown", function(e) {
+      if (e.button !== 0 || typeof _alZoomState === "undefined" || _alZoomState.scale <= 1.001) return;
+      _alDragging = true;
+      _alStartX = e.clientX;
+      _alStartY = e.clientY;
+      _alOrigTx = _alZoomState.tx;
+      _alOrigTy = _alZoomState.ty;
+      alZoomStage.classList.add("is-dragging");
+      e.preventDefault();
+    });
+
+    window.addEventListener("mousemove", function(e) {
+      if (!_alDragging || typeof _alZoomState === "undefined") return;
+      _alZoomState.tx = _alOrigTx + (e.clientX - _alStartX);
+      _alZoomState.ty = _alOrigTy + (e.clientY - _alStartY);
+      if (typeof applyAlZoomTransform === "function") applyAlZoomTransform();
+    });
+
+    window.addEventListener("mouseup", function() {
+      if (!_alDragging) return;
+      _alDragging = false;
+      alZoomStage.classList.remove("is-dragging");
     });
   }
 
