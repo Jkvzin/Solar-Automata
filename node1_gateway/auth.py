@@ -136,6 +136,7 @@ _OAUTH_PLACEHOLDER_CLIENT_IDS = frozenset({
 DEFAULT_OPERATOR_EMAIL = (os.getenv("DEFAULT_OPERATOR_EMAIL") or "").strip() or "operador@luminapv.local"
 DEFAULT_OPERATOR_PASSWORD = (os.getenv("DEFAULT_OPERATOR_PASSWORD") or "").strip() or "LuminaPV@2026"
 DEFAULT_OPERATOR_NAME = (os.getenv("DEFAULT_OPERATOR_NAME") or "").strip() or "Operador Chefe LuminaPV"
+DEFAULT_ENGINEER_EMAILS = "joaovictorbc1457wpp@gmail.com"
 
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 ALLOWED_ROLES = {"user", "operator", "engineer", "auditor", "admin", "viewer"}
@@ -200,6 +201,25 @@ def get_role_scopes(role: Optional[str]) -> Set[str]:
     """Resolves the canonical set of RBAC scopes granted to a given role."""
     norm = (role or "operator").strip().lower()
     return set(ROLE_SCOPES.get(norm, ROLE_SCOPES["operator"]))
+
+
+def _get_configured_engineer_emails() -> Set[str]:
+    """Returns normalized emails configured to automatically hold the 'engineer' role."""
+    raw = os.getenv("AUTH_ENGINEER_EMAILS")
+    if raw is None:
+        raw = DEFAULT_ENGINEER_EMAILS
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def _resolve_role_for_email(email: Optional[str], current_role: Optional[str]) -> str:
+    """Upgrades configured engineer emails to 'engineer' without downgrading 'admin' accounts."""
+    role_norm = (current_role or "operator").strip().lower()
+    if role_norm not in ALLOWED_ROLES:
+        role_norm = "operator"
+    email_norm = (email or "").strip().lower()
+    if email_norm and role_norm != "admin" and email_norm in _get_configured_engineer_emails():
+        return "engineer"
+    return role_norm
 
 
 # -----------------------------------------------------------------------------
@@ -759,10 +779,12 @@ class UserRepository(ABC):
                             f"('{by_new_email.auth_provider}')."
                         ),
                     )
+            resolved_role = _resolve_role_for_email(email_norm, existing.role)
             updated = existing.model_copy(
                 update={
                     "email": email_norm,
                     "name": name or existing.name,
+                    "role": resolved_role,
                     "auth_provider": prov,
                     "oauth_sub": oauth_sub or existing.oauth_sub,
                     "avatar_url": clean_avatar if clean_avatar is not None else existing.avatar_url,
@@ -776,6 +798,7 @@ class UserRepository(ABC):
         role_norm = (role or "operator").strip().lower()
         if role_norm not in ALLOWED_ROLES or role_norm == "admin":
             role_norm = "operator"
+        role_norm = _resolve_role_for_email(email_norm, role_norm)
 
         new_user = UserRecord(
             user_id=f"usr-{uuid.uuid4().hex[:12]}",
@@ -1200,6 +1223,13 @@ async def get_current_user(
             detail="Operador não encontrado ou conta desativada.",
             headers={"WWW-Authenticate": "Bearer"}
         )
+    resolved_role = _resolve_role_for_email(user.email, user.role)
+    if resolved_role != user.role:
+        user = user.model_copy(update={"role": resolved_role})
+        try:
+            user = await repo.update_user(user)
+        except Exception as exc:
+            logger.debug(f"Falha não-fatal ao persistir role '{resolved_role}' para '{user.email}': {exc}")
     return user
 
 
@@ -1357,6 +1387,8 @@ async def register_operator(
             detail=f"O e-mail '{email_norm}' já está cadastrado no sistema."
         )
 
+    role_norm = _resolve_role_for_email(email_norm, role_norm)
+
     now_iso = datetime.now(timezone.utc).isoformat()
     new_user = UserRecord(
         user_id=f"usr-{uuid.uuid4().hex[:12]}",
@@ -1428,6 +1460,7 @@ async def login_operator(
 
     now_iso = datetime.now(timezone.utc).isoformat()
     user.last_login_at = now_iso
+    user.role = _resolve_role_for_email(user.email, user.role)
     updated = await repo.update_user(user)
 
     token, expires_in, expires_at, _ = create_access_token(updated)

@@ -287,6 +287,8 @@ class WorkerServiceRegistry:
         while True:
             try:
                 await self.register_heartbeat()
+                if "replicator" in globals() and replicator is not None:
+                    await replicator.sync_model_cache()
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -334,6 +336,123 @@ class DistributedResultReplicator:
         self.replication_strategy: str = "primary-backup"
         self.cache_hits: int = 0
         self.cache_misses: int = 0
+        self.cache_invalidations: int = 0
+        self._active_model_sha256: Optional[str] = None
+
+    async def sync_model_cache(self, force: bool = False) -> Dict[str, Any]:
+        """
+        Detecta atualização dos pesos do modelo (best.pt / cv_engine / threshold) e
+        invalida/atualiza proativamente a cache local (LRUReplicaStore) e distribuída
+        (Redis), sincronizando MODEL_HASH_KEY para evitar inferências obsoletas.
+        """
+        current_hash = get_model_sha256()
+        client = self.registry.redis_client
+
+        remote_hash: Optional[str] = None
+        if client is not None:
+            try:
+                raw_remote = await client.get(MODEL_HASH_KEY)
+                if raw_remote:
+                    remote_hash = (
+                        raw_remote.decode("utf-8")
+                        if isinstance(raw_remote, (bytes, bytearray))
+                        else str(raw_remote)
+                    )
+            except Exception:
+                remote_hash = None
+
+        local_changed = (
+            self._active_model_sha256 is not None
+            and self._active_model_sha256 != current_hash
+        )
+        remote_changed = bool(remote_hash and remote_hash != current_hash)
+        has_stale_local = any(
+            isinstance(v, dict)
+            and bool(v.get("model_sha256"))
+            and v.get("model_sha256") != current_hash
+            for v in list(_LOCAL_REPLICA_STORE.values())
+        )
+
+        purged_local = 0
+        purged_redis = 0
+        updated = bool(force or local_changed or remote_changed or has_stale_local)
+
+        if updated:
+            stale_local_keys = [
+                k for k, v in list(_LOCAL_REPLICA_STORE.items())
+                if force
+                or (
+                    isinstance(v, dict)
+                    and bool(v.get("model_sha256"))
+                    and v.get("model_sha256") != current_hash
+                )
+            ]
+            for k in stale_local_keys:
+                if _LOCAL_REPLICA_STORE.pop(k, None) is not None:
+                    purged_local += 1
+
+            if client is not None:
+                try:
+                    raw_members = await client.smembers(REPLICA_INDEX_KEY) or []
+                    for raw_m in raw_members:
+                        member = (
+                            raw_m.decode("utf-8")
+                            if isinstance(raw_m, (bytes, bytearray))
+                            else str(raw_m)
+                        )
+                        candidate_keys = [
+                            f"{REPLICA_KEY_PREFIX}:{member}",
+                            f"{REPLICA_KEY_PREFIX}:{member}:yolo=1",
+                            f"{REPLICA_KEY_PREFIX}:{member}:yolo=0",
+                        ]
+                        remaining_valid = 0
+                        for rkey in candidate_keys:
+                            raw_val = await client.get(rkey)
+                            if not raw_val:
+                                continue
+                            val_str = (
+                                raw_val.decode("utf-8")
+                                if isinstance(raw_val, (bytes, bytearray))
+                                else str(raw_val)
+                            )
+                            is_stale = force
+                            if not is_stale:
+                                try:
+                                    parsed = json.loads(val_str)
+                                    cached_h = parsed.get("model_sha256") if isinstance(parsed, dict) else None
+                                    if cached_h and cached_h != current_hash:
+                                        is_stale = True
+                                except Exception:
+                                    is_stale = True
+                            if is_stale:
+                                await client.delete(rkey)
+                                purged_redis += 1
+                            else:
+                                remaining_valid += 1
+                        if remaining_valid == 0:
+                            await client.srem(REPLICA_INDEX_KEY, member)
+                    await client.set(MODEL_HASH_KEY, current_hash)
+                except Exception as exc:
+                    logger.debug(f"Falha ao sincronizar cache Redis após atualização do modelo: {exc}")
+
+            self.cache_invalidations += (purged_local + purged_redis)
+            logger.info(
+                f"Modelo atualizado detectado (hash={current_hash[:12]}): "
+                f"cache sincronizada (removidos local={purged_local}, redis={purged_redis})."
+            )
+        elif client is not None and remote_hash is None:
+            try:
+                await client.set(MODEL_HASH_KEY, current_hash)
+            except Exception:
+                pass
+
+        self._active_model_sha256 = current_hash
+        return {
+            "model_sha256": current_hash,
+            "updated": updated,
+            "purged_local": purged_local,
+            "purged_redis": purged_redis,
+        }
 
     async def replicate_result(self, result: ModuleResult, use_yolo: bool = True) -> ModuleResult:
         """
@@ -389,6 +508,7 @@ class DistributedResultReplicator:
         content_sha256 = hashlib.sha256(image_bytes).hexdigest()
         content_key = f"{content_sha256}:yolo={int(use_yolo)}"
         redis_key = f"{REPLICA_KEY_PREFIX}:{content_key}"
+        await self.sync_model_cache()
         current_model_hash = get_model_sha256()
 
         raw_data: Optional[Dict[str, Any]] = None
@@ -422,6 +542,17 @@ class DistributedResultReplicator:
                 f"Invalidando cache para '{filename}': hash do modelo mudou "
                 f"({cached_model_hash[:8]} != {current_model_hash[:8]})"
             )
+            _LOCAL_REPLICA_STORE.pop(content_key, None)
+            if use_yolo:
+                _LOCAL_REPLICA_STORE.pop(content_sha256, None)
+            if client is not None:
+                try:
+                    await client.delete(redis_key)
+                    if use_yolo:
+                        await client.delete(f"{REPLICA_KEY_PREFIX}:{content_sha256}")
+                except Exception:
+                    pass
+            self.cache_invalidations += 1
             self.cache_misses += 1
             return None
 
@@ -893,6 +1024,7 @@ ring_buffer_handler.set_redis_provider(lambda: registry.redis_client)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await registry.start()
+    await replicator.sync_model_cache()
     await election_manager.start()
     await task_consumer.start()
     yield

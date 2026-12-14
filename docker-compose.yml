@@ -168,6 +168,7 @@ services:
       - MAX_TASK_RETRIES=${MAX_TASK_RETRIES:-3}
       - SEED_DEFAULT_OPERATOR=${SEED_DEFAULT_OPERATOR:-}
       - DEFAULT_OPERATOR_PASSWORD=${DEFAULT_OPERATOR_PASSWORD:-}
+      - AUTH_ENGINEER_EMAILS=${AUTH_ENGINEER_EMAILS:-joaovictorbc1457wpp@gmail.com}
       - PYTHONUNBUFFERED=1
     volumes:
       - ./node1_gateway/main.py:/app/main.py

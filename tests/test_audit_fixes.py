@@ -437,6 +437,189 @@ class TestAuditFixes(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_configured_engineer_email_promoted_for_active_learning_while_rbac_holds(self) -> None:
+        from datetime import datetime, timezone
+        from node1_gateway import auth as auth_module
+        from node1_gateway import main as gateway_module
+        from node1_gateway.auth import InMemoryUserRepository, UserRecord, create_access_token, hash_password
+        from fastapi.testclient import TestClient
+
+        repo = InMemoryUserRepository(seed_default=True)
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # Simulate an existing account created previously as 'operator' (e.g. via OAuth)
+        existing_user = UserRecord(
+            user_id="usr-joao-engineer-01",
+            email="joaovictorbc1457wpp@gmail.com",
+            name="João Victor",
+            password_hash=hash_password("EngineerPass#2026"),
+            role="operator",
+            auth_provider="google",
+            oauth_sub="google-sub-123",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        other_operator = UserRecord(
+            user_id="usr-other-op-01",
+            email="other.operator@luminapv.local",
+            name="Other Operator",
+            password_hash=hash_password("OtherPass#2026"),
+            role="operator",
+            auth_provider="local",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        asyncio.run(repo.create_user(existing_user))
+        asyncio.run(repo.create_user(other_operator))
+
+        # Verify OAuth reconciliation promotes to 'engineer'
+        reconciled = asyncio.run(
+            repo.get_or_create_oauth_user(
+                provider="google",
+                oauth_sub="google-sub-123",
+                email="joaovictorbc1457wpp@gmail.com",
+                name="João Victor",
+                role="operator",
+            )
+        )
+        self.assertEqual(reconciled.role, "engineer")
+
+        # Reset back to operator to prove even an already-issued token gets promoted on request
+        asyncio.run(repo.update_user(existing_user))
+        joao_tok, _, _, _ = create_access_token(existing_user)
+        other_tok, _, _, _ = create_access_token(other_operator)
+
+        orig_override = gateway_module.app.dependency_overrides.get(auth_module.get_user_repository)
+        gateway_module.app.dependency_overrides[auth_module.get_user_repository] = lambda: repo
+        try:
+            client = TestClient(gateway_module.app)
+            me_resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {joao_tok}"})
+            self.assertEqual(me_resp.status_code, 200)
+            self.assertEqual(me_resp.json()["role"], "engineer")
+            self.assertIn("ai:curate", me_resp.json()["scopes"])
+
+            al_ok = client.get(
+                "/api/v1/ai/active-learning/queue",
+                headers={"Authorization": f"Bearer {joao_tok}"},
+            )
+            self.assertEqual(al_ok.status_code, 200)
+
+            al_forbidden = client.get(
+                "/api/v1/ai/active-learning/queue",
+                headers={"Authorization": f"Bearer {other_tok}"},
+            )
+            self.assertEqual(al_forbidden.status_code, 403)
+        finally:
+            if orig_override is None:
+                gateway_module.app.dependency_overrides.pop(auth_module.get_user_repository, None)
+            else:
+                gateway_module.app.dependency_overrides[auth_module.get_user_repository] = orig_override
+
+    def test_model_file_update_reloads_hash_weights_and_purges_stale_cache(self) -> None:
+        import hashlib
+        import os
+        from unittest.mock import patch
+        from node2_worker import cv_engine as cv_mod
+        from node2_worker import main as worker_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_file = Path(tmp) / "best.pt"
+            model_file.write_bytes(b"fake-yolo-weights-v1")
+
+            orig_clf = cv_mod._YOLO_CLASSIFIER
+            orig_sig = cv_mod._YOLO_CLASSIFIER_SIGNATURE
+            orig_sha_cache = dict(cv_mod._MODEL_SHA256_CACHE)
+            orig_redis = worker_mod.registry.redis_client
+            orig_active_hash = worker_mod.replicator._active_model_sha256
+
+            fake_redis = FakeCoordinatorRedis()
+            worker_mod.registry.redis_client = fake_redis
+            worker_mod._LOCAL_REPLICA_STORE.clear()
+            cv_mod._YOLO_CLASSIFIER = None
+            cv_mod._YOLO_CLASSIFIER_SIGNATURE = None
+            cv_mod._MODEL_SHA256_CACHE.clear()
+
+            try:
+                with patch.dict(os.environ, {"MODEL_PATH": str(model_file)}, clear=False):
+                    h1 = cv_mod.get_model_sha256()
+                    load_calls = []
+
+                    def _fake_yolo(path: str):
+                        load_calls.append(path)
+                        return {"loaded_path": path, "ver": len(load_calls)}
+
+                    with patch.object(cv_mod, "YOLO", side_effect=_fake_yolo):
+                        m1 = cv_mod.get_yolo_classifier()
+                        m1_again = cv_mod.get_yolo_classifier()
+                        self.assertIs(m1, m1_again)
+                        self.assertEqual(len(load_calls), 1)
+
+                        # Seed local + Redis cache with v1 model hash
+                        img_bytes = b"panel-bytes-for-cache-test"
+                        img_sha = hashlib.sha256(img_bytes).hexdigest()
+                        stale_payload = {
+                            "module_id": "MOD-CACHE-1",
+                            "filename": "p1.png",
+                            "status": "PASS",
+                            "rows": 6,
+                            "cols": 10,
+                            "total_cells": 60,
+                            "defective_cells_count": 0,
+                            "module_damage_percentage": 0.0,
+                            "model_sha256": h1,
+                            "content_sha256": img_sha,
+                            "cells": [],
+                        }
+                        worker_mod._LOCAL_REPLICA_STORE[f"{img_sha}:yolo=1"] = dict(stale_payload)
+                        worker_mod._LOCAL_REPLICA_STORE[img_sha] = dict(stale_payload)
+
+                        async def _seed_and_sync():
+                            await fake_redis.set(worker_mod.MODEL_HASH_KEY, h1)
+                            await fake_redis.set(
+                                f"{worker_mod.REPLICA_KEY_PREFIX}:{img_sha}:yolo=1",
+                                json.dumps(stale_payload),
+                            )
+                            await fake_redis.set(
+                                f"{worker_mod.REPLICA_KEY_PREFIX}:{img_sha}",
+                                json.dumps(stale_payload),
+                            )
+                            await fake_redis.sadd(worker_mod.REPLICA_INDEX_KEY, img_sha)
+                            worker_mod.replicator._active_model_sha256 = h1
+
+                            # Now update best.pt on disk (different content + size + mtime)
+                            model_file.write_bytes(b"fake-yolo-weights-v2-retrained-longer")
+                            h2 = cv_mod.get_model_sha256()
+                            self.assertNotEqual(h1, h2)
+
+                            # Hot-reload weights automatically
+                            m2 = cv_mod.get_yolo_classifier()
+                            self.assertIsNot(m2, m1)
+                            self.assertEqual(len(load_calls), 2)
+
+                            # Cache lookup triggers proactive cache invalidation & Redis MODEL_HASH_KEY update
+                            cached = await worker_mod.replicator.get_cached_result(
+                                img_bytes, filename="p1.png", use_yolo=True
+                            )
+                            self.assertIsNone(cached)
+                            self.assertNotIn(f"{img_sha}:yolo=1", worker_mod._LOCAL_REPLICA_STORE)
+                            self.assertIsNone(
+                                await fake_redis.get(f"{worker_mod.REPLICA_KEY_PREFIX}:{img_sha}:yolo=1")
+                            )
+                            self.assertEqual(await fake_redis.get(worker_mod.MODEL_HASH_KEY), h2)
+                            self.assertEqual(await fake_redis.smembers(worker_mod.REPLICA_INDEX_KEY), set())
+
+                        asyncio.run(_seed_and_sync())
+            finally:
+                cv_mod._YOLO_CLASSIFIER = orig_clf
+                cv_mod._YOLO_CLASSIFIER_SIGNATURE = orig_sig
+                cv_mod._MODEL_SHA256_CACHE.clear()
+                cv_mod._MODEL_SHA256_CACHE.update(orig_sha_cache)
+                worker_mod.registry.redis_client = orig_redis
+                worker_mod.replicator._active_model_sha256 = orig_active_hash
+                worker_mod._LOCAL_REPLICA_STORE.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

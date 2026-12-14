@@ -1439,8 +1439,18 @@ def inspect_cell_region(
 DEFAULT_YOLO_DEFECT_THRESHOLD = 0.68
 _DEFECTIVE_CLASS_LABELS = frozenset({"defeituosa", "defeito", "defect", "defective"})
 _YOLO_CLASSIFIER: Optional[YOLO] = None
+_YOLO_CLASSIFIER_SIGNATURE: Optional[Tuple[str, int, int]] = None
 _YOLO_LOCK = threading.RLock()
-_MODEL_SHA256_CACHE: Dict[Tuple[str, float], str] = {}
+_MODEL_SHA256_CACHE: Dict[Tuple[str, int, int, int, int, float], str] = {}
+
+
+def _file_stat_signature(path: Union[str, Path]) -> Tuple[int, int]:
+    """Returns (mtime_ns, size_bytes) for fast on-disk change detection."""
+    try:
+        st = os.stat(path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
 
 
 def get_yolo_defect_threshold(override: Optional[float] = None) -> float:
@@ -1514,13 +1524,17 @@ def get_model_sha256(weights_path: Optional[str] = None) -> str:
     Calcula e mantém em cache o hash SHA-256 combinado do arquivo de pesos 'best.pt',
     da revisão do motor de visão computacional ('cv_engine.py') e dos parâmetros de
     calibração (threshold/letterbox/consistência espacial) para invalidação automática
-    de cache distribuído no Redis.
+    de cache distribuído no Redis. Recalcula automaticamente quando 'best.pt' ou
+    'cv_engine.py' são modificados em disco (mtime_ns / tamanho).
     """
     threshold = round(get_yolo_defect_threshold(), 4)
 
     try:
         path = resolve_model_path(weights_path)
-        cache_key = (path, threshold)
+        model_mtime_ns, model_size = _file_stat_signature(path)
+        engine_path = Path(__file__).resolve()
+        engine_mtime_ns, engine_size = _file_stat_signature(engine_path)
+        cache_key = (path, model_mtime_ns, model_size, engine_mtime_ns, engine_size, threshold)
         if weights_path is None and cache_key in _MODEL_SHA256_CACHE:
             return _MODEL_SHA256_CACHE[cache_key]
 
@@ -1531,7 +1545,7 @@ def get_model_sha256(weights_path: Optional[str] = None) -> str:
         # Inclui o código do pipeline CV e parâmetros ativos de calibração para invalidar
         # automaticamente caches Redis antigos quando pesos ou calibração mudarem.
         try:
-            sha.update(Path(__file__).resolve().read_bytes())
+            sha.update(engine_path.read_bytes())
         except Exception:
             pass
         sha.update(
@@ -1539,6 +1553,7 @@ def get_model_sha256(weights_path: Optional[str] = None) -> str:
         )
         digest = sha.hexdigest()
         if weights_path is None:
+            _MODEL_SHA256_CACHE.clear()
             _MODEL_SHA256_CACHE[cache_key] = digest
         return digest
     except Exception as exc:
@@ -1549,18 +1564,29 @@ def get_model_sha256(weights_path: Optional[str] = None) -> str:
 def get_yolo_classifier(weights_path: Optional[str] = None) -> YOLO:
     """
     Carrega e mantém em cache o modelo YOLOv8-cls (best.pt) de forma thread-safe.
-    Busca no caminho explícito, variável de ambiente MODEL_PATH ou diretórios padrão.
+    Detecta automaticamente atualizações do arquivo de pesos em disco (hot-reload)
+    via assinatura (caminho, mtime_ns, tamanho).
     """
-    global _YOLO_CLASSIFIER
-    if _YOLO_CLASSIFIER is not None and weights_path is None:
+    global _YOLO_CLASSIFIER, _YOLO_CLASSIFIER_SIGNATURE
+    target_path = resolve_model_path(weights_path)
+    mtime_ns, file_size = _file_stat_signature(target_path)
+    sig = (str(Path(target_path).resolve()), mtime_ns, file_size)
+
+    if _YOLO_CLASSIFIER is not None and weights_path is None and _YOLO_CLASSIFIER_SIGNATURE == sig:
         return _YOLO_CLASSIFIER
 
     with _YOLO_LOCK:
-        if _YOLO_CLASSIFIER is not None and weights_path is None:
-            return _YOLO_CLASSIFIER
         target_path = resolve_model_path(weights_path)
-        logger.info(f"Carregando modelo YOLOv8-cls a partir de: {target_path}")
+        mtime_ns, file_size = _file_stat_signature(target_path)
+        sig = (str(Path(target_path).resolve()), mtime_ns, file_size)
+        if _YOLO_CLASSIFIER is not None and weights_path is None and _YOLO_CLASSIFIER_SIGNATURE == sig:
+            return _YOLO_CLASSIFIER
+        if _YOLO_CLASSIFIER is not None and _YOLO_CLASSIFIER_SIGNATURE != sig:
+            logger.info(f"Atualização do modelo YOLOv8-cls detectada em disco; recarregando pesos de: {target_path}")
+        else:
+            logger.info(f"Carregando modelo YOLOv8-cls a partir de: {target_path}")
         _YOLO_CLASSIFIER = YOLO(target_path)
+        _YOLO_CLASSIFIER_SIGNATURE = sig
         return _YOLO_CLASSIFIER
 
 
