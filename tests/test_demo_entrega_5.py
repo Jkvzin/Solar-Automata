@@ -31,7 +31,7 @@ class TestDelivery5Demo(unittest.TestCase):
         self.pack_dir = ROOT_DIR / "fixtures" / "demo_sample_pack"
         self.manifest_path = self.pack_dir / "manifest.json"
         self.demo_script = ROOT_DIR / "scripts" / "demo_entrega_5.py"
-        self.runbook_doc = ROOT_DIR / "docs" / "roteiro_demonstracao_entrega_5.md"
+        self.runbook_doc = ROOT_DIR / "docs" / "02-roteiro-demonstracao-final.md"
 
     def test_sample_pack_and_runbook_files_exist(self):
         self.assertTrue(self.runbook_doc.is_file(), "Delivery 5 runbook markdown missing.")

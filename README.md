@@ -28,7 +28,6 @@ Combining a TLS reverse proxy, an asynchronous API gateway with OAuth 2.0/RBAC/A
 - [Automated Testing & Verification](#6-automated-testing--verification)
 - [Industrial Frontend Console (LuminaPV)](#7-industrial-frontend-console-luminapv)
 - [Google Cloud Run Deployment](#8-google-cloud-run-deployment)
-- [Google Cloud Run Deployment](#8-google-cloud-run-deployment)
 - [AWS & OAuth 2.0 Deployment (Google / GitHub)](#81-aws--oauth-20-deployment-google--github)
 - [Distributed Systems Architecture (Entregas 3, 4 & 5)](#9-distributed-systems-architecture-entregas-3-4--5)
 - [EL Hardware & Inspection Principles](#10-el-hardware--inspection-principles)
@@ -157,7 +156,7 @@ The orchestrator aggregates module results into industrial metrics:
 ```text
 Solar-Automata/
 ├── .github/workflows/
-│   └── ci.yml                         # GitHub Actions CI consolidation (100/100 unittest suite)
+│   └── ci.yml                         # GitHub Actions CI consolidation (126/126 unittest suite)
 ├── deploy/tls/                        # TLS 1.2/1.3 Nginx reverse proxy & dev cert generators
 │   ├── Dockerfile
 │   ├── entrypoint.sh
@@ -202,11 +201,15 @@ Solar-Automata/
 │   ├── requirements.txt               # Worker dependencies (opencv, scipy, ultralytics, torch, redis)
 │   └── Dockerfile                     # Production container spec (Debian + GL/X11 libs)
 │
-├── docs/                              # Technical Reports, Runbooks & Calibration
-│   ├── entrega_3_relatorio.md         # Delivery 3 Distributed Systems Report & Runbook
-│   ├── entrega_5_relatorio_final.md   # Delivery 5 Final Architecture, AI Calibration & Consolidated Report
-│   ├── roteiro_demonstracao_entrega_5.md # Delivery 5 reproducible demo & failover runbook
-│   └── yolo_threshold_calibration.md  # Precision-Recall / FPR threshold calibration curve on datasets/amostra
+├── docs/                              # Centralized Technical Documentation & Delivery Reports
+│   ├── README.md                      # Documentation index
+│   ├── 01-relatorio-tecnico-final.md  # Delivery 5 Final Architecture, AI Calibration & Consolidated Report
+│   ├── 02-roteiro-demonstracao-final.md # Delivery 5 reproducible demo & failover runbook
+│   ├── 03-calibracao-modelo-yolo.md   # Precision-Recall / FPR threshold calibration curve on datasets/amostra
+│   ├── 04-relatorio-entrega-4.md      # Dedicated Delivery 4 Report (Fault Tolerance, Security & Monitoring)
+│   ├── 05-relatorio-entrega-3.md      # Delivery 3 Distributed Systems Report & Runbook
+│   ├── 06-guia-implantacao-gcp.md     # Complete Google Cloud Run deployment manual
+│   └── 07-especificacao-design-ui.md  # UI tokens & industrial design system specifications
 │
 ├── scripts/
 │   └── demo_entrega_5.py              # Automated Delivery 5 demo & failover orchestration CLI
@@ -233,10 +236,7 @@ Solar-Automata/
 │
 ├── test_panel.py                      # Standalone CLI end-to-end panel diagnostic script
 ├── docker-compose.yml                 # Multi-container stack (Redis + 2 Workers + Gateway + TLS Proxy)
-├── DEPLOYMENT_GCP.md                  # Complete Google Cloud Run deployment manual
-├── brand-spec.md                      # UI tokens & industrial design system specifications
 ├── luminapv-el-console.html           # Legacy monolithic workstation (maintained for parity)
-├── README_ENTREGA_4.md                # Dedicated Delivery 4 README (Fault Tolerance, Security & Monitoring)
 └── README.md                          # Project documentation
 ```
 
@@ -279,7 +279,7 @@ When accessing **[http://localhost:8080/](http://localhost:8080/)** (or **[https
 - **Password:** `LuminaPV@2026`
 - **Role:** `admin` (`Operador Chefe LuminaPV`)
 
-> For a reproducible guided demonstration with failover simulation and curated EL fixtures, see **[docs/roteiro_demonstracao_entrega_5.md](docs/roteiro_demonstracao_entrega_5.md)** (`python scripts/demo_entrega_5.py --no-docker`).
+> For a reproducible guided demonstration with failover simulation and curated EL fixtures, see **[docs/02-roteiro-demonstracao-final.md](docs/02-roteiro-demonstracao-final.md)** (`python scripts/demo_entrega_5.py --no-docker`).
 
 To shut down the cluster:
 ```bash
@@ -433,7 +433,7 @@ python -m unittest discover -s tests -v
 
 ## 7. Industrial Frontend Console (LuminaPV)
 
-The frontend is built according to the **VS Code Dark Technical** industrial design specification (`brand-spec.md`):
+The frontend is built according to the **VS Code Dark Technical** industrial design specification ([docs/07-especificacao-design-ui.md](docs/07-especificacao-design-ui.md)):
 
 | Characteristic | Specification |
 |---|---|
@@ -450,7 +450,7 @@ The frontend is built according to the **VS Code Dark Technical** industrial des
 ## 8. Google Cloud Run Deployment
 
 Solar-Automata is fully containerized and production-ready for deployment on **Google Cloud Run**. Detailed step-by-step CLI commands, Work Queue (`REDIS_URL` / AWS SQS/S3) setup, production security key requirements (`>= 32` chars), IAM configuration, and authenticated smoke tests are available in:
-📄 **[DEPLOYMENT_GCP.md](DEPLOYMENT_GCP.md)**
+📄 **[docs/06-guia-implantacao-gcp.md](docs/06-guia-implantacao-gcp.md)**
 
 ---
 
@@ -482,7 +482,7 @@ Copy `.env.example` to `.env` before running `docker compose up -d` or deploying
 
 ## 9. Distributed Systems Architecture (Entregas 3, 4 & 5)
 
-> 📄 **Documentação Oficial:** Consulte **[README_ENTREGA_4.md](README_ENTREGA_4.md)** (README dedicado à Entrega 4: Tolerância a Falhas, Segurança e Monitoramento), **[docs/entrega_5_relatorio_final.md](docs/entrega_5_relatorio_final.md)** (Relatório Técnico Final Consolidado das Entregas 4 e 5 com métricas reais pós-merge), **[docs/roteiro_demonstracao_entrega_5.md](docs/roteiro_demonstracao_entrega_5.md)** (roteiro reproduzível de demonstração e failover), **[docs/yolo_threshold_calibration.md](docs/yolo_threshold_calibration.md)** (curva Precision-Recall) e **[docs/entrega_3_relatorio.md](docs/entrega_3_relatorio.md)** (pilares da Entrega 3).
+> 📄 **Documentação Oficial ([docs/README.md](docs/README.md)):** Consulte **[docs/01-relatorio-tecnico-final.md](docs/01-relatorio-tecnico-final.md)** (Relatório Técnico Final Consolidado com arquitetura, métricas reais e testes), **[docs/02-roteiro-demonstracao-final.md](docs/02-roteiro-demonstracao-final.md)** (roteiro reproduzível de demonstração e failover), **[docs/03-calibracao-modelo-yolo.md](docs/03-calibracao-modelo-yolo.md)** (curva Precision-Recall), **[docs/04-relatorio-entrega-4.md](docs/04-relatorio-entrega-4.md)** (Entrega 4: Tolerância a Falhas, Segurança e Monitoramento) e **[docs/05-relatorio-entrega-3.md](docs/05-relatorio-entrega-3.md)** (pilares da Entrega 3).
 
 ### 9.1. Esquema de Nomeação e Descoberta de Serviços (Naming & Service Discovery)
 O cluster utiliza um esquema híbrido composto por **DNS estruturado na rede interna Docker** (`*.luminapv.local`) e **Catálogo Dinâmico com Auto-Registro via Heartbeat**:

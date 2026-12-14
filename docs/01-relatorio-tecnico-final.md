@@ -2,7 +2,7 @@
 
 **Repositório:** `https://github.com/Jkvzin/Solar-Automata`  
 **Plataforma:** **LuminaPV** — Inspeção Óptica Automatizada de Módulos Fotovoltaicos por Eletroluminescência (EL)  
-**Consolidação:** Entregas 3, 4 e 5 (`main` consolidada após merge das PRs `#37`, `#38`, `#40`, `#41`, `#42`, `#43`, `#44` e `#45`)
+**Consolidação:** Entregas 3, 4 e 5 (`main` consolidada após merge das PRs `#37`–`#45` e `#57`–`#65`)
 
 ---
 
@@ -10,7 +10,7 @@
 
 A plataforma **Solar-Automata (LuminaPV)** automatiza o controle de qualidade industrial de módulos fotovoltaicos por imagens de Eletroluminescência (EL), integrando um proxy reverso TLS (`luminapv-tls-proxy`), um gateway assíncrono de orquestração (`node1_gateway`), um cluster de *workers* de Visão Computacional (`node2_worker` com `OpenCV`, `SciPy` e `YOLOv8-cls`), barramento de estado em **Redis** (`state.luminapv.local`), mensageria e armazenamento na **AWS (SQS/S3)** e o console técnico **LuminaPV Console** (`frontend/`).
 
-Após a consolidação da **Entrega 3** ([docs/entrega_3_relatorio.md](entrega_3_relatorio.md)), o sistema evoluiu nas **Entregas 4 e 5** para uma arquitetura orientada a filas confiáveis (*Reliable Work Queue* via `LMOVE` + *Competing Consumers* + *Orphan Task Reaper* + DLQ), segurança ponta a ponta (OAuth 2.0, TLS/HTTPS, criptografia em repouso `AES-256-GCM` + `SSE-S3`, `X-Internal-Service-Token` e RBAC com proteção anti-IDOR), observabilidade distribuída (`X-Correlation-ID`, logs estruturados JSON e métricas Prometheus/JSON) e um motor de IA calibrado com padronização *letterbox* `224x224`, filtro espacial 2-passos `6x24` e ciclo contínuo de **Active Learning (*Human-in-the-Loop*)**.
+Após a consolidação da **Entrega 3** ([docs/05-relatorio-entrega-3.md](05-relatorio-entrega-3.md)), o sistema evoluiu nas **Entregas 4 e 5** para uma arquitetura orientada a filas confiáveis (*Reliable Work Queue* via `LMOVE` + *Competing Consumers* + *Orphan Task Reaper* + DLQ), segurança ponta a ponta (OAuth 2.0, TLS/HTTPS, criptografia em repouso `AES-256-GCM` + `SSE-S3`, `X-Internal-Service-Token` e RBAC com proteção anti-IDOR), observabilidade distribuída (`X-Correlation-ID`, logs estruturados JSON e métricas Prometheus/JSON) e um motor de IA calibrado com padronização *letterbox* `224x224`, filtro espacial 2-passos `6x24` e ciclo contínuo de **Active Learning (*Human-in-the-Loop*)**.
 
 ### 1.1. Diagrama de Topologia Distribuída Consolidada (Mermaid)
 
@@ -195,7 +195,7 @@ Antes da Issue `#28`, os recortes de células eram enviados ao `YOLOv8-cls` sofr
 - `get_yolo_defect_threshold()` valida valores finitos (`math.isfinite`, protegendo contra `NaN`/`inf`) com clamp seguro em `[0.05, 0.99]` e padrão calibrado **`0.68`** (configurável via `YOLO_DEFECT_THRESHOLD`).
 - As funções `classify_cell_yolo`, `classify_cells_batch_yolo` e `classify_single_cell_tta_yolo` extraem explicitamente `probs.data[int(def_idx)]` (`_extract_defect_probability`) com clamp `[0.0, 1.0]`.
 - `get_model_sha256()` combina o hash de `best.pt`, o código de `cv_engine.py` e a assinatura `|threshold={threshold:.4f}|letterbox=224|spatial=v2`, invalidando automaticamente entradas obsoletas no cache Redis sempre que pesos, código ou limiar mudarem.
-- Curva completa Precision-Recall / FPR registrada em [docs/yolo_threshold_calibration.md](yolo_threshold_calibration.md).
+- Curva completa Precision-Recall / FPR registrada em [docs/03-calibracao-modelo-yolo.md](03-calibracao-modelo-yolo.md).
 
 ### 4.3. Consistência Espacial 2-Passos na Grade (`apply_spatial_grid_consistency`)
 - Aplicada após a inferência por célula em `evaluate_module`, particiona simetricamente módulos Half-Cut em qualquer orientação (`>= 108` células, respeitando o barramento central):
@@ -277,7 +277,7 @@ Todas as execuções foram validadas em **Python 3.11** localmente (`python -m u
 
 | Issue / PR | Escopo | Responsável | Status |
 | :--- | :--- | :--- | :--- |
-| **Entregas 1–3 (PRs `#1`–`#27`)** | Base CV/YOLOv8-cls, DNS/Discovery, Leases, Locks Lua, Cache RYW, Auth JWT, S3 Gallery, UI/A11y, Work Queue SQS (`b035751`) | Equipe LuminaPV | `MERGED` ([entrega_3_relatorio.md](entrega_3_relatorio.md)) |
+| **Entregas 1–3 (PRs `#1`–`#27`)** | Base CV/YOLOv8-cls, DNS/Discovery, Leases, Locks Lua, Cache RYW, Auth JWT, S3 Gallery, UI/A11y, Work Queue SQS (`b035751`) | Equipe LuminaPV | `MERGED` ([05-relatorio-entrega-3.md](05-relatorio-entrega-3.md)) |
 | **Issue `#28` / PR `#37`** | Threshold `0.68`, `letterbox_square_pad` `224x224`, consistência espacial 2-passos `6x24` e invalidação `model_sha256` | `@Jkvzin` | `MERGED` |
 | **Issue `#29` / PR `#38`** | Pipeline `train_yolo_cls.py` (CLAHE/ruído pré-letterbox) e `ActiveLearningCollector` (`0.50–0.75` + `/ai/active-learning/queue` RBAC) | `@Jkvzin` | `MERGED` |
 | **Issue `#31` / PR `#43`** | Fila confiável Redis (`LMOVE`), *Orphan Task Reaper* no líder, Lua atômico idempotente e DLQ | `@JoaoGarciaM` | `MERGED` |
@@ -298,9 +298,11 @@ Todas as execuções foram validadas em **Python 3.11** localmente (`python -m u
 | **Issue `#50` / PR `#58`** | Atualização final dos diagramas arquiteturais, calibração PVEL e consolidação deste Relatório Técnico Final da Entrega 5 | `@Jkvzin` | **Consolidação Final** |
 
 ### Documentos Relacionados
-- [README_ENTREGA_4.md](../README_ENTREGA_4.md) — README dedicado à Entrega 4 (Tolerância a Falhas, Segurança e Monitoramento).
+- [docs/README.md](README.md) — Índice geral da documentação do repositório.
+- [docs/04-relatorio-entrega-4.md](04-relatorio-entrega-4.md) — Relatório dedicado à Entrega 4 (Tolerância a Falhas, Segurança e Monitoramento).
 - [README.md](../README.md) — Visão geral da plataforma, diagrama atualizado, referência completa da API, variáveis de ambiente e guia de execução.
-- [docs/roteiro_demonstracao_entrega_5.md](roteiro_demonstracao_entrega_5.md) — Roteiro reproduzível de demonstração prática da Entrega 5, *sample pack* EL e simulação de failover sem perda.
-- [docs/yolo_threshold_calibration.md](yolo_threshold_calibration.md) — Curva Precision-Recall / FPR da calibração do threshold `YOLOv8-cls` sobre `datasets/amostra`.
-- [docs/entrega_3_relatorio.md](entrega_3_relatorio.md) — Relatório técnico dos pilares da Entrega 3 e runbook de failover.
-- [DEPLOYMENT_GCP.md](../DEPLOYMENT_GCP.md) — Guia de implantação em produção no Google Cloud Run com Work Queue, segurança e smoke tests autenticados.
+- [docs/02-roteiro-demonstracao-final.md](02-roteiro-demonstracao-final.md) — Roteiro reproduzível de demonstração prática da Entrega 5, *sample pack* EL e simulação de failover sem perda.
+- [docs/03-calibracao-modelo-yolo.md](03-calibracao-modelo-yolo.md) — Curva Precision-Recall / FPR da calibração do threshold `YOLOv8-cls` sobre `datasets/amostra`.
+- [docs/05-relatorio-entrega-3.md](05-relatorio-entrega-3.md) — Relatório técnico dos pilares da Entrega 3 e runbook de failover.
+- [docs/06-guia-implantacao-gcp.md](06-guia-implantacao-gcp.md) — Guia de implantação em produção no Google Cloud Run com Work Queue, segurança e smoke tests autenticados.
+- [docs/07-especificacao-design-ui.md](07-especificacao-design-ui.md) — Especificação de design e tokens visuais do Console LuminaPV.

@@ -8,8 +8,8 @@ This document details the complete, step-by-step production deployment workflow 
 ## 1. Architectural Topology on Google Cloud
 
 > 📄 **Related Technical Documentation:**
-> - **[docs/entrega_5_relatorio_final.md](docs/entrega_5_relatorio_final.md)** — Consolidated Delivery 4/5 distributed architecture, security model, reliable queue recovery, and calibrated AI metrics.
-> - **[docs/roteiro_demonstracao_entrega_5.md](docs/roteiro_demonstracao_entrega_5.md)** — Reproducible Delivery 5 demonstration runbook and zero-loss failover simulation.
+> - **[docs/01-relatorio-tecnico-final.md](01-relatorio-tecnico-final.md)** — Consolidated Delivery 4/5 distributed architecture, security model, reliable queue recovery, and calibrated AI metrics.
+> - **[docs/02-roteiro-demonstracao-final.md](02-roteiro-demonstracao-final.md)** — Reproducible Delivery 5 demonstration runbook and zero-loss failover simulation.
 
 ```text
 [ Web Browser Client ]

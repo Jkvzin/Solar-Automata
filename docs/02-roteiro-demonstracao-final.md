@@ -117,7 +117,7 @@ curl -k -i -X POST -H "Authorization: Bearer $OP_TOKEN" "https://localhost/api/v
 
 ## Ato 3 — Inspeção de Painéis (Full-Cell, Half-Cut, Real PVEL) & Curadoria Active Learning (4:00 – 6:45)
 
-1. No Console Web (ou via API), envie em lote as 5 imagens de [`fixtures/demo_sample_pack/`](../fixtures/demo_sample_pack/README.md) (e opcionalmente um painel real PVEL de `tests/fixtures/`, quando disponível após merge da PR #57 / Issue #48):
+1. No Console Web (ou via API), envie em lote as 5 imagens de [`fixtures/demo_sample_pack/`](../fixtures/demo_sample_pack/README.md) (e opcionalmente um painel real PVEL de `tests/fixtures/`):
    - `01_module_6x10_pass.png` → `6x10` Full-Cell (`PASS`)
    - `02_module_6x12_fail_multicrack.png` → `6x12` Full-Cell (`FAIL`)
    - `03_module_6x10_tilted.png` → `6x10` inclinado com retificação homográfica (`PASS`)
@@ -146,7 +146,7 @@ curl -ks -H "Authorization: Bearer $OP_TOKEN" -H "X-Correlation-ID: $CORR" \
   https://localhost/api/v1/analyze/bulk
 ```
 
-2. **Curadoria Active Learning (Console Web + API · requer perfil `admin`/`engineer`/`auditor` e integração com PR #57 / Issues #49 e #54):**
+2. **Curadoria Active Learning (Console Web + API · requer perfil `admin`/`engineer`/`auditor`):**
    - No Console Web, abra a aba **Active Learning**, filtre por **PENDENTES**, inspecione o recorte da célula incerta (`P(def)` entre `50%` e `75%`) e clique em **✓ Boa** ou **✕ Defeituosa**.
    - Via CLI (usando token de administrador/engenheiro `$ADM_TOKEN`):
 

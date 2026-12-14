@@ -155,8 +155,8 @@ python -m unittest discover -s tests -v
 ---
 
 ## 8. Documentação Relacionada
-- [README.md](README.md) — Documentação geral do repositório, endpoints REST e variáveis de ambiente.
-- [docs/entrega_5_relatorio_final.md](docs/entrega_5_relatorio_final.md) — Relatório técnico consolidado completo com métricas e diagramas.
-- [docs/roteiro_demonstracao_entrega_5.md](docs/roteiro_demonstracao_entrega_5.md) — Passo a passo de demonstração e teste de failover ao vivo.
-- [docs/entrega_3_relatorio.md](docs/entrega_3_relatorio.md) — Relatório dos pilares anteriores (Entrega 3: coordenação, nomeação e replicação).
-- [docs/yolo_threshold_calibration.md](docs/yolo_threshold_calibration.md) — Curva Precision-Recall / FPR da calibração do modelo.
+- [README.md](../README.md) — Documentação geral do repositório, endpoints REST e variáveis de ambiente.
+- [docs/01-relatorio-tecnico-final.md](01-relatorio-tecnico-final.md) — Relatório técnico consolidado completo com métricas e diagramas.
+- [docs/02-roteiro-demonstracao-final.md](02-roteiro-demonstracao-final.md) — Passo a passo de demonstração e teste de failover ao vivo.
+- [docs/05-relatorio-entrega-3.md](05-relatorio-entrega-3.md) — Relatório dos pilares anteriores (Entrega 3: coordenação, nomeação e replicação).
+- [docs/03-calibracao-modelo-yolo.md](03-calibracao-modelo-yolo.md) — Curva Precision-Recall / FPR da calibração do modelo.
