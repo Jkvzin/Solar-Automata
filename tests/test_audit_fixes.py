@@ -387,6 +387,56 @@ class TestAuditFixes(unittest.TestCase):
             self.assertIsNotNone(loaded)
             self.assertLess(float(np.mean(loaded)), 150.0, "16-bit image saturated to pure white!")
 
+    def test_duplicate_image_uploads_deduplicate_in_history(self) -> None:
+        coord = FakeCoordinatorRedis()
+        svc = UserHistoryService(
+            memory_repo=InMemoryHistoryRepository(),
+            redis_client_provider=lambda: coord,
+        )
+        uid = "usr-dedup-1"
+        sha = "a" * 64
+
+        async def _run():
+            # Two separate batches containing the exact same image (same content_sha256, distinct scan_ids)
+            for idx, (bid, sid, ts) in enumerate(
+                [
+                    ("batch-d1", "scan-1111aaaa", "2026-12-14T01:00:00+00:00"),
+                    ("batch-d2", "scan-2222bbbb", "2026-12-14T01:05:00+00:00"),
+                ]
+            ):
+                await coord.sadd(f"luminapv:user:{uid}:batches", bid)
+                await coord.set(
+                    f"luminapv:batch:{bid}",
+                    json.dumps(
+                        {
+                            "batch_id": bid,
+                            "user_id": uid,
+                            "status": "COMPLETED",
+                            "created_at": ts,
+                            "updated_at": ts,
+                            "results": [
+                                {
+                                    "module_id": "MOD-2026-501",
+                                    "scan_id": sid,
+                                    "filename": "painel_dup.png",
+                                    "content_sha256": sha,
+                                    "status": "PASS",
+                                    "timestamp": ts,
+                                }
+                            ],
+                        }
+                    ),
+                    ex=86400,
+                )
+
+            items, total = await svc.list_user_history(uid, limit=50)
+            self.assertEqual(total, 1)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["module_id"], "MOD-2026-501")
+            self.assertEqual(items[0]["scan_id"], "scan-2222bbbb")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

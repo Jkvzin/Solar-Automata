@@ -171,30 +171,40 @@ function ingestPayload(data, source, opts) {
   });
 
   var lastAddedId = null;
+  var dedupCount = 0;
   incoming.forEach(function(m, idx) {
     if (!m || typeof m !== "object") return;
     if (!m.module_id) {
       m.module_id = "MOD-2026-" + pad2(baseModules.length + idx + 1);
     }
 
-    // Check if this module already exists in baseModules (by scan_id or module_id)
+    // Check if this module already exists in baseModules (by scan_id, content_sha256, or same module_id without conflicting hash)
     var matchIdx = -1;
+    var mHash = m.content_sha256 ? String(m.content_sha256) : "";
     for (var i = 0; i < baseModules.length; i++) {
       var existing = baseModules[i];
+      if (!existing) continue;
       if (m.scan_id && existing.scan_id && m.scan_id === existing.scan_id) {
         matchIdx = i;
         break;
       }
-      if (!opts.fromUpload && existing.module_id === m.module_id) {
+      var exHash = existing.content_sha256 ? String(existing.content_sha256) : "";
+      if (mHash && exHash && mHash === exHash) {
+        matchIdx = i;
+        break;
+      }
+      if (existing.module_id === m.module_id && (!mHash || !exHash || mHash === exHash)) {
         matchIdx = i;
         break;
       }
     }
 
     if (matchIdx >= 0) {
-      baseModules[matchIdx] = Object.assign({}, baseModules[matchIdx], m);
-      lastAddedId = baseModules[matchIdx].module_id;
-      seenIds[lastAddedId] = true;
+      var keepId = baseModules[matchIdx].module_id;
+      baseModules[matchIdx] = Object.assign({}, baseModules[matchIdx], m, { module_id: keepId });
+      lastAddedId = keepId;
+      seenIds[keepId] = true;
+      dedupCount += 1;
     } else {
       if (seenIds[m.module_id]) {
         var suffix = m.scan_id ? String(m.scan_id).slice(0, 4).toUpperCase() : pad2(baseModules.length + idx + 1);
@@ -224,7 +234,8 @@ function ingestPayload(data, source, opts) {
   if (!opts.skipSave) {
     saveLocalModules();
   }
-  log("ok", "Payload aplicado (" + source + ") · " + incoming.length + " recebido(s) · " + int(state.summary.total_modules) + " módulo(s) ativo(s)");
+  var dedupMsg = (opts.fromUpload && dedupCount > 0) ? (" · " + dedupCount + " duplicata(s) atualizada(s) no lugar") : "";
+  log("ok", "Payload aplicado (" + source + ") · " + incoming.length + " recebido(s) · " + int(state.summary.total_modules) + " módulo(s) ativo(s)" + dedupMsg);
   renderAll();
   live("Análise recebida. " + state.modules.length + " módulos carregados no explorador.");
 }
@@ -581,6 +592,19 @@ function ingest(files) {
       log("warn", "Já existe um lote em processamento; aguarde a conclusão ou cancele antes de ingerir outro.");
       return;
     }
+    var seenFiles = {};
+    var uniqueImages = [];
+    images.forEach(function(f) {
+      var fKey = String(f.name || "") + ":" + String(f.size || 0) + ":" + String(f.lastModified || 0);
+      if (!seenFiles[fKey]) {
+        seenFiles[fKey] = true;
+        uniqueImages.push(f);
+      }
+    });
+    if (uniqueImages.length < images.length) {
+      log("info", "Removida(s) " + (images.length - uniqueImages.length) + " imagem(ns) duplicada(s) da mesma seleção antes do envio.");
+    }
+    images = uniqueImages;
     state.pendingFiles = images;
     state.files = (state.files || []).concat(images);
     state.loading = true;

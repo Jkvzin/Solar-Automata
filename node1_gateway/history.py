@@ -433,10 +433,27 @@ class UserHistoryService:
         base_module_id = str(module_data.get("module_id") or f"MOD-2026-{scan_uid[:6].upper()}")
         now_iso = str(module_data.get("timestamp") or datetime.now(timezone.utc).isoformat())
 
-        # Prevent silent overwrite if another scan with the same module_id already exists for this user
+        # Reuse existing module_id when the exact same image (content_sha256) is re-uploaded,
+        # and only append a scan_id suffix when a different image collides on the same module_id.
+        incoming_hash = str(module_data.get("content_sha256") or "").strip()
         existing = await self.memory_repo.get_record(user_id, base_module_id)
+        if existing is None and incoming_hash:
+            for cand in await self.memory_repo.list_records(user_id):
+                if str(cand.get("content_sha256") or "").strip() == incoming_hash:
+                    existing = cand
+                    base_module_id = str(cand.get("module_id") or base_module_id)
+                    break
+
         if existing is not None and existing.get("scan_id") and existing.get("scan_id") != scan_uid:
-            module_id = f"{base_module_id}-{scan_uid[:4].upper()}"
+            existing_hash = str(existing.get("content_sha256") or "").strip()
+            same_content = bool(incoming_hash and existing_hash and incoming_hash == existing_hash)
+            same_without_hash = (not incoming_hash or not existing_hash) and (
+                str(existing.get("filename") or "") == str(filename or module_data.get("filename") or "")
+            )
+            if same_content or same_without_hash:
+                module_id = str(existing.get("module_id") or base_module_id)
+            else:
+                module_id = f"{base_module_id}-{scan_uid[:4].upper()}"
         else:
             module_id = base_module_id
 
@@ -631,16 +648,73 @@ class UserHistoryService:
         """
         records_by_key: Dict[str, Dict[str, Any]] = {}
         seen_scan_ids: set = set()
+        seen_content_hashes: Dict[str, str] = {}
+
+        def _merge_history_record(rec: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+            """
+            Deduplicates history entries by scan_id and content_sha256 (or identical module_id
+            without conflicting content_sha256) so re-uploading the same image updates the
+            existing entry instead of spawning suffixed clones in the sidebar/history.
+            Returns (resolved_module_id, is_new_or_fresher).
+            """
+            mid = str(rec.get("module_id") or "").strip()
+            sid = str(rec.get("scan_id") or "").strip()
+            chash = str(rec.get("content_sha256") or "").strip()
+            if not mid:
+                return None, False
+            if sid and sid in seen_scan_ids:
+                return None, False
+
+            # Deduplicate identical image content by content_sha256
+            if chash and chash in seen_content_hashes:
+                existing_mid = seen_content_hashes[chash]
+                existing_rec = records_by_key.get(existing_mid)
+                if existing_rec is not None:
+                    if str(rec.get("timestamp") or "") > str(existing_rec.get("timestamp") or ""):
+                        updated = dict(rec)
+                        updated["module_id"] = existing_mid
+                        records_by_key[existing_mid] = updated
+                        if sid:
+                            seen_scan_ids.add(sid)
+                        return existing_mid, True
+                    if sid:
+                        seen_scan_ids.add(sid)
+                    return None, False
+
+            if mid in records_by_key:
+                existing_rec = records_by_key[mid]
+                existing_sid = str(existing_rec.get("scan_id") or "").strip()
+                existing_hash = str(existing_rec.get("content_sha256") or "").strip()
+                same_content = bool(chash and existing_hash and chash == existing_hash)
+                distinct_content = bool(chash and existing_hash and chash != existing_hash)
+                if not distinct_content and (same_content or not existing_hash or not chash):
+                    if str(rec.get("timestamp") or "") > str(existing_rec.get("timestamp") or ""):
+                        updated = dict(rec)
+                        updated["module_id"] = mid
+                        records_by_key[mid] = updated
+                        if sid:
+                            seen_scan_ids.add(sid)
+                        if chash:
+                            seen_content_hashes[chash] = mid
+                        return mid, True
+                    if sid:
+                        seen_scan_ids.add(sid)
+                    return None, False
+                if sid and existing_sid and existing_sid != sid:
+                    mid = f"{mid}-{sid[:4].upper()}"
+                    rec["module_id"] = mid
+
+            records_by_key[mid] = rec
+            if sid:
+                seen_scan_ids.add(sid)
+            if chash:
+                seen_content_hashes[chash] = mid
+            return mid, True
 
         # 1. Load from local Read-Your-Writes store
         local_records = await self.memory_repo.list_records(user_id)
         for rec in local_records:
-            mid = rec.get("module_id")
-            sid = rec.get("scan_id") or mid
-            if mid:
-                records_by_key[mid] = rec
-                if sid:
-                    seen_scan_ids.add(sid)
+            _merge_history_record(rec)
 
         # 1.5 Reconcile completed modules from user's asynchronous batches (Redis / memory fallback)
         # Ensures browser-close -> background worker completion -> reopen restores history even without S3
@@ -693,19 +767,12 @@ class UserHistoryService:
                     rec["timestamp"] = b_ts
                 if b_id and not rec.get("batch_id"):
                     rec["batch_id"] = b_id
-                if mid in records_by_key and sid:
-                    existing_sid = records_by_key[mid].get("scan_id")
-                    if existing_sid and existing_sid != sid:
-                        mid = f"{mid}-{sid[:4].upper()}"
-                        rec["module_id"] = mid
-                if mid not in records_by_key:
-                    records_by_key[mid] = rec
-                    if sid:
-                        seen_scan_ids.add(sid)
+                resolved_mid, changed = _merge_history_record(rec)
+                if changed and resolved_mid:
                     await self.memory_repo.save_record(
                         user_id=user_id,
-                        module_id=mid,
-                        report=rec,
+                        module_id=resolved_mid,
+                        report=records_by_key[resolved_mid],
                     )
 
         # 2. Attempt to list from S3 under users/{user_id}/reports/ if S3 client is configured
@@ -779,25 +846,12 @@ class UserHistoryService:
                     fetched_reports = await asyncio.gather(*[fetch_single_s3_report(k) for k in target_keys])
                     for s3_rec in fetched_reports:
                         if s3_rec:
-                            mid = str(s3_rec.get("module_id") or "")
-                            sid = str(s3_rec.get("scan_id") or "")
-                            if not mid:
-                                continue
-                            if sid and sid in seen_scan_ids:
-                                continue
-                            if mid in records_by_key and sid:
-                                existing_sid = records_by_key[mid].get("scan_id")
-                                if existing_sid and existing_sid != sid:
-                                    mid = f"{mid}-{sid[:4].upper()}"
-                                    s3_rec["module_id"] = mid
-                            if mid not in records_by_key:
-                                records_by_key[mid] = s3_rec
-                                if sid:
-                                    seen_scan_ids.add(sid)
+                            resolved_mid, changed = _merge_history_record(s3_rec)
+                            if changed and resolved_mid:
                                 await self.memory_repo.save_record(
                                     user_id=user_id,
-                                    module_id=mid,
-                                    report=s3_rec
+                                    module_id=resolved_mid,
+                                    report=records_by_key[resolved_mid],
                                 )
             except Exception as list_exc:
                 logger.debug(f"S3 list_objects_v2 fallback for user '{user_id}': {list_exc}")
